@@ -22,6 +22,7 @@ types:
       - { name: group_tag, type: u32, doc: "Game-blind grouping tag mirrored to Ghosts (e.g., Boids flock_id; 0 if unused)." }
       - { name: npc_tier, type: "option<NpcTier>", doc: "None for player-controlled entities; Some(tier) for NPCs (preserved across spawn, handoff, split, and merge)." }
       - { name: edge_node_id, type: "option<u32>", doc: "Engine-owned Edge Node routing target (None for NPCs without a client proxy; preserved across handoff, split, and merge)." }
+      - { name: edge_udp_endpoint, type: "option<string>", max_len: 128, doc: "Engine-owned Edge Node RUDP endpoint (None for NPCs; preserved across handoff, split, and merge for immediate post-transfer downstream routing)." }
       - { name: session_id, type: "option<uuid>", doc: "Engine-owned active session UUID (preserved across handoff, split, and merge)." }
       - { name: last_acked_client_seq, type: u32, doc: "Engine-owned monotonic client movement/action sequence for rollback and coalescing continuity across transfers." }
       - { name: handoff_seq, type: u64, doc: "Engine-owned monotonic per-entity boundary handoff fencing counter preserved across transfers." }
@@ -62,7 +63,9 @@ types:
       - { name: velocity, type: Vec2F, doc: "Projectile velocity in meters/second." }
       - { name: collision, type: CollisionGeometry }
       - { name: homing_target, type: "option<EntityId>" }
+      - { name: max_turn_rate_rad_per_tick, type: q32_32, doc: "Maximum homing angular turn rate in radians per tick (0 = unconstrained instant orientation toward homing_target)." }
       - { name: pierce_remaining, type: u16 }
+      - { name: detonate_on_impact, type: bool, doc: "When true, impact or fuse expiry evaluates collision geometry against all overlapping local entities and Ghosts once before despawning." }
       - { name: hit_entities, type: "vec<EntityId>", max_len: 64, doc: "Ascending unique EntityIds already struck by this piercing projectile (prevents re-hitting the same victim on consecutive ticks)." }
       - { name: fuse_remaining_ticks, type: u32 }
       - { name: ttl_ticks, type: u32 }
@@ -82,6 +85,7 @@ types:
       - { name: collision, type: CollisionGeometry }
       - { name: pulse_interval_ticks, type: u32 }
       - { name: ticks_until_next_pulse, type: u32 }
+      - { name: fuse_remaining_ticks, type: u32, doc: "Pre-arming countdown in fixed 60Hz ticks; zone pulses begin when fuse_remaining_ticks reaches 0." }
       - { name: remaining_duration_ticks, type: u32 }
       - { name: impact_sequence, type: u32, doc: "Monotonic per-zone pulse hit counter for deterministic SHA-256 impact_id derivation." }
       - { name: data_epoch, type: u32 }

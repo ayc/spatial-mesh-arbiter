@@ -9,7 +9,7 @@
 
 ## 1. Purpose
 
-Intra-mesh reliable UDP (`RUDP`) guarantees at-least-once delivery across cell seams, retries, handoff windows, and sibling merges. `EventIdempotencyLedger` prevents duplicate application of cross-boundary relays and impacts (`opaque_relays` / `ImpactEvent`) while enforcing strictly bounded per-Arbiter memory (`MEM-01`) and fail-closed overflow protection (`MEM-02`).
+Intra-mesh reliable UDP (`RUDP`) guarantees at-least-once delivery across cell seams, retries, handoff windows, and sibling merges. `EventIdempotencyLedger` prevents duplicate application of cross-boundary relays, impacts (`opaque_relays`), `ActionProposal` discrete actions, `SpawnEntity`, `EdgeNodeDead`, and `GameMetaCommand` events while enforcing bounded per-Arbiter memory (`MEM-01`) and fail-closed overflow protection (`MEM-02`).
 
 Because the engine is game-blind (`BOUND-01`), the ledger stores only deduplication keys `(impact_id: uuid, target_id: EntityId)` indexed by `impact_tick: u64`—never game payloads or outcome data.
 
@@ -144,7 +144,7 @@ function try_record(ledger, current_tick: u64, impact_tick: u64, key: (uuid, Ent
 
 ## 4. Merge-Union Rule (Combined Scenarios H + T)
 
-During a sibling cell merge, the loser Arbiter transfers its live ring contents to the winner as a sequence of `LedgerBucketSnapshot` records ([`handoffs.yaml`](../../schemas/engine/handoffs.yaml)), each tagged with its **absolute `tick_bucket: u64`**, its sorted `entries: vec<LedgerEntrySnapshot>` (`(event_id, target_id)`), and its `saturated_fail_closed: bool` flag.
+During a sibling merge, the loser transfers active ring buckets plus any `deferred_buckets` (`<= 15`) as `LedgerBucketSnapshot` records ([`handoffs.yaml`](../../schemas/engine/handoffs.yaml), `max_len: 80`), each tagged with absolute `tick_bucket`, sorted `entries`, and `saturated_fail_closed`.
 
 The winner merges each snapshot deterministically:
 
@@ -201,13 +201,13 @@ function merge_bucket_snapshot(
 ```
 
 - **Bounded deferred future-import drain (`MEM-01`):** `deferred_buckets` holds at most `MAX_FUTURE_SKEW_TICKS` (`15`) tick slots, each capped at `ledger.capacity` keys via `try_insert`. Immediately **after** `on_tick_start(ledger, current_tick)` clears `buckets[current_tick % 60]` in Step 0, due deferred slots (`tick <= current_tick`) merge into the active ring preserving both entries and `saturated_fail_closed`.
-- **Single-entity handoff import (`import_entity_snapshot_keys`):** Importing `EntitySnapshot.recent_ledger_keys` ([`entity-handoff.md`](../../protocols/entity-handoff.md)) routes every `(event_id, target_id, impact_tick)` through `merge_bucket_snapshot` (including bounded future-tick deferral). If `EntitySnapshot.recent_ledger_saturated == true` OR any imported key overflows, the receiver MUST NOT latch global Arbiter buckets; instead it installs a **per-entity** `EntitySaturationLatch` in `ledger.entity_saturation_latches`:
+- **Single-entity handoff import (`import_entity_snapshot_keys`):** Importing `EntitySnapshot.recent_ledger_keys` routes every `(event_id, target_id, impact_tick)` through `merge_bucket_snapshot(..., source_saturated=false)` so single-entity migrations NEVER latch global Arbiter buckets (`MEM-01`). If `EntitySnapshot.saturation_latch_expires_at_tick` is `Some(exp)` (for active ticks `exp > current_tick`) OR any imported key overflows, the receiver installs a **per-entity** latch in `ledger.entity_saturation_latches`:
   ```text
   max_tick = max(current_tick, max(impact_tick for valid keys in recent_ledger_keys))
-  latch_expiry = max_tick + MAX_EVENT_AGE_TICKS
+  latch_expiry = max(max_tick + MAX_EVENT_AGE_TICKS, snapshot.saturation_latch_expires_at_tick or 0)
   ledger.entity_saturation_latches[entity_id] = max(existing_or_0, latch_expiry)
   ```
-  This protects **both active and deferred future ticks** for `entity_id` against double-application of omitted keys (> 64 impacts/sec) while guaranteeing zero cross-Arbiter bucket-saturation contagion under high handoff rates.
+  Wait-free against cross-Arbiter saturation contagion while covering both active and deferred future ticks.
 
 ### 4.1 Why Latching on Merge Overflow Is Mandatory
 

@@ -66,6 +66,9 @@ types:
       - { name: META_UNBLOCK_PLAYER, value: 897, doc: "0x0381 - meta.unblock_player" }
       - { name: META_REPORT_PLAYER, value: 898, doc: "0x0382 - meta.report_player" }
 
-      # --- Meta / LFG (0x0390 - 0x039F) ---
+      # --- Meta / LFG & Recovery (0x0390 - 0x03AF) ---
       - { name: META_LFG_ENQUEUE, value: 912, doc: "0x0390 - meta.lfg_enqueue" }
       - { name: META_LFG_DEQUEUE, value: 913, doc: "0x0391 - meta.lfg_dequeue" }
+      - { name: META_LFG_RESPOND_READY_CHECK, value: 914, doc: "0x0392 - meta.lfg_respond_ready_check" }
+      - { name: META_LIST_RECOVERY_INBOX, value: 928, doc: "0x03A0 - meta.list_recovery_inbox" }
+      - { name: META_CLAIM_RECOVERY_INBOX_ENTRY, value: 929, doc: "0x03A1 - meta.claim_recovery_inbox_entry" }

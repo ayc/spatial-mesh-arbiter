@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "profile": "wire",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "rudp_reliable_window": 32,
+  "rudp_sender_queue_max": 1024,
+  "rudp_initial_rto_ticks": 3,
+  "rudp_max_rto_ticks": 30,
+  "rudp_retransmit_timeout_ticks": 180,
+  "independent_unreliable_channel_seqs": [
+    1,
+    2
+  ],
+  "seq33_when_window_full": {
+    "status": "WindowFullQueued",
+    "seq": 33,
+    "in_flight": 32,
+    "queued": 1
+  },
+  "selective_ack_leaving_seq1_unacked": {
+    "acked_seqs": [
+      2,
+      3,
+      4,
+      5
+    ],
+    "promoted_seqs": [],
+    "in_flight_remaining": 28,
+    "queued_remaining": 1
+  },
+  "head_ack_seq1_promotes_seq33": {
+    "acked_seqs": [
+      1
+    ],
+    "promoted_seqs": [
+      33
+    ],
+    "in_flight_remaining": 28,
+    "queued_remaining": 0
+  },
+  "sender_queue_full_backpressure": {
+    "status": "QueueFull",
+    "seq": null,
+    "in_flight": 32,
+    "queued": 1024
+  },
+  "exponential_rto_schedule_ticks": [
+    3,
+    6,
+    12,
+    24,
+    30,
+    30
+  ],
+  "ack_only_invariants": {
+    "channel": 1,
+    "min_seq": 1,
+    "payload_len": 0
+  }
+}

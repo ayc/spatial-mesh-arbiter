@@ -28,7 +28,7 @@ Game genres (such as the `boids-benchmark` stress harness or the `arpg` MMO temp
 - [`spec/protocols/`](protocols/) — Cross-process state machines (handoffs, splits, merges, crash recovery, data epochs).
 - [`spec/templates/`](templates/) — Games built on the engine (`boids-benchmark/`, `arpg/`).
 - [`spec/decisions/`](decisions/) — Accepted Architectural Decision Records (ADRs).
-- [`spec/gaps/`](gaps/) — Unresolved spec questions (file exists = open; deleted when resolved).
+- [`spec/gaps/`](gaps/) — Unresolved spec questions (currently **0 open gaps**; file exists = open; deleted when resolved).
 - [`spec/ops/`](ops/) — Deployment, containerization, and configuration registries.
 - [`spec/MIGRATION_LEDGER.md`](MIGRATION_LEDGER.md) — File-by-file migration tracker from legacy `docs/`.
 

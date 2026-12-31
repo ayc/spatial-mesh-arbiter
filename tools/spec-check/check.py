@@ -168,10 +168,23 @@ class SchemaIndex:
     record_fields: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
     enum_variants: dict[str, dict[str, dict[str, dict[str, Any]]]] = field(default_factory=dict)
     const_names: dict[str, set[str]] = field(default_factory=dict)
+    proto_messages: dict[str, set[str]] = field(default_factory=dict)
 
 
 class StrictSchemaLoader(yaml.SafeLoader):
-    """YAML loader that rejects duplicate keys, aliases, floats, and leading-zero ints."""
+    """YAML loader that rejects duplicate keys, aliases, floats, YAML 1.1 bools, and leading-zero ints."""
+
+
+def _check_bool(loader: yaml.Loader, node: yaml.ScalarNode) -> bool:
+    raw = node.value.strip().lower()
+    if raw not in {"true", "false"}:
+        raise yaml.constructor.ConstructorError(
+            None,
+            None,
+            f"YAML 1.1 non-standard boolean literal '{node.value}' is forbidden; use explicit 'true' or 'false'.",
+            node.start_mark,
+        )
+    return raw == "true"
 
 
 def _reject_float(loader: yaml.Loader, node: yaml.ScalarNode) -> Any:
@@ -219,6 +232,7 @@ def _construct_mapping_no_dupes(
     return mapping
 
 
+StrictSchemaLoader.add_constructor("tag:yaml.org,2002:bool", _check_bool)
 StrictSchemaLoader.add_constructor("tag:yaml.org,2002:float", _reject_float)
 StrictSchemaLoader.add_constructor("tag:yaml.org,2002:int", _check_int)
 StrictSchemaLoader.add_constructor(
@@ -481,9 +495,9 @@ def validate_schema_dir(
                     errors.append(f"{rel}: {owner}.{fname} has invalid type expression '{f['type']}'.")
                 if "max_len" in f:
                     ml = f["max_len"]
-                    if not _is_strict_int(ml) or ml <= 0:
+                    if not _is_strict_int(ml) or ml <= 0 or ml > 4294967295:
                         errors.append(
-                            f"{rel}: {owner}.{fname} max_len '{ml}' MUST be a positive integer (> 0)."
+                            f"{rel}: {owner}.{fname} max_len '{ml}' MUST be in [1, 4294967295] (u32 wire prefix)."
                         )
                 if needs_max and (not _is_strict_int(f.get("max_len")) or f["max_len"] <= 0):
                     errors.append(
@@ -533,9 +547,9 @@ def validate_schema_dir(
                     )
             if kind == "newtype":
                 inner = str(tdef.get("inner", ""))
-                k, refs, _ = parse_type_expr(inner)
-                if k in ("FORBIDDEN", "INVALID"):
-                    errors.append(f"{rel}: {tname}.inner '{inner}' is invalid/forbidden.")
+                k, refs, needs_max = parse_type_expr(inner)
+                if k in ("FORBIDDEN", "INVALID") or needs_max:
+                    errors.append(f"{rel}: {tname}.inner '{inner}' is invalid, forbidden, or unbounded variable-length.")
                 for r in refs:
                     if r not in visible_types:
                         errors.append(f"{rel}: {tname}.inner references unknown type '{r}'.")
@@ -622,11 +636,68 @@ def validate_schema_dir(
             else:
                 errors.append(f"{rel}: type '{tname}' has unknown kind '{kind}'.")
 
+    _detect_schema_cycles(index, errors)
+
     if check_size_budgets and not errors:
         _check_wire_size_budgets(index, errors)
         _check_canonical_constants_and_defaults(index, errors, root=root)
 
     return index
+
+
+def _detect_schema_cycles(index: SchemaIndex, errors: list[str]) -> None:
+    """Detect recursive/cyclic type definitions and unbounded newtype aliases across ALL declared types."""
+    state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+
+    def walk_expr(t_expr: str, path: list[str]) -> None:
+        t = t_expr.strip()
+        if t in PRIMITIVES or t in FORBIDDEN_TYPES:
+            return
+        for pat in (r"option<(.+)>", r"vec<(.+)>"):
+            m = re.fullmatch(pat, t)
+            if m:
+                walk_expr(m.group(1), path)
+                return
+        m = re.fullmatch(r"array<([^,]+),\s*\d+>", t)
+        if m:
+            walk_expr(m.group(1), path)
+            return
+        m = re.fullmatch(r"ordered_map<([^,]+),\s*(.+)>", t)
+        if m:
+            walk_expr(m.group(1), path)
+            walk_expr(m.group(2), path)
+            return
+        if t in index.types:
+            visit(t, path)
+
+    def visit(tname: str, path: list[str]) -> None:
+        st = state.get(tname, 0)
+        if st == 2:
+            return
+        if st == 1:
+            cyc = " -> ".join(path[path.index(tname):] + [tname])
+            errors.append(f"Cyclic schema type definition detected: {cyc}.")
+            return
+        state[tname] = 1
+        tdef = index.types[tname]
+        kind = tdef.get("kind")
+        if kind == "newtype":
+            walk_expr(str(tdef.get("inner", "")), path + [tname])
+        elif kind == "record":
+            for f in tdef.get("fields") or []:
+                if isinstance(f, dict) and "type" in f:
+                    walk_expr(str(f["type"]), path + [tname])
+        elif kind == "enum":
+            for v in tdef.get("variants") or []:
+                if isinstance(v, dict):
+                    for f in v.get("fields") or []:
+                        if isinstance(f, dict) and "type" in f:
+                            walk_expr(str(f["type"]), path + [tname])
+        state[tname] = 2
+
+    for tname in sorted(index.types):
+        if state.get(tname, 0) == 0:
+            visit(tname, [])
 
 
 def _check_canonical_constants_and_defaults(
@@ -678,6 +749,28 @@ def _check_canonical_constants_and_defaults(
                     f"{fdef.get('default') if fdef else None!r}, expected {expected!r}."
                 )
 
+    if "DilationConfig" in index.record_fields:
+        cexp = index.record_fields["DilationConfig"].get("curve_exponent", {}).get("default")
+        if cexp not in (1, 2, 3):
+            errors.append(
+                f"Canonical DilationConfig default drift: curve_exponent default {cexp!r} must be in {{1, 2, 3}}."
+            )
+
+    if "EngineIntentId" in index.types:
+        for entry in index.types["EngineIntentId"].get("values") or []:
+            ename, eval_ = entry.get("name"), entry.get("value")
+            if ename == "GAME_INTENT_MIN":
+                if eval_ != 256:
+                    errors.append(f"EngineIntentId::GAME_INTENT_MIN = {eval_!r}, expected 256.")
+            elif _is_strict_int(eval_) and not (0 <= eval_ < 256):
+                errors.append(f"EngineIntentId::{ename} = {eval_!r} must be in [0, 255] (< 256).")
+
+    if "ArpgIntentId" in index.types:
+        for entry in index.types["ArpgIntentId"].get("values") or []:
+            aname, aval = entry.get("name"), entry.get("value")
+            if _is_strict_int(aval) and aval < 256:
+                errors.append(f"ArpgIntentId::{aname} = {aval!r} must be >= 256 (ADR-0003 §4).")
+
     # Cross-check spec/ops/configuration-registry.md table defaults against config.yaml
     cfg_reg = root / "spec" / "ops" / "configuration-registry.md"
     if cfg_reg.exists() and "BootConfig" in index.record_fields and "LiveConfig" in index.record_fields:
@@ -701,6 +794,66 @@ def _check_canonical_constants_and_defaults(
                     f"spec/ops/configuration-registry.md:{lineno}: default for '{key}' is `{raw_default}` "
                     f"but config.yaml declares `{expected_str}`."
                 )
+
+    # Cross-check prose numeric defaults in ghosts.md, ingress-and-buckets.md, handoffs, and event-bus-and-dlq.md
+    if "LiveConfig" in index.record_fields and "BootConfig" in index.record_fields:
+        ghosts_md = root / "spec" / "engine" / "spatial-arbiter" / "ghosts.md"
+        if ghosts_md.exists():
+            gtext = ghosts_md.read_text(encoding="utf-8")
+            for k in (
+                "keyframe_interval_ticks",
+                "ghost_anomaly_margin",
+                "ghost_high_speed_threshold",
+                "ghost_teleport_distance",
+                "ghost_degraded_ttl_ticks",
+                "ghost_render_ttl_ticks",
+            ):
+                dflt = index.record_fields["LiveConfig"][k]["default"]
+                needle = f'"{dflt}"' if isinstance(dflt, str) else str(dflt)
+                m = re.search(rf"`{k}`\s*\|\s*`([^`]+)`", gtext)
+                if m and m.group(1).strip('"') != str(dflt):
+                    errors.append(
+                        f"spec/engine/spatial-arbiter/ghosts.md: table default for '{k}' is {m.group(1)} != config.yaml {needle}."
+                    )
+
+        ing_md = root / "spec" / "engine" / "spatial-arbiter" / "ingress-and-buckets.md"
+        if ing_md.exists():
+            itext = ing_md.read_text(encoding="utf-8")
+            for k in (
+                "external_inbox_capacity",
+                "internal_inbox_capacity",
+                "controller_inbox_capacity",
+                "stale_proposals_capacity",
+                "proposal_bucket_capacity",
+                "proposal_bucket_refill_per_tick",
+            ):
+                dflt = index.record_fields["BootConfig"][k]["default"]
+                m = re.search(
+                    rf"^\|\s*(?:`{k}`\s*\|\s*`BootConfig`|`[^`]+`\s*\|\s*`{k}`)\s*\|\s*`([^`]+)`",
+                    itext,
+                    re.MULTILINE,
+                )
+                if m and m.group(1) != str(dflt):
+                    errors.append(
+                        f"spec/engine/spatial-arbiter/ingress-and-buckets.md: table default for '{k}' is {m.group(1)} != BootConfig {dflt}."
+                    )
+
+        for hp in ("projectile-handoff.md", "entity-handoff.md"):
+            p = root / "spec" / "protocols" / hp
+            if p.exists():
+                ptext = p.read_text(encoding="utf-8")
+                if "`PREPARE_SHADOW_TTL_TICKS = 420`" not in ptext:
+                    errors.append(f"spec/protocols/{hp}: missing canonical `PREPARE_SHADOW_TTL_TICKS = 420` lock.")
+
+        dlq_md = root / "spec" / "engine" / "meta-platform" / "event-bus-and-dlq.md"
+        if dlq_md.exists() and "ActionOutcome" in index.record_fields and "DeadLetterRecord" in index.record_fields:
+            dtext = dlq_md.read_text(encoding="utf-8")
+            he_cap = index.record_fields["ActionOutcome"]["hard_events"]["max_len"]
+            dl_cap = index.record_fields["DeadLetterRecord"]["original_payload"]["max_len"]
+            if f"`max_len: {he_cap}`" not in dtext:
+                errors.append(f"spec/engine/meta-platform/event-bus-and-dlq.md: missing `max_len: {he_cap}` for hard_events.")
+            if f"`max_len: {dl_cap}`" not in dtext:
+                errors.append(f"spec/engine/meta-platform/event-bus-and-dlq.md: missing `max_len: {dl_cap}` for original_payload.")
 
 
 def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
@@ -780,6 +933,7 @@ def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
     check_record_field("ArpgCrossSeamHitPayload", "OpaqueRelay", "payload", extra_prefix_bytes=2)
     check_variant_field("AbilityCastPayload", "EngineAction", "GameIntent", "payload", extra_prefix_bytes=2)
     check_record_field("ArpgHardEvent", "HardEventRecord", "payload", extra_prefix_bytes=2)
+    check_variant_field("ArpgMetaCommand", "MeshInternalEvent", "GameMetaCommand", "payload", extra_prefix_bytes=2)
     # Every ArpgMetaResponse variant (+2B prefix) fits EdgeEnvelope::MetaResponse.payload (65000B)
     check_variant_field("ArpgMetaResponse", "EdgeEnvelope", "MetaResponse", "payload", extra_prefix_bytes=2)
     # Client WS frames (+8B ADR-0004 header) fit 65536B MAX_CLIENT_WS_FRAME_BYTES
@@ -817,6 +971,11 @@ def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
         check_udp_mtu(udp_type)
     for ds_var in ("EntityDelta", "EntityDespawn", "ActionAck", "ActionFailed", "GameNotification", "DilationTelemetry", "TopologyUpdate", "P2pPeerList"):
         check_udp_mtu("DownstreamPayload", ds_var)
+    for mie_var in ("GhostUpdate", "ProjectileHandoff", "EntityHandoff", "OpaqueRelay", "SpawnEntity", "RequestGhostKeyframe", "GameMetaCommand"):
+        check_udp_mtu("MeshInternalEvent", mie_var)
+    for chunk_enum in ("SplitHandoffMessage", "MergeHandoffMessage"):
+        for chunk_var in ("SnapshotChunk", "WalDeltaChunk"):
+            check_udp_mtu(chunk_enum, chunk_var)
 
 
 def check_schemas(errors: list[str]) -> SchemaIndex:
@@ -825,7 +984,33 @@ def check_schemas(errors: list[str]) -> SchemaIndex:
     if version_file.exists():
         vdata = yaml.safe_load(version_file.read_text(encoding="utf-8"))
         expected_grammar_version = int(vdata.get("schema_grammar_version", 1))
-    return validate_schema_dir(SCHEMAS_DIR, errors, expected_grammar_version=expected_grammar_version)
+    index = validate_schema_dir(SCHEMAS_DIR, errors, expected_grammar_version=expected_grammar_version)
+    for proto in sorted(SCHEMAS_DIR.rglob("*.proto")):
+        _extract_proto_messages(proto.read_text(encoding="utf-8"), index.proto_messages)
+    return index
+
+
+def _extract_proto_messages(text: str, out: dict[str, set[str]]) -> None:
+    msg_stack: list[tuple[str, int]] = []
+    brace_depth = 0
+    for line in text.splitlines():
+        code = line.split("//", 1)[0]
+        mm = re.search(r"\bmessage\s+([A-Z][A-Za-z0-9_]*)\s*\{", code)
+        if mm:
+            mname = mm.group(1)
+            out.setdefault(mname, set())
+            msg_stack.append((mname, brace_depth + 1))
+        elif msg_stack and brace_depth >= msg_stack[-1][1]:
+            for stmt in code.split(";"):
+                fm = re.match(
+                    r"^\s*(?:optional|repeated|singular)?\s*(?:map<[^>]+>|[A-Za-z_][A-Za-z0-9_.]*)\s+([a-zA-Z_][A-Za-z0-9_]*)\s*=\s*\d+",
+                    stmt,
+                )
+                if fm:
+                    out[msg_stack[-1][0]].add(fm.group(1))
+        brace_depth += code.count("{") - code.count("}")
+        while msg_stack and brace_depth < msg_stack[-1][1]:
+            msg_stack.pop()
 
 
 def validate_prose_symbols(
@@ -834,7 +1019,13 @@ def validate_prose_symbols(
     index: SchemaIndex,
     errors: list[str],
 ) -> None:
-    """Verify backticked `Type::Member` and `Type.field` refs match declared YAML schema types."""
+    """Verify backticked `Type::Member`, `Type.field`, and `Type { field }` match declared YAML/Proto types."""
+    variant_fields: dict[str, list[dict[str, Any]]] = {}
+    for vmap in index.enum_variants.values():
+        for vname, vfields in vmap.items():
+            variant_fields.setdefault(vname, []).append(vfields)
+    file_ext_tokens = {"md", "yaml", "yml", "json", "proto", "sql", "rs", "bl", "toml", "py", "sh", "bin"}
+
     in_code_fence = False
     for lineno, line in enumerate(lines, 1):
         if line.strip().startswith("```"):
@@ -865,42 +1056,69 @@ def validate_prose_symbols(
 
             for m in TYPE_DOT_REF_RE.finditer(snippet):
                 tname, member, is_call = m.group(1), m.group(2), m.group(3)
-                if is_call or tname not in index.types:
+                if is_call:
                     continue
-                kind = index.types[tname].get("kind")
-                if kind == "record":
-                    if member not in index.record_fields.get(tname, {}):
+                if tname in index.types:
+                    kind = index.types[tname].get("kind")
+                    if kind == "record":
+                        if member not in index.record_fields.get(tname, {}):
+                            errors.append(
+                                f"{rel_str}:{lineno}: prose references unknown field '{tname}.{member}'."
+                            )
+                    elif kind == "const_group":
+                        if member not in index.const_names.get(tname, set()):
+                            errors.append(
+                                f"{rel_str}:{lineno}: prose references unknown constant '{tname}.{member}'."
+                            )
+                    elif kind == "enum":
+                        vmap = index.enum_variants.get(tname, {})
+                        valid_enum_members = set(vmap.keys())
+                        for vfields in vmap.values():
+                            valid_enum_members.update(vfields.keys())
+                        if member not in valid_enum_members:
+                            errors.append(
+                                f"{rel_str}:{lineno}: prose references unknown enum member '{tname}.{member}'."
+                            )
+                elif tname in index.proto_messages:
+                    if member not in index.proto_messages[tname]:
+                        errors.append(
+                            f"{rel_str}:{lineno}: prose references unknown Protobuf field '{tname}.{member}'."
+                        )
+                elif tname in variant_fields:
+                    valid_vfields: set[str] = set()
+                    for vf in variant_fields[tname]:
+                        valid_vfields.update(vf.keys())
+                    if member not in valid_vfields:
                         errors.append(
                             f"{rel_str}:{lineno}: prose references unknown field '{tname}.{member}'."
                         )
-                elif kind == "const_group":
-                    if member not in index.const_names.get(tname, set()):
-                        errors.append(
-                            f"{rel_str}:{lineno}: prose references unknown constant '{tname}.{member}'."
-                        )
-                elif kind == "enum":
-                    vmap = index.enum_variants.get(tname, {})
-                    valid_enum_members = set(vmap.keys())
-                    for vfields in vmap.values():
-                        valid_enum_members.update(vfields.keys())
-                    if member not in valid_enum_members:
-                        errors.append(
-                            f"{rel_str}:{lineno}: prose references unknown enum member '{tname}.{member}'."
-                        )
+                elif member not in file_ext_tokens and len(tname) > 1:
+                    errors.append(
+                        f"{rel_str}:{lineno}: prose references unknown schema type '{tname}.{member}'."
+                    )
 
             for m in INLINE_BRACE_FIELDS_RE.finditer(snippet):
                 tname, vname, body = m.group(1), m.group(2), m.group(3)
-                if tname not in index.types:
-                    continue
                 valid_fields: set[str] | None = None
-                owner_label = tname
-                if vname:
-                    vmap = index.enum_variants.get(tname, {})
-                    if vname in vmap:
-                        valid_fields = set(vmap[vname].keys())
-                        owner_label = f"{tname}::{vname}"
-                elif index.types[tname].get("kind") == "record":
-                    valid_fields = set(index.record_fields.get(tname, {}).keys())
+                owner_label = f"{tname}::{vname}" if vname else tname
+                if tname in index.types:
+                    if vname:
+                        vmap = index.enum_variants.get(tname, {})
+                        if vname in vmap:
+                            valid_fields = set(vmap[vname].keys())
+                    elif index.types[tname].get("kind") == "record":
+                        valid_fields = set(index.record_fields.get(tname, {}).keys())
+                elif not vname and tname in index.proto_messages:
+                    valid_fields = set(index.proto_messages[tname])
+                elif not vname and tname in variant_fields:
+                    valid_fields = set()
+                    for vf in variant_fields[tname]:
+                        valid_fields.update(vf.keys())
+                else:
+                    errors.append(
+                        f"{rel_str}:{lineno}: prose inline literal references unknown schema type '{owner_label}'."
+                    )
+                    continue
                 if valid_fields is None:
                     continue
                 for raw_item in body.split(","):
@@ -1053,11 +1271,35 @@ def check_gaps(
     validate_gaps(all_referenced_gaps, normative_referenced_gaps, open_gap_ids, errors)
 
 
+PROTO_SCALAR_TYPES = {
+    "double", "float", "int32", "int64", "uint32", "uint64",
+    "sint32", "sint64", "fixed32", "fixed64", "sfixed32", "sfixed64",
+    "bool", "string", "bytes",
+}
+
+SQL_ALLOWED_COLUMN_TYPES = {
+    "UUID", "TEXT", "INTEGER", "INT", "INT4", "BIGINT", "INT8",
+    "SMALLINT", "INT2", "BOOLEAN", "BOOL", "TIMESTAMPTZ", "TIMESTAMP",
+    "DATE", "JSONB", "JSON", "BYTEA", "NUMERIC", "DECIMAL",
+    "SERIAL", "BIGSERIAL", "SMALLSERIAL", "CHAR", "VARCHAR", "INET",
+}
+
+
 def validate_proto_text(rel_str: str, text: str, errors: list[str]) -> None:
-    msg_stack: list[tuple[str, set[int]]] = []
+    # First strip /* ... */ block comments preserving newlines for accurate line numbers
+    stripped = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.DOTALL)
+    # Collect declared message and enum names (including dotted sub-types, though flat check suffices)
+    declared_types: set[str] = set()
+    for line in stripped.splitlines():
+        code = line.split("//", 1)[0]
+        for tm in re.finditer(r"\b(?:message|enum)\s+([A-Z][A-Za-z0-9_]*)\b", code):
+            declared_types.add(tm.group(1))
+
+    # Stack entries: (kind, name, entry_depth, seen_field_nums)
+    scope_stack: list[tuple[str, str, int, set[int]]] = []
     brace_depth = 0
-    msg_depths: list[int] = []
-    for lineno, line in enumerate(text.splitlines(), 1):
+
+    for lineno, line in enumerate(stripped.splitlines(), 1):
         code = line.split("//", 1)[0]
         if re.search(r"\b(float|double)\b", code):
             errors.append(
@@ -1068,31 +1310,88 @@ def validate_proto_text(rel_str: str, text: str, errors: list[str]) -> None:
                 errors.append(
                     f"{rel_str}:{lineno}: BOUND-01 violation: game-template identifier '{tok}' in engine proto."
                 )
-        mm = re.search(r"\bmessage\s+([A-Z][A-Za-z0-9_]*)\s*\{", code)
-        if mm:
-            msg_stack.append((mm.group(1), set()))
-            msg_depths.append(brace_depth + 1)
-        elif msg_stack and brace_depth == msg_depths[-1]:
-            fm = re.match(
-                r"^\s*(?:optional|repeated|singular)?\s*(?:map<[^>]+>|[A-Za-z_][A-Za-z0-9_.]*)\s+([a-zA-Z_][A-Za-z0-9_]*)\s*=\s*(\d+)\s*(?:\[.*\])?\s*;",
-                code,
-            )
-            if fm:
-                fname, fnum = fm.group(1), int(fm.group(2))
-                mname, seen_nums = msg_stack[-1]
-                if fnum <= 0 or (19000 <= fnum <= 19999):
-                    errors.append(
-                        f"{rel_str}:{lineno}: invalid Protobuf field number {fnum} on {mname}.{fname}."
-                    )
-                elif fnum in seen_nums:
-                    errors.append(
-                        f"{rel_str}:{lineno}: duplicate Protobuf field number {fnum} in message {mname} (field '{fname}')."
-                    )
-                seen_nums.add(fnum)
-        brace_depth += code.count("{") - code.count("}")
-        while msg_depths and brace_depth < msg_depths[-1]:
-            msg_stack.pop()
-            msg_depths.pop()
+
+        # Tokenize into chunks separated by '{', '}', ';' preserving order on the line
+        pos = 0
+        while pos < len(code):
+            next_brace = len(code)
+            sep_ch = ""
+            for ch_idx in range(pos, len(code)):
+                if code[ch_idx] in "{};":
+                    next_brace = ch_idx
+                    sep_ch = code[ch_idx]
+                    break
+            stmt = code[pos:next_brace].strip()
+            pos = next_brace + 1
+
+            if sep_ch == "{":
+                brace_depth += 1
+                mm = re.search(r"\bmessage\s+([A-Z][A-Za-z0-9_]*)$", stmt)
+                om = re.search(r"\boneof\s+([a-zA-Z_][A-Za-z0-9_]*)$", stmt)
+                em = re.search(r"\benum\s+([A-Z][A-Za-z0-9_]*)$", stmt)
+                if mm:
+                    scope_stack.append(("message", mm.group(1), brace_depth, set()))
+                elif om:
+                    # oneof shares field numbers with enclosing message
+                    enclosing_nums = set()
+                    for sk, _, _, snums in reversed(scope_stack):
+                        if sk == "message":
+                            enclosing_nums = snums
+                            break
+                    scope_stack.append(("oneof", om.group(1), brace_depth, enclosing_nums))
+                elif em:
+                    scope_stack.append(("enum", em.group(1), brace_depth, set()))
+            elif sep_ch == ";":
+                if stmt and scope_stack and scope_stack[-1][0] in ("message", "oneof"):
+                    # Parse field declaration inside message or oneof (handles multi-field single lines)
+                    if not stmt.startswith(("option ", "reserved ", "syntax ", "package ", "import ", "extensions ")):
+                        fm = re.match(
+                            r"^(?:optional|repeated|required|singular)?\s*(?:(map<\s*[^,>]+\s*,\s*[^>]+>)|([A-Za-z_][A-Za-z0-9_.]*))\s+([a-zA-Z_][A-Za-z0-9_]*)\s*=\s*(-?\d+)(?:\s*\[.*\])?$",
+                            stmt,
+                        )
+                        if fm:
+                            map_type, ftype, fname, fnum = fm.group(1), fm.group(2), fm.group(3), int(fm.group(4))
+                            skind, sname, _, seen_nums = scope_stack[-1]
+                            msg_owner = sname
+                            if skind == "oneof":
+                                for pk, pname, _, _ in reversed(scope_stack[:-1]):
+                                    if pk == "message":
+                                        msg_owner = pname
+                                        break
+                            if fnum <= 0 or (19000 <= fnum <= 19999) or fnum > 536870911:
+                                errors.append(
+                                    f"{rel_str}:{lineno}: invalid Protobuf field number {fnum} on {msg_owner}.{fname} (must be 1..536870911, excluding 19000..19999)."
+                                )
+                            elif fnum in seen_nums:
+                                errors.append(
+                                    f"{rel_str}:{lineno}: duplicate Protobuf field number {fnum} in message {msg_owner} (field '{fname}')."
+                                )
+                            seen_nums.add(fnum)
+                            if map_type:
+                                inner_m = re.match(r"map<\s*([^,>\s]+)\s*,\s*([^>\s]+)\s*>", map_type)
+                                if inner_m:
+                                    kt, vt = inner_m.group(1), inner_m.group(2)
+                                    for part_t in (kt, vt):
+                                        if part_t not in PROTO_SCALAR_TYPES and part_t not in declared_types:
+                                            errors.append(
+                                                f"{rel_str}:{lineno}: unknown Protobuf map type '{part_t}' on {msg_owner}.{fname}."
+                                            )
+                            elif ftype:
+                                base_t = ftype.lstrip(".")
+                                if base_t not in PROTO_SCALAR_TYPES and base_t not in declared_types:
+                                    errors.append(
+                                        f"{rel_str}:{lineno}: unknown Protobuf field type '{ftype}' on {msg_owner}.{fname}."
+                                    )
+            elif sep_ch == "}":
+                brace_depth -= 1
+                if brace_depth < 0:
+                    errors.append(f"{rel_str}:{lineno}: unmatched closing brace '}}' in Protobuf.")
+                    brace_depth = 0
+                while scope_stack and brace_depth < scope_stack[-1][2]:
+                    scope_stack.pop()
+
+    if brace_depth != 0:
+        errors.append(f"{rel_str}: unclosed Protobuf braces (net brace depth {brace_depth} at EOF).")
 
 
 def validate_sql_text(rel_str: str, text: str, errors: list[str]) -> None:
@@ -1108,22 +1407,25 @@ def validate_sql_text(rel_str: str, text: str, errors: list[str]) -> None:
             errors.append(f"{rel_str}:{lineno}: DET-01 violation: floating-point SQL column forbidden.")
 
         for col in U16_SQL_COLUMNS:
-            if re.search(rf"\b{col}\s+SMALLINT\b", no_str, re.IGNORECASE):
+            if re.search(rf"\b{col}\s+(?:SMALLINT|INT2)\b", no_str, re.IGNORECASE):
                 errors.append(
-                    f"{rel_str}:{lineno}: u16 column '{col}' MUST NOT use signed SMALLINT (max 32767 < 65535); use INTEGER."
+                    f"{rel_str}:{lineno}: u16 column '{col}' MUST NOT use signed SMALLINT/INT2 (max 32767 < 65535); use INTEGER."
                 )
             elif col in ("durability", "max_durability") and re.search(rf"(?:^|[,\(\s]){col}\s+INTEGER\b", no_str, re.IGNORECASE):
-                has_lo = bool(re.search(rf"{col}\s*>=\s*0\b", no_str, re.IGNORECASE))
-                has_hi = bool(re.search(rf"{col}\s*<=\s*65535\b", no_str, re.IGNORECASE))
-                if not (has_lo and has_hi):
+                # Strip valid `col IS NULL OR` guard before validating conjunctive range CHECK (rejects tautological OR!)
+                normalized_chk = re.sub(rf"\b{col}\s+IS\s+NULL\s+OR\b", "", no_str, flags=re.IGNORECASE)
+                has_lo = bool(re.search(rf"{col}\s*>=\s*0\b", normalized_chk, re.IGNORECASE))
+                has_hi = bool(re.search(rf"{col}\s*<=\s*65535\b", normalized_chk, re.IGNORECASE))
+                has_taut_or = bool(re.search(rf"\bCHECK\s*\([^)]*\bOR\b", normalized_chk, re.IGNORECASE))
+                if not (has_lo and has_hi) or has_taut_or:
                     errors.append(
-                        f"{rel_str}:{lineno}: u16 column '{col}' INTEGER must declare CHECK ({col} >= 0 AND {col} <= 65535)."
+                        f"{rel_str}:{lineno}: u16 column '{col}' INTEGER must declare conjunctive CHECK ({col} >= 0 AND {col} <= 65535)."
                     )
-        if re.search(r"\bSMALLINT\b", no_str, re.IGNORECASE):
+        if re.search(r"\b(?:SMALLINT|INT2)\b", no_str, re.IGNORECASE):
             for cm in re.finditer(r"(<=\s*|BETWEEN\s+\d+\s+AND\s+)(\d+)", no_str, re.IGNORECASE):
                 if int(cm.group(2)) > 32767:
                     errors.append(
-                        f"{rel_str}:{lineno}: SMALLINT column has impossible CHECK upper bound {cm.group(2)} > 32767."
+                        f"{rel_str}:{lineno}: SMALLINT/INT2 column has impossible CHECK upper bound {cm.group(2)} > 32767."
                     )
 
         for ch in no_str:
@@ -1142,9 +1444,36 @@ def validate_sql_text(rel_str: str, text: str, errors: list[str]) -> None:
     if re.search(r",\s*\)", joined):
         errors.append(f"{rel_str}: trailing comma before ')' is invalid PostgreSQL DDL.")
     valid_stmt_re = re.compile(
-        r"^(CREATE|ALTER|DROP|COMMENT|SET|DO|INSERT|BEGIN|COMMIT|GRANT|REVOKE|TRUNCATE|ANALYZE)\b",
+        r"^(?:"
+        r"CREATE\s+(?:(?:TEMP|TEMPORARY|UNLOGGED|UNIQUE|OR\s+REPLACE)\s+)*(?:TABLE|INDEX(?:\s+CONCURRENTLY)?|TYPE|VIEW|MATERIALIZED\s+VIEW|FUNCTION|TRIGGER|EXTENSION|SCHEMA|SEQUENCE|POLICY)\b"
+        r"|ALTER\s+(?:TABLE|INDEX|TYPE|VIEW|MATERIALIZED\s+VIEW|FUNCTION|TRIGGER|EXTENSION|SCHEMA|SEQUENCE|POLICY|DATABASE)\b"
+        r"|DROP\s+(?:TABLE|INDEX|TYPE|VIEW|MATERIALIZED\s+VIEW|FUNCTION|TRIGGER|EXTENSION|SCHEMA|SEQUENCE|POLICY)\b"
+        r"|(?:COMMENT|SET|DO|INSERT|BEGIN|COMMIT|GRANT|REVOKE|TRUNCATE|ANALYZE)\b"
+        r")",
         re.IGNORECASE,
     )
+
+    declared_tables: set[str] = set()
+    referenced_tables: list[str] = []
+
+    def _split_top_level_commas(body: str) -> list[str]:
+        parts: list[str] = []
+        cur: list[str] = []
+        pdepth = 0
+        for ch in body:
+            if ch == "(":
+                pdepth += 1
+            elif ch == ")":
+                pdepth -= 1
+            if ch == "," and pdepth == 0:
+                parts.append("".join(cur))
+                cur = []
+            else:
+                cur.append(ch)
+        if cur:
+            parts.append("".join(cur))
+        return parts
+
     for stmt in joined.split(";"):
         s = stmt.strip()
         if not s:
@@ -1152,6 +1481,43 @@ def validate_sql_text(rel_str: str, text: str, errors: list[str]) -> None:
         if not valid_stmt_re.match(s):
             preview = s.splitlines()[0][:60]
             errors.append(f"{rel_str}: invalid PostgreSQL DDL statement starting with '{preview}'.")
+            continue
+
+        for rm in re.finditer(r"\bREFERENCES\s+([a-zA-Z_][a-zA-Z0-9_.]*)", s, re.IGNORECASE):
+            referenced_tables.append(rm.group(1).lower())
+
+        ct_m = re.match(
+            r"^CREATE\s+(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_.]*)\s*\(",
+            s,
+            re.IGNORECASE,
+        )
+        if ct_m:
+            tname = ct_m.group(1)
+            tkey = tname.lower()
+            if tkey in declared_tables:
+                errors.append(f"{rel_str}: duplicate CREATE TABLE '{tname}'.")
+            declared_tables.add(tkey)
+            open_idx = s.find("(")
+            close_idx = s.rfind(")")
+            if open_idx != -1 and close_idx > open_idx:
+                body = s[open_idx + 1 : close_idx]
+                for item in _split_top_level_commas(body):
+                    col_line = " ".join(item.strip().split())
+                    if not col_line:
+                        continue
+                    if re.match(r"^(?:PRIMARY\s+KEY|FOREIGN\s+KEY|CONSTRAINT|UNIQUE|CHECK|EXCLUDE)\b", col_line, re.IGNORECASE):
+                        continue
+                    cm = re.match(r"^([a-zA-Z_][a-zA-Z0-9_]*)\s+([a-zA-Z_][a-zA-Z0-9_]*)", col_line)
+                    if cm:
+                        cname, ctype = cm.group(1), cm.group(2).upper()
+                        if ctype not in SQL_ALLOWED_COLUMN_TYPES:
+                            errors.append(
+                                f"{rel_str}: column '{tname}.{cname}' uses unknown/unsupported SQL type '{ctype}'."
+                            )
+
+    for ref_tbl in referenced_tables:
+        if declared_tables and ref_tbl not in declared_tables:
+            errors.append(f"{rel_str}: foreign key REFERENCES unknown table '{ref_tbl}'.")
 
 
 def validate_sample_abilities_text(
@@ -1160,12 +1526,17 @@ def validate_sample_abilities_text(
     valid_npc_tiers: set[str],
     errors: list[str],
     valid_targeting_modes: set[str] | None = None,
+    valid_damage_types: set[str] | None = None,
+    valid_damage_type_ids: set[int] | None = None,
 ) -> None:
     def _forbid_float(s: str) -> Any:
         raise ValueError(f"DET-01 violation: JSON float literal '{s}' is forbidden; use raw q32_32 integer.")
 
+    def _forbid_const(s: str) -> Any:
+        raise ValueError(f"DET-01 violation: non-finite JSON constant '{s}' is forbidden.")
+
     try:
-        data = json.loads(text, parse_float=_forbid_float)
+        data = json.loads(text, parse_float=_forbid_float, parse_constant=_forbid_const)
     except ValueError as exc:
         errors.append(f"{rel_str}: {exc}")
         return
@@ -1174,12 +1545,55 @@ def validate_sample_abilities_text(
         errors.append(f"{rel_str}: top-level JSON must be an object.")
         return
 
+    # Walk all integers in JSON to enforce strict signed i64 bounds
+    def _check_int_bounds(node: Any, ctx: str) -> None:
+        if _is_strict_int(node):
+            if node < -(1 << 63) or node > (1 << 63) - 1:
+                errors.append(f"{rel_str}: {ctx} integer {node} exceeds signed i64 range.")
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                _check_int_bounds(v, f"{ctx}.{k}")
+        elif isinstance(node, list):
+            for i, v in enumerate(node):
+                _check_int_bounds(v, f"{ctx}[{i}]")
+
+    _check_int_bounds(data, "root")
+
     abilities = data.get("abilities") or []
     status_effects = data.get("status_effects") or []
     global_events = data.get("global_events") or []
 
-    defined_ability_ids = {ab.get("ability_id") for ab in abilities if _is_strict_int(ab.get("ability_id"))}
-    defined_effect_ids = {se.get("effect_id") for se in status_effects if _is_strict_int(se.get("effect_id"))}
+    if not abilities:
+        errors.append(f"{rel_str}: 'abilities' array must be non-empty.")
+    if not status_effects:
+        errors.append(f"{rel_str}: 'status_effects' array must be non-empty.")
+
+    seen_ability_ids: set[int] = set()
+    for idx, ab in enumerate(abilities):
+        aid = ab.get("ability_id")
+        if not _is_strict_int(aid) or aid < 0 or aid > 0xFFFFFFFF:
+            errors.append(f"{rel_str}: abilities[{idx}].ability_id '{aid}' must be u32 integer >= 0.")
+        elif aid in seen_ability_ids:
+            errors.append(f"{rel_str}: duplicate ability_id {aid}.")
+        else:
+            seen_ability_ids.add(aid)
+
+    seen_effect_ids: set[int] = set()
+    for idx, se in enumerate(status_effects):
+        eid = se.get("effect_id")
+        if not _is_strict_int(eid) or eid < 0 or eid > 65535:
+            errors.append(f"{rel_str}: status_effects[{idx}].effect_id '{eid}' must be u16 integer.")
+        elif eid in seen_effect_ids:
+            errors.append(f"{rel_str}: duplicate effect_id {eid}.")
+        else:
+            seen_effect_ids.add(eid)
+
+    defined_ability_ids = seen_ability_ids
+    defined_effect_ids = seen_effect_ids
+
+    normalized_dmg_names = {d.upper() for d in (valid_damage_types or set())}
+    if "TRUEDAMAGE" in normalized_dmg_names:
+        normalized_dmg_names.add("TRUE")
 
     for idx, ab in enumerate(abilities):
         aid = ab.get("ability_id", idx)
@@ -1189,6 +1603,18 @@ def validate_sample_abilities_text(
             errors.append(
                 f"{rel_str}: ability {aid} has invalid geometry.type '{gtype}' (expected Circle|Cone|Box)."
             )
+        for dim_key in ("radius_q32_32", "width_q32_32", "length_q32_32", "angle_degrees_q32_32"):
+            if dim_key in geom and (not _is_strict_int(geom[dim_key]) or geom[dim_key] < 0):
+                errors.append(f"{rel_str}: ability {aid} geometry.{dim_key} must be non-negative integer.")
+        for tick_key in ("fuse_ticks", "cooldown_ticks", "cast_time_ticks", "lifetime_ticks"):
+            if tick_key in ab and ab[tick_key] is not None and (not _is_strict_int(ab[tick_key]) or ab[tick_key] < 0):
+                errors.append(f"{rel_str}: ability {aid} {tick_key} must be non-negative integer.")
+        dt_id = ab.get("damage_type_id")
+        if valid_damage_type_ids is not None and dt_id is not None and dt_id not in valid_damage_type_ids:
+            errors.append(f"{rel_str}: ability {aid} has unknown damage_type_id {dt_id!r}.")
+        dt_name = ab.get("damage_type")
+        if normalized_dmg_names and isinstance(dt_name, str) and dt_name.upper() not in normalized_dmg_names:
+            errors.append(f"{rel_str}: ability {aid} has unknown damage_type '{dt_name}'.")
         tmode = ab.get("targeting_mode")
         if valid_targeting_modes and tmode is not None and tmode not in valid_targeting_modes:
             errors.append(
@@ -1240,6 +1666,9 @@ def validate_sample_abilities_text(
             errors.append(
                 f"{rel_str}: global_event {gid} references undefined status_effect_id {se}."
             )
+        dt_id = ge.get("damage_type_id")
+        if valid_damage_type_ids is not None and dt_id is not None and dt_id not in valid_damage_type_ids:
+            errors.append(f"{rel_str}: global_event {gid} has unknown damage_type_id {dt_id!r}.")
         for tf in ge.get("target_filters") or []:
             if not isinstance(tf, dict) or "kind" not in tf or "value" not in tf:
                 errors.append(
@@ -1253,6 +1682,10 @@ def validate_sample_abilities_text(
                 f"{rel_str}: npc_archetypes[{idx}] has invalid default_npc_tier '{tier}' "
                 f"(valid: {sorted(valid_npc_tiers)})."
             )
+
+
+ALLOWED_SCENARIO_PROFILES = {"core-math", "wire", "arbiter", "mesh", "arpg", "infra"}
+ALLOWED_SCENARIO_GAMES = {"boids-benchmark", "arpg"}
 
 
 def validate_scenarios_text(rel_str: str, text: str, index: SchemaIndex, errors: list[str]) -> None:
@@ -1272,12 +1705,20 @@ def validate_scenarios_text(rel_str: str, text: str, index: SchemaIndex, errors:
             val = s.get(req_str)
             if not isinstance(val, str) or not val.strip():
                 errors.append(f"{rel_str}: Scenario {sid} missing non-empty '{req_str}'.")
+        prof = s.get("profile")
+        if prof not in ALLOWED_SCENARIO_PROFILES:
+            errors.append(f"{rel_str}: Scenario {sid} invalid profile '{prof}' (allowed: {sorted(ALLOWED_SCENARIO_PROFILES)}).")
+        rgame = s.get("requires_game")
+        if rgame not in ALLOWED_SCENARIO_GAMES:
+            errors.append(f"{rel_str}: Scenario {sid} invalid requires_game '{rgame}' (allowed: {sorted(ALLOWED_SCENARIO_GAMES)}).")
         tms = s.get("timeout_ms")
         if not _is_strict_int(tms) or tms <= 0:
             errors.append(f"{rel_str}: Scenario {sid} must have positive integer 'timeout_ms'.")
         assertions = s.get("assertions")
         if not isinstance(assertions, list) or not assertions or any(not isinstance(a, str) or not a.strip() for a in assertions):
             errors.append(f"{rel_str}: Scenario {sid} must declare at least one non-empty assertion.")
+        elif any(len(a.strip()) < 10 or a.strip().lower() in {"true", "ok", "pass", "none"} for a in assertions):
+            errors.append(f"{rel_str}: Scenario {sid} contains vacuous assertion.")
         blob = " ".join([str(s.get("setup", "")), *[str(a) for a in (assertions or [])]])
         for retired in RETIRED_NPC_TIERS:
             if retired in blob:
@@ -1305,12 +1746,17 @@ def check_extra_artifacts(index: SchemaIndex, errors: list[str]) -> None:
     if sample_json.exists():
         valid_tiers = set(index.enum_variants.get("NpcTier", {}).keys())
         valid_tmodes = set(index.enum_variants.get("TargetingMode", {}).keys())
+        dmg_tdef = index.types.get("DamageType") or {}
+        valid_dmg_names = {v["name"] for v in (dmg_tdef.get("variants") or [])} if dmg_tdef else None
+        valid_dmg_ids = {v["id"] for v in (dmg_tdef.get("variants") or [])} if dmg_tdef else None
         validate_sample_abilities_text(
             sample_json.relative_to(REPO_ROOT).as_posix(),
             sample_json.read_text(encoding="utf-8"),
             valid_tiers,
             errors,
             valid_targeting_modes=valid_tmodes,
+            valid_damage_types=valid_dmg_names,
+            valid_damage_type_ids=valid_dmg_ids,
         )
 
     scenarios_json = REPO_ROOT / "conformance" / "scenarios" / "scenarios_a_to_t.json"

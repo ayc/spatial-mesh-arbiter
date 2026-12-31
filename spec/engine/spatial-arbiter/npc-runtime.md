@@ -31,7 +31,7 @@ Every Arbiter-local autonomous entity stores its static `NpcTier` in `EntityCore
 Per-client NPC replication classifies visible NPCs into three distance rings with anti-flap hysteresis (`>= 250 ms` inward promote, `>= 500 ms` outward demote):
 
 - **Near (`0–35 m`)**, **Mid (`35–80 m`)**, **Far (`80–visible_radius`, default `120 m`)**; beyond `visible_radius` not replicated unless scripted.
-- **Hard per-client budget:** `32 KiB/s` and `max 64` NPC delta records per batch. Under pressure, preserve (1) lifecycle events, (2) combat-critical (`T0CombatCritical`) deltas maintaining the **`8 Hz` minimum near-field guarantee**, (3) interaction transitions, and degrade/drop `T2Ambient` first.
+- **Hard per-client budget & deterministic `T0 -> T1 -> T2 -> T3` truncation rule (`MEM-01`):** Per-client NPC replication is capped at `32 KiB/s` and `max 64` NPC delta records per batch. When more than `64` NPC deltas are eligible on a tick, select in strict priority order: (1) lifecycle despawn/spawn events, (2) all `T0CombatCritical` entities maintaining the **`8 Hz` minimum near-field guarantee** (`T0` tier), then (3) `T1LaneCreep`, (4) `T2Ambient`, and (5) `T3SocialStatic` (sorted within each tier by ascending distance then ascending `EntityId`, `DET-02`), dropping trailing `T2`/`T3` deltas first.
 
 ### 2.2 Deterministic Staggering
 

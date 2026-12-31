@@ -47,7 +47,7 @@ Normative constraints:
 
 - **Purity (`NO-IO-01`, `DET-03`):** MUST depend solely on `(subject_id, observer_id, subject_ext)`.
 - **Self-visibility:** When `subject_id == observer_id`, game templates typically return full `subject_ext` so the client can reconcile private state (for example, local resource bars or cooldown timers).
-- **Third-party redaction:** For `subject_id != observer_id`, templates MAY omit or truncate private bytes; the engine never inspects the returned byte sequence beyond enforcing schema `max_len` (`4096` bytes for both `DownstreamPayload::EntityDelta.game_ext_delta` and client-bound `EntityDeltaSnapshot.game_ext_delta`, so full self-views such as ARPG's `3617`-byte `ArpgEntityExt` serialize without truncation).
+- **Third-party redaction:** For `subject_id != observer_id`, templates MAY omit or truncate private bytes; the engine never inspects the returned byte sequence beyond enforcing schema `max_len` (`4096` bytes for both `DownstreamPayload::EntityDelta.game_ext_delta` and client-bound `EntityDeltaSnapshot.game_ext_delta`, so full self-views fit without truncation).
 - **Ghost subjects:** Border Ghosts carry no `game_ext` bytes; `game_ext_delta` is empty (`len == 0`) for Ghost-only delta updates.
 
 ---
@@ -90,7 +90,7 @@ Emitted from Arbiter to Edge Node ([`envelopes.yaml`](../../schemas/engine/envel
 
 ### 5.2 `DownstreamPayload::EntityDespawn` & `P2pPeerList`
 
-Emit `DownstreamPayload::EntityDespawn { observer_entity_id, entity_id }` (explicitly naming the recipient observer so multi-tenant Edge Nodes distinguish "B left A's view" from "B logged out") whenever a previously visible `entity_id` satisfies any of:
+Emit `DownstreamPayload::EntityDespawn { observer_entity_id, entity_id, server_tick }` (explicitly naming the recipient observer and monotonic `server_tick` so multi-tenant Edge Nodes distinguish "B left A's view" from "B logged out" and preserve monotonic drop ordering) whenever a previously visible `entity_id` satisfies any of:
 
 1. Despawned from the Arbiter (logout, cleanup, or inactive removal — emitting `observer_entity_id == entity_id` for self-despawn plus one per observing neighbor).
 2. Exited `visible_radius` (and is not retained by hysteresis).

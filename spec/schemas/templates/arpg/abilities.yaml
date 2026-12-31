@@ -5,6 +5,32 @@ imports:
   - ./stats.yaml
 
 types:
+  FalloffCurve:
+    kind: enum
+    tag_type: u8
+    doc: "Canonical Q32.32 ability distance falloff curve (T1-02 resolution)."
+    variants:
+      - { id: 0, name: Linear }
+      - { id: 1, name: InverseSquare }
+      - { id: 2, name: Step }
+      - { id: 3, name: None }
+
+  TargetFilterTag:
+    kind: const_group
+    type: u16
+    doc: "Canonical u16 target filter tag registry shared by SpellData, ArpgProjectilePayload, ArpgCrossSeamHitPayload, ArpgZonePayload, and ArpgGlobalEventPayload."
+    values:
+      - { name: ALL, value: 0 }
+      - { name: ENEMY, value: 1 }
+      - { name: ALLY, value: 2 }
+      - { name: SELF, value: 3 }
+      - { name: ALIVE, value: 4 }
+      - { name: DEAD, value: 5 }
+      - { name: STRUCTURE, value: 6 }
+      - { name: PLAYER, value: 7 }
+      - { name: NPC, value: 8 }
+      - { name: BOSS, value: 9 }
+
   DamageType:
     kind: enum
     tag_type: u8
@@ -145,6 +171,7 @@ types:
       - { name: impact_direction, type: Vec2F }
       - { name: context, type: CombatContext }
       - { name: cascade_ability_id, type: "option<u32>" }
+      - { name: target_filters, type: "vec<u16>", max_len: 16 }
 
   ArpgZonePayload:
     kind: record

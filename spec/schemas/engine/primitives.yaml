@@ -102,16 +102,20 @@ types:
 
   GhostUpdate:
     kind: record
-    doc: "Unreliable/reliable intra-mesh Ghost kinematic projection. When is_keyframe is true (periodic keyframe or RequestGhostKeyframe reply), receiver snaps position/velocity unconditionally to repair Degraded Ghosts."
+    doc: "Unreliable/reliable intra-mesh Ghost kinematic projection. Receivers drop stale updates where source_tick < ghost.last_update_tick BEFORE evaluating is_keyframe."
     fields:
       - { name: entity_id, type: EntityId }
       - { name: source_arbiter_id, type: u32 }
       - { name: source_tick, type: u64 }
       - { name: position, type: Vec2F }
       - { name: velocity, type: Vec2F }
+      - { name: facing, type: q32_32, doc: "Orientation angle in radians mirrored from EntityCore.facing." }
+      - { name: radius, type: q32_32, doc: "Entity collision radius in meters mirrored from EntityCore.radius." }
+      - { name: is_active, type: bool, doc: "Whether the source entity is currently active in-world." }
       - { name: movement_class, type: GhostMovementClass }
       - { name: group_tag, type: u32, doc: "Game-blind entity group tag mirrored from EntityCore.group_tag (e.g., Boids flock_id)." }
       - { name: is_keyframe, type: bool }
+      - { name: game_ext_summary, type: bytes, max_len: 128, doc: "Bounded opaque game-template summary (e.g., compact faction/status header) for cross-seam Ghost target filtering (BOUND-01)." }
 
   LedgerInsertResult:
     kind: enum

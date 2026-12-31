@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "profile": "arbiter",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "split_multipart_wal_cutover_barrier": {
+    "snapshot_tick": 100,
+    "cutover_tick": 103,
+    "wal_parts": [
+      {
+        "tick": 101,
+        "seq_in_tick": 0,
+        "is_tick_final": true
+      },
+      {
+        "tick": 102,
+        "seq_in_tick": 0,
+        "is_tick_final": false
+      }
+    ],
+    "expected_last_applied_before_final_part": 101,
+    "expected_can_promote_at_tick_103_before_final": false,
+    "expected_parent_state_at_tick_103": "CutoverFrozen",
+    "pre_promotion_buffered_proposals": 2,
+    "parent_tokens_charged_during_cutover_frozen": false,
+    "final_wal_part": {
+      "tick": 102,
+      "seq_in_tick": 1,
+      "is_tick_final": true
+    },
+    "expected_last_applied_after_final_part": 102,
+    "expected_can_promote_after_final_part": true,
+    "expected_child_promotion_msg": "SplitPromoted",
+    "expected_buffered_proposals_replayed_no_double_charge": 2
+  },
+  "split_abort_unfreezes_parent": {
+    "cutover_tick": 103,
+    "parent_initial_state": "CutoverFrozen",
+    "trigger": "AbortOrPromotionTimeout",
+    "timeout_ticks": 60,
+    "expected_parent_action": "UnfreezeRollbackToCutoverMinusOne",
+    "expected_final_owner": "ParentArbiter",
+    "expected_entity_loss_or_duplication": false
+  },
+  "merge_pre_cutover_collision_aborts_before_ready": {
+    "absorbing_live_entity_ids": [
+      10,
+      42
+    ],
+    "retiring_snapshot_entity_ids": [
+      42,
+      99
+    ],
+    "expected_collision_entity_ids": [
+      42
+    ],
+    "expected_merge_ready_emitted": false,
+    "expected_abort_emitted": true,
+    "expected_final_retiring_owner": "RetiringArbiter"
+  },
+  "merge_clean_cutover_and_zone_transfer": {
+    "snapshot_tick": 200,
+    "cutover_tick": 202,
+    "absorbing_live_entity_ids": [
+      10,
+      11
+    ],
+    "retiring_entities": [
+      {
+        "entity_id": 55,
+        "edge_udp_endpoint": "10.0.1.3:7100"
+      }
+    ],
+    "attached_zones": [
+      {
+        "zone_id": 9223372045444710401,
+        "attached_entity": 55
+      }
+    ],
+    "static_zones": [
+      {
+        "zone_id": 9223372045444710402,
+        "attached_entity": null,
+        "position_in_retiring_bounds": true
+      }
+    ],
+    "expected_ghost_simultaneous_with_authoritative": false,
+    "expected_single_owner_zone_pulse": true,
+    "expected_promotion_msg": "MergePromoted"
+  }
+}

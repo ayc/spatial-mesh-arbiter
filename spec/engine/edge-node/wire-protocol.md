@@ -94,11 +94,13 @@ Edge validates every incoming `ClientEnvelope` in strict order:
 | `EntityNotFound` | `7` | Target or actor entity absent on Arbiter. |
 | `Unauthenticated` | `8` | Missing or expired session context. |
 | `PayloadTooLarge` | `9` | Frame exceeds `MAX_CLIENT_WS_FRAME_BYTES`. |
+| `TopologyMismatch` | `10` | Proposal targeted an expired split/merge `topology_epoch` after forwarding drain expiry. |
+| `GameRuleRejected` | `11` | Game plugin rejected valid wire intent on gameplay rules (`ActionOutcome.rejection`). |
 
 ---
 
-## 6. Auth Lifecycle & Open Gap
+## 6. Auth Lifecycle (`T2-04` Resolution)
 
 - Session bootstrap uses `ClientControlPayload::ClientHello(AuthRequest)` → `EdgeEnvelope::AuthResponse(AuthResult)`.
-- Mid-session expiry triggers `EdgeEnvelope::AuthRefreshRequired { expires_in_ms }` and expects `ClientControlPayload::AuthRefresh { refresh_token }`.
-- `GAP(T2-04)`: Exact cryptographic token format/signing scheme, Edge local verification vs. Meta introspection cache, and single-use refresh-token rotation lifetime remain open in [`spec/gaps/T2-04-session-lifecycle-and-auth.md`](../../gaps/T2-04-session-lifecycle-and-auth.md).
+- `AuthRequest.account_token` MUST be an **Ed25519-signed short-lived JWT/binary token** (`3600s` access TTL, carrying `sub: account_id`, `jti: uuid`, `iat`, `exp`, `key_id`). Edge Nodes verify signatures locally against cached Meta Ed25519 public JWKS/keys and check `session:revoked:{jti}` in Redis / pushed invalidations.
+- Mid-session expiry triggers `EdgeEnvelope::AuthRefreshRequired { expires_in_ms }` and expects `ClientControlPayload::AuthRefresh { refresh_token }`. Refresh tokens are single-use rotating opaque tokens (`SHA-256`-hashed in Postgres/Redis, `604800s` / 7-day token TTL, `30`-day max chain lifetime from login); presenting an already-consumed refresh token immediately revokes the token family and disconnects the session.

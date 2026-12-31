@@ -233,12 +233,62 @@ types:
       - { name: modifiers, type: "vec<StatModifier>", max_len: 4 }
       - { name: pulse_payload, type: "option<bytes>", max_len: 64, doc: "Encoded ArpgDotPulsePayload (48 B incl. 2B version prefix <= 64 B cap)." }
 
+  ActiveCastState:
+    kind: record
+    doc: "In-progress channeled/cast ability state tracked inside ArpgEntityExt across ticks and cell transfers."
+    fields:
+      - { name: ability_id, type: u32 }
+      - { name: target_pos, type: Vec2F }
+      - { name: target_id, type: "option<EntityId>" }
+      - { name: remaining_ticks, type: u32 }
+      - { name: interruptible, type: bool }
+
+  ArpgMetaCommandType:
+    kind: const_group
+    type: u16
+    doc: "Canonical ARPG command_type IDs routed through MeshInternalEvent::GameMetaCommand and plugin apply_meta_command."
+    values:
+      - { name: UPDATE_BASE_STATS, value: 0 }
+      - { name: SPAWN_WORLD_LOOT, value: 1 }
+      - { name: APPLY_CONSUMABLE, value: 2 }
+
+  ArpgMetaCommand:
+    kind: enum
+    tag_type: u16
+    doc: "ARPG Meta-to-Arbiter opaque command payload (game_schema_version = 2) unified via GameMetaCommand (<= 4096 B incl. 2B version prefix)."
+    variants:
+      - id: 0
+        name: UpdateBaseStats
+        fields:
+          - { name: offensive, type: OffensiveStats }
+          - { name: defensive, type: DefensiveStats }
+          - { name: secondary, type: SecondaryAttributes }
+          - { name: max_hp, type: i64 }
+          - { name: max_resource, type: i64 }
+      - id: 1
+        name: SpawnWorldLoot
+        fields:
+          - { name: drop_id, type: uuid }
+          - { name: base_item_id, type: u16 }
+          - { name: quality_tier, type: u8 }
+          - { name: quantity, type: u32 }
+          - { name: position, type: Vec2F }
+      - id: 2
+        name: ApplyConsumable
+        fields:
+          - { name: tx_id, type: uuid }
+          - { name: item_id, type: u32 }
+          - { name: restore_hp, type: i64 }
+          - { name: restore_resource, type: i64 }
+          - { name: apply_effect_id, type: "option<u16>" }
+
   ArpgEntityExt:
     kind: record
-    doc: "Opaque ARPG game extension carried inside engine EntityRecord.game_ext (ADR-0003 §6.1). Exact worst-case encoded size with 2-byte game_schema_version prefix is 3617 bytes <= 4096 bytes."
+    doc: "Opaque ARPG game extension carried inside engine EntityRecord.game_ext (ADR-0003 §6.1, game_schema_version = 2). Exact worst-case encoded size with 2-byte game_schema_version prefix is 3662 bytes <= 4096 bytes."
     fields:
       - { name: hp, type: i64 }
       - { name: max_hp, type: i64 }
+      - { name: barrier_hp, type: i64, default: 0, doc: "Absorptive barrier/shield pool drained before hp during Phase 2 resolution (T1-03)." }
       - { name: resource, type: i64 }
       - { name: max_resource, type: i64 }
       - { name: level, type: u16 }
@@ -251,6 +301,7 @@ types:
       - { name: secondary, type: SecondaryAttributes }
       - { name: is_invulnerable, type: bool, default: false }
       - { name: resurrect_window_ticks, type: "option<u32>" }
+      - { name: active_cast, type: "option<ActiveCastState>" }
 
   ArpgEntityDelta:
     kind: record

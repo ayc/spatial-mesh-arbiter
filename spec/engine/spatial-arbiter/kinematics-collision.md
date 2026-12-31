@@ -50,8 +50,8 @@ else:
 
 When validating an accepted `EngineAction::Movement` proposal in Step 5, the Arbiter enforces:
 
-1. `dt_ticks = min(u64_sub_sat(current_tick, entity.core.last_movement_tick), 15)` (bounded by `MAX_GHOST_GAP_TICKS` to prevent lag-burst teleportation).
-2. `max_disp = fx_add_sat(fx_div_trunc_sat(fx_mul_floor_sat(entity.core.move_speed, fx_from_i32(dt_ticks)), TICK_HZ_Q32), live_config.ghost_anomaly_margin)`.
+1. `dt_ticks = min(u64_sub_sat(current_tick, entity.core.last_movement_tick), 15)` (bounded by `MAX_GHOST_GAP_TICKS` to prevent lag-burst teleportation) and `effective_time = fx_mul_floor_sat(dilation_factor, entity.core.time_scale)`.
+2. `step_time = fx_mul_floor_sat(effective_time, fx_from_i32(dt_ticks))` and `max_disp = fx_add_sat(fx_div_trunc_sat(fx_mul_floor_sat(entity.core.move_speed, step_time), TICK_HZ_Q32), live_config.ghost_anomaly_margin)` (scaling speed allowance smoothly by KiDi `effective_time` so dilated actors cannot outrun simulated time).
 3. If `fx_hypot_floor(delta.x, delta.y) <= max_disp` and `not static_grid.is_colliding(new_pos)`, update `position`, `velocity`, `facing`, and `last_movement_tick`.
 4. Otherwise, reject the illegal step silently and rely on the next downstream `DownstreamPayload::EntityDelta` (carrying `server_tick` and `last_acked_client_seq`) to snap the client back to the authoritative position.
 

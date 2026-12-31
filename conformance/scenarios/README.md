@@ -6,19 +6,21 @@ This directory defines the language-agnostic integration conformance suite (Scen
 
 | Profile | Required Vectors / Scenarios | Target Implementations |
 | :--- | :--- | :--- |
-| `core-math` | `fixed_q32_32.json`, `dilation_curve.json`, `collision_geometry.json` | Rust, Blood, any language |
-| `wire` | `wire_frames/pilot_frames.json`, `wire_frames/engine_frames.json` | Rust, Blood, any language |
-| `arbiter` | `idempotency_ledger.json`, `movement_drain_ordering.json`, `metronome_slew.json`, `token_bucket.json`, `ghost_classification.json` | Rust, Blood (pure `tick()`) |
+| `core-math` | `fixed_q32_32.json`, `dilation_curve.json`, `collision_geometry.json`, `boids_steering.json` | Rust, Blood, any language |
+| `wire` | `wire_frames/pilot_frames.json`, `wire_frames/engine_frames.json`, `wire_frames/arpg_frames.json`, `rudp_window.json` | Rust, Blood, any language |
+| `arbiter` | `idempotency_ledger.json`, `movement_drain_ordering.json`, `metronome_slew.json`, `token_bucket.json`, `ghost_classification.json`, `protocol_handoff.json`, `protocol_split_merge.json` | Rust, Blood (pure `tick()`) |
 | `mesh` (Boids) | Engine Scenarios **A, B, C, D, E, F, G, H, K, L, M, N, P, Q, R, S, T** | Rust full reference mesh |
-| `arpg` | Adds ARPG Meta/Combat Scenarios **I, J, O** + Phase 5 ARPG vectors | Rust ARPG template |
+| `arpg` | Adds ARPG Meta/Combat Scenarios **I, J, O** + `arpg_combat_math.json` + `wire_frames/arpg_frames.json` | Rust ARPG template |
 
 ## 2. Mini-Mesh Local Sandbox Config
 
-To trigger R-Tree splits, handoffs, Ghost propagation, and Kinematic Dilation on a single workstation, conformance runs override `BootConfig` / `LiveConfig` / Controller limits as follows:
+To trigger R-Tree splits, handoffs, merges, logout expiry, Ghost propagation, and Kinematic Dilation within fast conformance timeouts, runs override `BootConfig` / `LiveConfig` / Controller limits as follows:
 
 - `max_entities_per_arbiter`: `10`
 - `min_cell_size_meters`: `"20.0"` (`q32_32`)
 - `keyframe_interval_ticks`: `10`
+- `merge_hysteresis_seconds`: `2` (Scenario H)
+- `logout_fuse_ticks`: `180` (3s override on `LiveConfig.logout_fuse_ticks`, Scenario L)
 - `dilation.safe_entity_threshold`: `10` (local Mini-Mesh override)
 - `dilation.critical_entity_threshold`: `30` (local Mini-Mesh override)
 - `dilation.minimum_dilation_factor`: `"0.2"`
@@ -28,9 +30,9 @@ To trigger R-Tree splits, handoffs, Ghost propagation, and Kinematic Dilation on
 
 Implementations running the `mesh` profile MUST expose a local-only (loopback `127.0.0.1`, disabled in production builds) HTTP/JSON test-control and metrics endpoint:
 
-- `GET /metrics/snapshot` — Returns JSON counters & gauges: `current_tick`, `entity_count`, `projectile_count`, `dilation_factor_raw`, `pacing_offset_us`, `data_epoch`, `ledger_overflow_drops`, `merge_overflow_drops`, `queue_full_rejects`, `active_arbiters`, `bounds`.
-- `POST /test-control/inject` — Deterministic fault injection for Scenarios D, E, F, G, P, Q, R, S:
-  - `delay_topology_ms`, `drop_sync_heartbeat_for_ms`, `inject_sync_tick_delta`, `override_edge_data_epoch`, `pause_controller_rpc`, `force_crash_after_prepare`.
+- `GET /metrics/snapshot` — Returns JSON counters & gauges: `current_tick`, `entity_count`, `projectile_count`, `dilation_factor_raw`, `pacing_offset_us`, `data_epoch`, `ledger_overflow_drops`, `merge_overflow_drops`, `queue_full_rejects`, `ghost_updates_received`, `cross_border_opaque_relays_applied`, `active_arbiters`, `bounds`.
+- `POST /test-control/inject` — Deterministic fault injection for Scenarios D, E, F, G, H, L, P, Q, R, S:
+  - `delay_topology_ms`, `drop_sync_heartbeat_for_ms`, `inject_sync_tick_delta`, `override_edge_data_epoch`, `pause_controller_rpc`, `force_crash_after_prepare`, `trigger_merge_hysteresis`, `compress_orphan_ttl_ms`.
 
 ## 4. Swarm Tester Driver (`T4-02` Resolution)
 

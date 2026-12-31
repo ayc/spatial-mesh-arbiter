@@ -150,18 +150,27 @@
     },
     "replay_after_on_tick_start_103_expected": "Duplicate"
   },
-  "entity_handoff_recent_ledger_saturated": {
+  "entity_handoff_saturation_latch_expiry": {
     "current_tick": 200,
     "entity_id": 55,
     "unrelated_entity_id": 56,
     "expected_import_report": {
       "entity_id": 55,
-      "latch_expires_at_tick": 260,
+      "saturation_latch_expires_at_tick": 260,
+      "had_overflow": false
+    },
+    "repeat_crossing_report": {
+      "entity_id": 55,
+      "saturation_latch_expires_at_tick": 260,
       "had_overflow": false
     },
     "known_key_expected": "Duplicate",
     "unknown_key_expected": "Overflow",
     "unrelated_entity_expected": "Inserted"
+  },
+  "deterministic_id_derivation": {
+    "derived_spawn_event_id": "b42b883a-4b94-54d5-b2b0-55ee1c6b9331",
+    "derived_impact_id": "9fca334b-f39c-5b57-a946-f1332b90d828"
   },
   "future_saturated_entity_handoff_isolation": {
     "import_at_tick": 100,
@@ -170,7 +179,7 @@
     "future_impact_tick": 101,
     "expected_import_report": {
       "entity_id": 77,
-      "latch_expires_at_tick": 161,
+      "saturation_latch_expires_at_tick": 161,
       "had_overflow": false
     },
     "retained_key_at_101_expected": "Duplicate",

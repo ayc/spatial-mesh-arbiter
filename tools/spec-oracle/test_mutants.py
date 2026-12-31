@@ -256,8 +256,30 @@ def test_collision_los_and_separation_mutants() -> None:
     assert coinc["expected_push_a"]["x"] > 0 and coinc["expected_push_b"]["x"] < 0
 
     # 6. Cone radius check: point along +X (0 deg) outside radius=5 -> False
-    cone_rad_fail = col["cone_point_cases"][-1]
-    assert cone_rad_fail["px"] == oracle.fx_from_i32(6) and cone_rad_fail["expected"] is False
+    cone_rad_fail = next(c for c in col["cone_point_cases"] if c["px"] == oracle.fx_from_i32(6))
+    assert cone_rad_fail["expected"] is False
+
+
+    # Mutant 4: negative Y cone & swept Circle + homing clamp mutants
+    neg_y_cone = col["cone_point_cases"][-2]
+    assert neg_y_cone["dir_y"] == -oracle.ONE and neg_y_cone["expected"] is True
+    assert col["swept_circle_point_cases"][0]["expected"] is True
+    assert col["swept_circle_point_cases"][1]["expected"] is False
+    for sc in col["swept_circle_point_cases"]:
+        assert oracle.swept_circle_overlaps_point(
+            sc["p0x"], sc["p0y"], sc["p1x"], sc["p1y"], sc["radius"], sc["px"], sc["py"]
+        ) == sc["expected"]
+    for hc in col["homing_steer_cases"]:
+        nvx, nvy = oracle.homing_steer_step(
+            hc["vx"], hc["vy"], hc["px"], hc["py"], hc["tx"], hc["ty"], hc["max_turn_rate_rad_per_tick"]
+        )
+        assert (nvx, nvy) == (hc["expected_vx"], hc["expected_vy"])
+    # Mutant: ignoring max_turn_rate on clamped_positive_turn snaps directly to +Y instead of turning smoothly
+    clamped_h = col["homing_steer_cases"][1]
+    unconstrained = oracle.homing_steer_step(
+        clamped_h["vx"], clamped_h["vy"], clamped_h["px"], clamped_h["py"], clamped_h["tx"], clamped_h["ty"], 0
+    )
+    assert unconstrained != (clamped_h["expected_vx"], clamped_h["expected_vy"])
 
 
 def test_ledger_future_skew_and_merge_mutants() -> None:
@@ -288,11 +310,21 @@ def test_ledger_future_skew_and_merge_mutants() -> None:
     assert src_sat["expected_merge_result"]["saturated"] is True
     assert src_sat["unseen_key_expected"] == "Overflow"
 
-    # EntitySnapshot.recent_ledger_saturated isolated per-entity latch proof (zero cross-entity contagion!)
-    sat = data["entity_handoff_recent_ledger_saturated"]
+    # EntitySnapshot.saturation_latch_expires_at_tick isolated per-entity latch + non-extension proof!
+    sat = data["entity_handoff_saturation_latch_expiry"]
     assert sat["known_key_expected"] == "Duplicate"
     assert sat["unknown_key_expected"] == "Overflow"
     assert sat["unrelated_entity_expected"] == "Inserted"
+    assert sat["repeat_crossing_report"]["saturation_latch_expires_at_tick"] == 260, (
+        "repeat crossing must not blindly extend saturation_latch_expires_at_tick"
+    )
+
+    # Deterministic UUIDv5 ID derivation proof
+    did = data["deterministic_id_derivation"]
+    assert did["derived_spawn_event_id"] == oracle.derive_event_id(
+        b"SPAWN", "88888888-9999-4aaa-8bbb-cccccccccccc", arbiter_id=1, current_tick=600, ordinal=0
+    )
+    assert did["derived_impact_id"] == oracle.derive_impact_id((1 << 63) | (1 << 32) | 5, 2, 607)
 
     # Future saturated entity handoff isolation proof (catches both future double-apply AND global contagion!)
     fut_sat = data["future_saturated_entity_handoff_isolation"]
@@ -353,6 +385,12 @@ def test_token_bucket_and_ghost_mutants() -> None:
         obstacles=[tuple(r) for r in kf_case["obstacles"]], is_keyframe=False,
     )
     assert no_kf_mutant == "DegradeGhost", "keyframe vector failed to catch missing is_keyframe bypass"
+    # Stale out-of-order source_tick < last_tick even WITH is_keyframe=True -> DropStale (catches keyframe-before-stale mutant!)
+    assert cases[8]["is_keyframe"] is True and cases[8]["expected_result"] == "DropStale"
+    # Expired current_tick - source_tick >= 60 -> DropExpired
+    assert cases[9]["is_keyframe"] is True and cases[9]["expected_result"] == "DropExpired"
+    # Negative Y-axis anomaly jump -> DegradeGhost
+    assert cases[10]["expected_result"] == "DegradeGhost"
 
 
 def test_boids_steering_and_relay_mutants() -> None:
@@ -400,7 +438,7 @@ def test_wire_codec_and_frame_integrity() -> None:
     decoded_move = codec.decode_strict("ClientMovementInput", bytes.fromhex(ce["value"]["payload"]))
     assert decoded_move["client_seq"] == ce["value"]["client_seq"]
 
-    # Verify Commit.commit_tick == final_snapshot.handoff_tick and Prepare TTL == 240 on both handoff protocols!
+    # Verify Commit.commit_tick == final_snapshot.handoff_tick, Prepare TTL == 420, and both CommitAck bools!
     for htype in ("ProjectileHandoffMessage", "EntityHandoffMessage"):
         commit = next(
             r for r in ef["valid_records"] if r["type"] == htype and r["value"]["variant"] == "Commit"
@@ -411,11 +449,17 @@ def test_wire_codec_and_frame_integrity() -> None:
         prep = next(
             r for r in ef["valid_records"] if r["type"] == htype and r["value"]["variant"] == "Prepare"
         )
-        assert prep["value"]["prepare_expiry_tick"] - prep["value"]["commit_tick"] == 240, (
-            f"{htype}::Prepare shadow TTL must be 240 ticks (> 180-tick RUDP timeout)"
+        assert prep["value"]["prepare_expiry_tick"] - prep["value"]["commit_tick"] == 420, (
+            f"{htype}::Prepare shadow TTL must be 420 ticks"
         )
+        cack_vals = {
+            r["value"]["accepted"]
+            for r in ef["valid_records"]
+            if r["type"] == htype and r["value"]["variant"] == "CommitAck"
+        }
+        assert cack_vals == {True, False}, f"{htype}::CommitAck must cover both accepted=True and False"
 
-    # Verify COMPLETE enum variant coverage across all major engine wire envelopes!
+    # Verify COMPLETE enum variant coverage across all 11 major engine wire envelopes!
     for enum_name in (
         "ControllerCommand",
         "DownstreamPayload",
@@ -426,20 +470,24 @@ def test_wire_codec_and_frame_integrity() -> None:
         "EdgeControlMessage",
         "ProjectileHandoffMessage",
         "EntityHandoffMessage",
+        "SplitHandoffMessage",
+        "MergeHandoffMessage",
     ):
         covered = {r["value"]["variant"] for r in ef["valid_records"] if r["type"] == enum_name}
         expected = {v["name"] for v in codec.types[enum_name]["variants"]}
         assert covered == expected, f"missing {enum_name} vectors: {expected - covered}"
 
-    # Verify WorldSnapshot 65,536-byte batching proof
+    # Verify WorldSnapshot 65,536-byte batching + 512/256 count-cap proofs
     ws_proof = ef["world_snapshot_batching_proof"]
     assert ws_proof["unchunked_wrapped_bytes"] > 65536
     assert ws_proof["expected_frame_count"] == 2
     assert ws_proof["expected_entities_per_frame"] == [15, 1]
     assert all(sz <= 65536 for sz in ws_proof["expected_wrapped_frame_bytes"])
     assert ws_proof["first_frame_first_entity_id"] == 10
+    assert ws_proof["count_513_entities_proof"] == [512, 1]
+    assert ws_proof["count_257_despawns_proof"] == [256, 1]
 
-    # Verify pilot_frames.json RUDP ACK-only + malformed auth/replay/msg_type rejections!
+    # Verify pilot_frames.json RUDP ACK-only + malformed auth/replay/msg_type/ACK_ONLY rejections!
     pf = json.loads((VECTORS_DIR / "wire_frames" / "pilot_frames.json").read_text(encoding="utf-8"))
     key = bytes.fromhex(pf["authenticated_rudp_ghost_update"]["hmac_key_hex"])
     valid_msg_types = set(codec.consts["WireMessageType"].values())
@@ -447,6 +495,8 @@ def test_wire_codec_and_frame_integrity() -> None:
     oracle.verify_rudp_datagram({2: key, 3: key}, bytes.fromhex(pf["authenticated_rudp_ghost_update"]["full_datagram_hex"]), valid_msg_types, seen)
     _, ack_mt, ack_pl = oracle.verify_rudp_datagram({2: key, 3: key}, bytes.fromhex(pf["authenticated_rudp_ack_only"]["full_datagram_hex"]), valid_msg_types, seen)
     assert ack_mt == 0 and ack_pl == b""
+    mal_rudp_names = {m["name"] for m in pf["malformed_rudp_datagrams"]}
+    assert {"rudp_ack_only_wrong_channel", "rudp_ack_only_zero_seq", "rudp_ack_only_nonempty_payload"} <= mal_rudp_names
     for rmc in pf["malformed_rudp_datagrams"]:
         try:
             oracle.verify_rudp_datagram({2: key, 3: key}, bytes.fromhex(rmc["hex"]), valid_msg_types, seen)
@@ -454,12 +504,124 @@ def test_wire_codec_and_frame_integrity() -> None:
         except oracle.WireDecodeError as exc:
             assert exc.code == rmc["expected_error"], (rmc["name"], exc.code)
 
-    # Verify arpg_frames.json covers ArpgCrossSeamHitPayload and has no logout_fuse_ticks on ArpgEntityExt
+    # Verify arpg_frames.json covers game_schema_version=2, 3/3 ArpgMetaCommand, 8/8 ArpgHardEvent, & v1 rejection
     af = json.loads((VECTORS_DIR / "wire_frames" / "arpg_frames.json").read_text(encoding="utf-8"))
+    assert af["game_schema_version"] == 2
     arpg_types = {r["type"] for r in af["valid_records"]}
     assert "ArpgCrossSeamHitPayload" in arpg_types
     arpg_ext = next(r for r in af["valid_records"] if r["type"] == "ArpgEntityExt")
     assert "logout_fuse_ticks" not in arpg_ext["value"]
+    assert "barrier_hp" in arpg_ext["value"] and "active_cast" in arpg_ext["value"]
+    for aenum in ("ArpgMetaCommand", "ArpgHardEvent", "FalloffCurve"):
+        covered = {
+            r["value"] if isinstance(r["value"], str) else r["value"]["variant"]
+            for r in af["valid_records"]
+            if r["type"] == aenum
+        }
+        expected = {v["name"] for v in codec.types[aenum]["variants"]}
+        assert covered == expected, f"missing {aenum} vectors: {expected - covered}"
+
+    vp = af["versioned_payloads"]
+    for ok_key in ("versioned_entity_ext_v2", "versioned_meta_command_v2"):
+        item = vp[ok_key]
+        assert oracle.decode_arpg_versioned(codec, item["type"], bytes.fromhex(item["hex"])) == item["expected_value"]
+    for bad_key in ("versioned_entity_ext_v1_rejected", "versioned_meta_command_v1_rejected"):
+        item = vp[bad_key]
+        try:
+            oracle.decode_arpg_versioned(codec, item["type"], bytes.fromhex(item["hex"]))
+            raise AssertionError(f"failed to reject {bad_key}")
+        except oracle.WireDecodeError as exc:
+            assert exc.code == item["expected_error"]
+
+
+def test_handoff_and_split_merge_mutants() -> None:
+    ph = json.loads((VECTORS_DIR / "protocol_handoff.json").read_text(encoding="utf-8"))
+    assert ph["prepare_shadow_ttl_ticks"] == 420
+    assert ph["rudp_retransmit_timeout_ticks"] == 180
+    by_name = {c["name"]: c for c in ph["cases"]}
+    assert by_name["boundary_exact_lease_commits"]["expected"]["sender_action"] == "CommitPromoted"
+    assert by_name["late_ack_aborts_insufficient_lease"]["expected"]["sender_action"] == "AbortInsufficientLease"
+    assert by_name["late_ack_aborts_insufficient_lease"]["expected"]["final_owner"] == "Sender"
+    assert by_name["expired_shadow_live_receiver_rollback"]["expected"]["commit_ack_accepted"] is False
+    assert by_name["expired_shadow_live_receiver_rollback"]["expected"]["final_owner"] == "Sender"
+    assert by_name["unknown_handoff_live_receiver_rollback"]["expected"]["commit_ack_accepted"] is False
+    for c in ph["cases"]:
+        actual = oracle.simulate_handoff_lease(
+            c["source_tick"], c["commit_tick"], c["ack_arrival_tick"], c["commit_arrival_tick"], c["receiver_knows_handoff"]
+        )
+        assert actual == c["expected"], c["name"]
+
+    psm = json.loads((VECTORS_DIR / "protocol_split_merge.json").read_text(encoding="utf-8"))
+    sm = psm["split_multipart_wal_cutover_barrier"]
+    assert sm["expected_can_promote_at_tick_103_before_final"] is False
+    assert sm["expected_last_applied_before_final_part"] == 101
+    assert sm["expected_can_promote_after_final_part"] is True
+    assert psm["split_abort_unfreezes_parent"]["expected_final_owner"] == "ParentArbiter"
+    mc = psm["merge_pre_cutover_collision_aborts_before_ready"]
+    assert mc["expected_merge_ready_emitted"] is False and mc["expected_abort_emitted"] is True
+
+
+def test_rudp_window_mutants() -> None:
+    rw = json.loads((VECTORS_DIR / "rudp_window.json").read_text(encoding="utf-8"))
+    assert rw["rudp_reliable_window"] == 32
+    assert rw["rudp_sender_queue_max"] == 1024
+    assert rw["seq33_when_window_full"]["status"] == "WindowFullQueued"
+    assert rw["selective_ack_leaving_seq1_unacked"]["promoted_seqs"] == []
+    assert rw["head_ack_seq1_promotes_seq33"]["promoted_seqs"] == [33]
+    assert rw["sender_queue_full_backpressure"]["status"] == "QueueFull"
+    assert rw["exponential_rto_schedule_ticks"] == [3, 6, 12, 24, 30, 30]
+
+
+def test_arpg_combat_math_mutants() -> None:
+    acm = json.loads((VECTORS_DIR / "arpg_combat_math.json").read_text(encoding="utf-8"))
+    base_s = acm["stat_compilation_cases"][0]
+    assert oracle.compile_arpg_stats(
+        base_s["level"], base_s["vigor"], base_s["agility"], base_s["endurance"], base_s["intellect"],
+        base_s["perception"], base_s["willpower"], base_s["spirit"], base_s["attunement"], base_s["fortune"],
+        modifiers=[tuple(m) for m in base_s["modifiers"]],
+    ) == base_s["expected"]
+    # Mutant: linear 0.02*agility above 100 gives ~8.0 m/s instead of ~7.25 m/s!
+    linear_move_mutant = oracle.fx_add_sat(oracle.fx_from_i32(5), 150 * oracle.fx_parse_decimal("0.02"))
+    assert base_s["expected"]["move_speed"] < linear_move_mutant
+    assert abs(base_s["expected"]["move_speed"] - oracle.fx_parse_decimal("7.25")) < 1000
+
+    pass4 = acm["stat_compilation_cases"][1]
+    assert oracle.compile_arpg_stats(
+        pass4["level"], pass4["vigor"], pass4["agility"], pass4["endurance"], pass4["intellect"],
+        pass4["perception"], pass4["willpower"], pass4["spirit"], pass4["attunement"], pass4["fortune"],
+        modifiers=[tuple(m) for m in pass4["modifiers"]],
+    ) == pass4["expected"]
+    # Mutant: eager per-modifier clamp at 0.75 before -0.35 would give 0.40 instead of ~0.70!
+    eager_clamp_mutant = oracle.fx_sub_sat(oracle.fx_parse_decimal("0.75"), oracle.fx_parse_decimal("0.35"))
+    assert pass4["expected"]["crit_chance"] > eager_clamp_mutant
+    assert abs(pass4["expected"]["crit_chance"] - oracle.fx_parse_decimal("0.70")) < 1000
+
+    for fc in acm["falloff_curve_cases"]:
+        assert oracle.compute_falloff_multiplier(fc["curve"], fc["dist"], fc["norm_radius"]) == fc["expected_multiplier"]
+
+    by_hit = {h["name"]: h for h in acm["hit_pipeline_cases"]}
+    for hc in acm["hit_pipeline_cases"]:
+        assert oracle.resolve_arpg_hit_pipeline(**hc["params"]) == hc["expected"], hc["name"]
+    assert by_hit["negative_resistance_minus_50_amplifies_1_5x"]["expected"]["hp_loss"] == 150
+    assert by_hit["barrier_full_absorption_suppresses_step11_procs_and_leech"]["expected"]["hp_loss"] == 0
+    assert by_hit["barrier_full_absorption_suppresses_step11_procs_and_leech"]["expected"]["procs_fired"] == 0
+    assert by_hit["barrier_partial_overflow_fires_step11_procs_on_actual_hp_loss"]["expected"]["hp_loss"] == 70
+    assert by_hit["barrier_partial_overflow_fires_step11_procs_on_actual_hp_loss"]["expected"]["leech_hp"] == 7
+    assert by_hit["reactive_proc_depth_1_prevents_recursive_thorns"]["expected"]["reactive_proc_enqueued"] is False
+    assert by_hit["max_procs_per_entity_per_tick_4_ceiling"]["expected"]["procs_fired"] == 0
+
+    # Verify oracle.verify_all rejects unexpected stray vector files on disk!
+    with tempfile.TemporaryDirectory() as td:
+        tdir = pathlib.Path(td)
+        orig_dir = oracle.VECTORS_DIR
+        try:
+            oracle.VECTORS_DIR = tdir
+            oracle.generate_all()
+            assert oracle.verify_all() == 0
+            (tdir / "stray_vector.json").write_text("{}\n", encoding="utf-8")
+            assert oracle.verify_all() == 1, "verify_all failed to reject unexpected stray vector file"
+        finally:
+            oracle.VECTORS_DIR = orig_dir
 
 
 # ---------------------------------------------------------------------------
@@ -476,6 +638,17 @@ def test_spec_check_catches_injected_violations() -> None:
             "schema_version: 1\n"
             "namespace: engine.bad\n"
             "types:\n"
+            "  UnbAlias:\n"
+            "    kind: newtype\n"
+            "    inner: bytes\n"
+            "  CycleA:\n"
+            "    kind: record\n"
+            "    fields:\n"
+            "      - { name: b, type: 'vec<CycleB>', max_len: 4 }\n"
+            "  CycleB:\n"
+            "    kind: record\n"
+            "    fields:\n"
+            "      - { name: a, type: 'option<CycleA>' }\n"
             "  BadRec:\n"
             "    kind: record\n"
             "    fields:\n"
@@ -492,10 +665,23 @@ def test_spec_check_catches_injected_violations() -> None:
             "      - { name: TOO_BIG, value: 1000000 }\n",
             encoding="utf-8",
         )
+        (eng / "yaml11.yaml").write_text(
+            "schema_version: 1\n"
+            "namespace: engine.y11\n"
+            "types:\n"
+            "  Y11Rec:\n"
+            "    kind: record\n"
+            "    fields:\n"
+            "      - { name: flag, type: bool, default: yes }\n",
+            encoding="utf-8",
+        )
         errs: list[str] = []
         spec_check.validate_schema_dir(root, errs, root=root, check_size_budgets=False)
         joined = "\n".join(errs)
         assert "BOUND-01" in joined, f"missed engine hp leak: {errs}"
+        assert "unbounded variable-length" in joined, f"missed unbounded newtype: {errs}"
+        assert "Cyclic schema type definition" in joined, f"missed cycle detection: {errs}"
+        assert "YAML 1.1" in joined, f"missed YAML 1.1 boolean 'yes': {errs}"
         assert "positive integer" in joined, f"missed max_len <= 0: {errs}"
         assert "default '70000' out of range" in joined, f"missed u16 default overflow: {errs}"
         assert "max_lenght" in joined and "unknown attribute" in joined, f"missed misspelled YAML attr: {errs}"
@@ -528,6 +714,18 @@ def test_spec_check_catches_injected_violations() -> None:
         lambda x: next(f for f in x.types["BootConfig"]["fields"] if f["name"] == "external_inbox_capacity").__setitem__("default", 1),
         "BootConfig.external_inbox_capacity",
     )
+    _mutate_idx_check(
+        lambda x: x.record_fields["DilationConfig"]["curve_exponent"].__setitem__("default", 4),
+        "curve_exponent",
+    )
+    _mutate_idx_check(
+        lambda x: x.types["EngineIntentId"]["values"][0].__setitem__("value", 300),
+        "EngineIntentId::MOVEMENT",
+    )
+    _mutate_idx_check(
+        lambda x: x.types["ArpgIntentId"]["values"][0].__setitem__("value", 10),
+        "ArpgIntentId::ABILITY_CAST_TARGETED",
+    )
 
     # 1c. UDP MTU budget overflow check
     import copy as _copy
@@ -537,35 +735,46 @@ def test_spec_check_catches_injected_violations() -> None:
     spec_check._check_wire_size_budgets(mtu_idx, mtu_errs)
     assert any("ActionProposal" in e and "UDP" in e for e in mtu_errs), f"missed UDP MTU overflow: {mtu_errs}"
 
-    # 2. Proto: float/double, ARPG leak, AND duplicate field numbers!
+    # 2. Proto: float/double, ARPG leak, duplicate & reserved/oneof field numbers, unknown type, unclosed brace!
     proto_errs: list[str] = []
     spec_check.validate_proto_text(
         "test.proto",
-        "message M {\n  double x = 1;\n  int64 hp = 2;\n  int32 dup = 2;\n}\n",
+        "message M {\n"
+        "  double x = 1;\n"
+        "  int64 hp = 2;\n"
+        "  int32 dup = 2;\n"
+        "  oneof u { int32 conflict = 2; MissingT bad = 19000; }\n"
+        "  int32 unclosed = 4;\n",
         proto_errs,
     )
     assert any("DET-01" in e for e in proto_errs)
     assert any("BOUND-01" in e for e in proto_errs)
     assert any("duplicate Protobuf field number 2" in e for e in proto_errs), proto_errs
+    assert any("19000" in e for e in proto_errs), proto_errs
+    assert any("MissingT" in e for e in proto_errs), proto_errs
+    assert any("unclosed Protobuf braces" in e for e in proto_errs), proto_errs
 
-    # 3. SQL: SMALLINT on u16 (incl. durability), impossible SMALLINT CHECK > 32767, missing durability CHECK, garbage SQL, FLOAT, trailing comma
+    # 3. SQL: INT2/SMALLINT on u16, tautological OR CHECK, duplicate table, unknown type, missing FK, FLOAT, trailing comma
     sql_errs: list[str] = []
     spec_check.validate_sql_text(
         "test.sql",
-        "CREATE TABLE t (durability SMALLINT CHECK (durability <= 65535), dmg DOUBLE PRECISION, );\n"
-        "CREATE TABLE t2 (durability INTEGER NOT NULL);\n"
+        "CREATE TABLE t (durability INT2 CHECK (durability <= 65535), dmg DOUBLE PRECISION, badcol FOOBAR, );\n"
+        "CREATE TABLE t (x INTEGER);\n"
+        "CREATE TABLE t2 (durability INTEGER CHECK (durability >= 0 OR durability <= 65535), p UUID REFERENCES nonexistent(id));\n"
         "NOT VALID SQL GARBAGE;\n",
         sql_errs,
     )
-    assert any("durability" in e and "SMALLINT" in e for e in sql_errs)
-    assert any("impossible CHECK upper bound" in e for e in sql_errs)
-    assert any("CHECK (durability >= 0 AND durability <= 65535)" in e for e in sql_errs), sql_errs
+    assert any("durability" in e and "SMALLINT/INT2" in e for e in sql_errs), sql_errs
+    assert any("impossible CHECK upper bound" in e for e in sql_errs), sql_errs
+    assert any("conjunctive CHECK (durability >= 0 AND durability <= 65535)" in e for e in sql_errs), sql_errs
+    assert any("duplicate CREATE TABLE 't'" in e for e in sql_errs), sql_errs
+    assert any("FOOBAR" in e for e in sql_errs), sql_errs
+    assert any("REFERENCES unknown table 'nonexistent'" in e for e in sql_errs), sql_errs
     assert any("invalid PostgreSQL DDL statement" in e for e in sql_errs), sql_errs
     assert any("DET-01" in e for e in sql_errs)
     assert any("trailing comma" in e for e in sql_errs)
 
-    # 4. sample_abilities.json: float literal, zero-speed DirectionalProjectile (fuse_ticks==0),
-    #    undefined status_effect_id, top-level & nested undefined cascade_ability_id, and raw-string target_filters!
+    # 4. sample_abilities.json: float, NaN, duplicate ability_id, invalid DamageType, zero-speed projectile, undefined refs
     json_errs: list[str] = []
     spec_check.validate_sample_abilities_text(
         "sample.json",
@@ -574,6 +783,15 @@ def test_spec_check_catches_injected_violations() -> None:
         json_errs,
     )
     assert any("DET-01" in e for e in json_errs)
+
+    nan_errs: list[str] = []
+    spec_check.validate_sample_abilities_text(
+        "sample.json",
+        '{"abilities": [{"ability_id": NaN}]}',
+        {"T0CombatCritical"},
+        nan_errs,
+    )
+    assert any("non-finite JSON constant" in e for e in nan_errs), nan_errs
 
     ref_errs: list[str] = []
     spec_check.validate_sample_abilities_text(
@@ -584,31 +802,38 @@ def test_spec_check_catches_injected_violations() -> None:
                 "targeting_mode": "DirectionalProjectile",
                 "projectile_speed_q32_32": 0,
                 "fuse_ticks": 0,
+                "damage_type": "BogusElement",
                 "geometry": {"type": "Circle"},
                 "status_effect_id": 999,
                 "cascade_ability_id": 8888,
                 "reactive_cascades": [{"cascade_ability_id": 9999}],
                 "target_filters": ["TAG_RAW_STRING"],
+            }, {
+                "ability_id": 1001,
+                "geometry": {"type": "Circle"},
             }],
             "status_effects": [{"effect_id": 1}],
         }),
         {"T0CombatCritical"},
         ref_errs,
         valid_targeting_modes={"DirectionalProjectile"},
+        valid_damage_types={"Fire", "Slashing"},
     )
+    assert any("duplicate ability_id 1001" in e for e in ref_errs), ref_errs
+    assert any("unknown damage_type 'BogusElement'" in e for e in ref_errs), ref_errs
     assert any("positive projectile_speed_q32_32" in e for e in ref_errs), ref_errs
     assert any("undefined status_effect_id 999" in e for e in ref_errs), ref_errs
     assert any("undefined cascade_ability_id 8888" in e for e in ref_errs), ref_errs
     assert any("undefined cascade_ability_id 9999" in e for e in ref_errs), ref_errs
     assert any("structured object" in e for e in ref_errs), ref_errs
 
-    # 5. Prose <-> Schema symbol drift (including unknown schema Type::Variant!) + inline brace field literal verification!
+    # 5. Prose <-> Schema symbol drift: unknown variant, unknown type, unknown dot/brace fields!
     sym_errs: list[str] = []
     spec_check.validate_prose_symbols(
         "spec/engine/fake.md",
         [
-            "Use `ControllerCommand::FakeVariant`, `NonexistentType::Bogus`, and `EntityCore.hp` here.",
-            "Bad inline `ControllerCommand::AbortPendingHandoffs { crashed_arbiter_id, fake_epoch }`.",
+            "Use `ControllerCommand::FakeVariant`, `NonexistentType::Bogus`, `EntityCore.hp`, and `UnknownRec.field` here.",
+            "Bad inline `ControllerCommand::AbortPendingHandoffs { crashed_arbiter_id, fake_epoch }` and `LfgReadyCheckPrompt { match_id }`.",
         ],
         idx,
         sym_errs,
@@ -616,7 +841,9 @@ def test_spec_check_catches_injected_violations() -> None:
     assert any("FakeVariant" in e for e in sym_errs), sym_errs
     assert any("NonexistentType::Bogus" in e for e in sym_errs), sym_errs
     assert any("EntityCore.hp" in e for e in sym_errs), sym_errs
+    assert any("UnknownRec.field" in e for e in sym_errs), sym_errs
     assert any("AbortPendingHandoffs.fake_epoch" in e for e in sym_errs), sym_errs
+    assert any("LfgReadyCheckPrompt.match_id" in e for e in sym_errs), sym_errs
 
     # 6. Malformed gap filename + orphan gap bijection
     with tempfile.TemporaryDirectory() as td:
@@ -630,15 +857,20 @@ def test_spec_check_catches_injected_violations() -> None:
     spec_check.validate_gaps({"T1-01"}, {"T1-01"}, {"T1-01", "T9-99"}, gap_errs)
     assert any("Orphan gap file" in e and "T9-99" in e for e in gap_errs)
 
-    # 7. scenarios_a_to_t.json: retired tier, unknown variant, unknown type, AND stripped assertions / missing fields!
+    # 7. scenarios_a_to_t.json: retired tier, invalid profile, vacuous assertion, unknown variant/type
     scen_errs: list[str] = []
     spec_check.validate_scenarios_text(
         "scenarios.json",
-        json.dumps({"scenarios": [{"id": "A", "setup": "Tier0Passive with ControllerCommand::Bogus and FakeType::X", "assertions": []}]}),
+        json.dumps({"scenarios": [
+            {"id": "A", "name": "s", "profile": "bad-prof", "requires_game": "arpg", "setup": "Tier0Passive with ControllerCommand::Bogus and FakeType::X", "assertions": ["ok"]},
+            {"id": "B", "setup": "x", "assertions": []},
+        ]}),
         idx,
         scen_errs,
     )
     assert any("canonical A..T" in e for e in scen_errs), scen_errs
+    assert any("invalid profile 'bad-prof'" in e for e in scen_errs), scen_errs
+    assert any("vacuous assertion" in e for e in scen_errs), scen_errs
     assert any("retired NPC tier" in e for e in scen_errs), scen_errs
     assert any("ControllerCommand::Bogus" in e for e in scen_errs), scen_errs
     assert any("FakeType::X" in e for e in scen_errs), scen_errs
@@ -656,6 +888,9 @@ def main() -> int:
     test_token_bucket_and_ghost_mutants()
     test_boids_steering_and_relay_mutants()
     test_wire_codec_and_frame_integrity()
+    test_handoff_and_split_merge_mutants()
+    test_rudp_window_mutants()
+    test_arpg_combat_math_mutants()
     test_spec_check_catches_injected_violations()
     print("test_mutants PASSED (all simulation mutants & hardened spec-check negative injections caught).")
     return 0

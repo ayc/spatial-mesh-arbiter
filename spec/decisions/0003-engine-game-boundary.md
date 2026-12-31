@@ -20,8 +20,8 @@ This ADR locks the normative boundary between the **Spatial Mesh Engine** (`spec
 1. **Engine owns space, time, transport, and neutral lifecycle.** Topology, 60Hz tick scheduling, deterministic Q32.32 kinematics, KiDi, Ghosts, projectile kinematics/handoffs, session lifecycle, and bounded queues/ledgers are 100% game-blind.
 2. **Game template owns meaning.** Vitals, stats, combat math, abilities, status effects, items, loot, quests, guilds, and NPC/AI semantics live strictly in game templates.
 3. **One stack, one game binary.** Each deployment compiles/links a single game template against the engine. Multi-tenant runtime game switching inside an Arbiter is out of scope.
-4. **Language-neutral `game-plugin` seam:**
-   - Normative specs in `spec/engine/game-plugin/` define the Engine ↔ Game boundary strictly as **plain functions over schema-defined records and opaque byte slices (`bytes`)**.
+4. **Language-neutral 11-callback `game-plugin` seam:**
+   - Normative specs in `spec/engine/game-plugin/` define the Engine ↔ Game boundary strictly as **plain functions over schema-defined records and opaque byte slices (`bytes`)** (including `apply_meta_command` for durable Meta-to-Arbiter commands).
    - Rationale: Reference implementations include **Blood** (which lacks Rust-style associated types and `dyn` trait objects) as well as C, Zig, Go, and Rust.
    - Monomorphized Rust generics (e.g., `SpatialActor<G: Game>`) are an implementation optimization documented in `reference/rust/PROFILE.md`, **NOT** a normative spec requirement.
 
@@ -66,7 +66,7 @@ Every legacy boundary leak between `docs/1-architecture/` and `docs/2-contracts-
 
 | Component | Owner | Exact Fields | Notes / Removed Leaks |
 | :--- | :--- | :--- | :--- |
-| `EntityCore` | **Engine** (`engine.entity_core`) | `entity_id`, `position`, `velocity`, `facing`, `knockback_vel`, `move_speed`, `weight`, `time_scale`, `radius`, `last_movement_tick`, `is_active` (`bool`), `movement_class`, `group_tag`, `npc_tier`, `edge_node_id`, `session_id`, `last_acked_client_seq`, `handoff_seq`, `logout_fuse_ticks` | Strictly spatial, kinematic (`m` and `m/s`), routing, and neutral lifecycle. Engine homing, collision, and simulation checks inspect `is_active` instead of `is_dead`; engine owns the wilderness/crash `logout_fuse_ticks`. |
+| `EntityCore` | **Engine** (`engine.entity_core`) | `entity_id`, `position`, `velocity`, `facing`, `knockback_vel`, `move_speed`, `weight`, `time_scale`, `radius`, `last_movement_tick`, `is_active` (`bool`), `movement_class`, `group_tag`, `npc_tier`, `edge_node_id`, `edge_udp_endpoint`, `session_id`, `last_acked_client_seq`, `handoff_seq`, `logout_fuse_ticks` | Strictly spatial, kinematic (`m` and `m/s`), routing (including multi-Edge UDP endpoint failover), and neutral lifecycle. Engine homing, collision, and simulation checks inspect `is_active` instead of `is_dead`; engine owns the wilderness/crash `logout_fuse_ticks`. |
 | `EntityExt` (`game_ext`) | **Game Template** (`templates.arpg`, opaque `bytes` to engine) | `hp`, `max_hp`, `resource`, `max_resource`, `level`, `faction_id`, `is_dead`, `offensive` (`OffensiveStats`), `defensive` (`DefensiveStats`), `active_effects`, `cooldowns`, `secondary` (`SecondaryAttributes`), `is_invulnerable`, `resurrect_window_ticks` | Never read by engine physics, Ghosts, or handoff serialization; carried opaquely across splits, merges, and boundary handoffs. |
 
 ### 6.2 `ProjectileActor`
@@ -92,7 +92,7 @@ Every legacy boundary leak between `docs/1-architecture/` and `docs/2-contracts-
 | Operation | Owner & Lane | Wire Representation | Notes |
 | :--- | :--- | :--- | :--- |
 | `RequestLogout` | **Engine** (`CONTROL` or engine `SESSION` lane, `"0x0002"` / `engine.logout`) | Engine session-lifecycle request | Triggers engine session teardown / logout fuse notification to the template. |
-| Remaining **37 ARPG variants** (`SendChatMessage`, `MoveInventoryItem`, `EquipItem`, guilds, parties, friends, loot votes, moderation, LFG) | **ARPG Template** (`META` lane) | `game_meta_payload: bytes` (carrying game `intent_id` in `"0x0100"–"0xFFFF"`) | Engine Edge Node authenticates/injects trusted `character_id` and forwards opaque bytes to Meta Platform; engine never parses ARPG `MetaRequest` variants. |
+| Remaining Meta variants (`SendChatMessage`, `MoveInventoryItem`, `EquipItem`, guilds, parties, friends, loot votes, moderation, LFG, recovery inbox) | **ARPG Template** (`META` lane + `GameMetaCommand`) | `game_meta_payload: bytes` (`META`) and `MeshInternalEvent::GameMetaCommand` -> callback #11 `apply_meta_command` | Engine Edge Node authenticates/injects trusted `character_id` and forwards opaque bytes to Meta Platform; durable state mutations back to live entities dispatch via `GameMetaCommand` without exposing domain schemas to the engine. |
 
 ---
 

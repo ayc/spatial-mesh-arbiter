@@ -25,27 +25,27 @@ When an in-flight `ProjectileActor` crosses from its owning Spatial Arbiter into
 
 ## 3. Four-Step State Machine (`ProjectileHandoffMessage`)
 
-All variants travel inside `MeshInternalEvent::ProjectileHandoff` (`../schemas/engine/envelopes.yaml`), with receiver shadow TTL **`PREPARE_SHADOW_TTL_TICKS = 240`** (`> 180`-tick RUDP link liveness timeout):
+All variants travel inside `MeshInternalEvent::ProjectileHandoff` (`../schemas/engine/envelopes.yaml`), with receiver shadow TTL **`PREPARE_SHADOW_TTL_TICKS = 420`** (`> 180`-tick RUDP link liveness timeout):
 
 | Phase | Direction | Payload | State Transition |
 | :--- | :--- | :--- | :--- |
-| **1. `Prepare`** | Sender → Receiver | `{ handoff_id, handoff_seq, topology_epoch, source_tick, commit_tick, prepare_expiry_tick, snapshot: ProjectileSnapshot }` | Sender enters `TransferPending` with `prepare_expiry_tick = commit_tick + 240`; continues simulating. Receiver validates `topology_epoch`/bounds and stages `ShadowPendingCommit` (non-simulating). |
-| **2. `Ack`** | Receiver → Sender | `{ handoff_id, handoff_seq, commit_tick, accepted: bool }` | If `accepted == true`, sender latches `acked = true` and schedules ownership flip at `effective_commit_tick = max(commit_tick, current_tick)`. If `accepted == false`, sender aborts transfer and retains/cancels locally. |
-| **3. `Commit`** | Sender → Receiver | `{ handoff_id, handoff_seq, commit_tick, final_snapshot: ProjectileSnapshot }` | Emitted when `current_tick >= commit_tick` and `acked == true`, with `final_snapshot.handoff_tick == commit_tick`. Sender transitions projectile to `CommittedPendingAck` (stops simulating). Receiver applies `final_snapshot` (eliminating prepare-to-commit drift), promotes `ShadowPendingCommit` to `Owned`, and replies `CommitAck`. |
-| **4. `CommitAck`** | Receiver → Sender | `{ handoff_id, handoff_seq }` | Confirms promotion on receiver (replayed idempotently on duplicate `Commit`); sender discards handoff tracking state. |
-| **3b. `Abort`** | Sender → Receiver | `{ handoff_id, handoff_seq, reason: u8 }` | Sent on sender-side timeout, expiry, or cancellation. Receiver immediately purges `ShadowPendingCommit` without ever simulating it. |
+| **1. `Prepare`** | Sender → Receiver | `{ handoff_id, handoff_seq, topology_epoch, source_tick, commit_tick, prepare_expiry_tick, snapshot: ProjectileSnapshot }` | Sender enters `TransferPending` with `prepare_expiry_tick = commit_tick + 420`; continues simulating. Receiver validates `topology_epoch`/bounds and stages `ShadowPendingCommit` (non-simulating). |
+| **2. `Ack`** | Receiver → Sender | `{ handoff_id, handoff_seq, commit_tick, accepted: bool }` | If `accepted == true`, sender latches `acked = true` and schedules `effective_commit_tick = max(commit_tick, current_tick)`. If `accepted == false`, sender aborts transfer and retains/cancels locally. |
+| **3. `Commit`** | Sender → Receiver | `{ handoff_id, handoff_seq, commit_tick, final_snapshot: ProjectileSnapshot }` | **Remaining-lease precondition:** Before emitting `Commit`, sender MUST verify `current_tick + RUDP_RETRANSMIT_TIMEOUT_TICKS <= prepare_expiry_tick` (`RUDP_RETRANSMIT_TIMEOUT_TICKS = 180`); if false, sender MUST emit `Abort` instead! Otherwise, once `current_tick >= commit_tick` and `acked == true`, sender captures `final_snapshot.handoff_tick == effective_commit_tick`, stops simulating (`CommittedPendingAck`), and retains `final_snapshot` until `CommitAck`. Receiver checks `current_tick <= prepare_expiry_tick`, applies `final_snapshot`, promotes to `Owned`, and replies `CommitAck`. |
+| **4. `CommitAck`** | Receiver → Sender | `{ handoff_id, handoff_seq, accepted: bool }` | `accepted = true` confirms promotion (idempotent on duplicate `Commit`), so sender discards tracking state. If a live receiver receives `Commit` after shadow expiry or unknown `(handoff_id, handoff_seq)`, it replies `CommitAck { handoff_id, handoff_seq, accepted: false }`, upon which sender unfreezes `final_snapshot` and resumes ownership without needing a crash declaration. |
+| **3b. `Abort`** | Sender → Receiver | `{ handoff_id, handoff_seq, reason: u8 }` | Sent on sender-side timeout, remaining-lease failure, or cancellation. Receiver purges `ShadowPendingCommit` without ever simulating it. |
 
 ### 3.1 Ownership Fence Rules
 
-- **Sender Fence:** Sender MUST NOT stop simulating before `commit_tick` with `acked == true`, and MUST NEVER resume simulating once `Commit` is emitted (unless a subsequent valid return handoff occurs under a new `handoff_id`).
-- **Receiver Fence:** Receiver MUST NOT integrate `position`, decrement `ttl_ticks`/`fuse_remaining_ticks`, or evaluate hits while in `ShadowPendingCommit`. Only `Commit` (for a non-expired `handoff_id`) promotes ownership.
+- **Sender Fence:** Sender MUST NOT stop simulating before `commit_tick` with `acked == true`, MUST enforce `current_tick + 180 <= prepare_expiry_tick` prior to emitting `Commit`, and MUST ONLY resume simulation from `CommittedPendingAck` upon `CommitAck { accepted: false }` or a new return handoff (`NET-02`).
+- **Receiver Fence:** Receiver MUST NOT integrate `position`, decrement `ttl_ticks`/`fuse_remaining_ticks`, or evaluate hits while in `ShadowPendingCommit`. Only a non-expired `Commit` promotes ownership.
 - **Duplicate/Stale `Prepare`:** Receiver tracks active/recent `handoff_id` values and rejects duplicate or expired `Prepare` requests with `Ack { accepted: false }`.
 
 ---
 
 ## 4. Cross-Boundary Kinematics & `event_id` Deduplication
 
-1. **Zero-Snap Dilation Blend:** `Prepare`, `Ack`, and `Commit` MUST NOT rewrite `ProjectileActor.position` or `velocity`. Both Arbiters evaluate the exact fixed-point `compute_blend_dilation` equation (`../engine/spatial-arbiter/kinematic-dilation.md` §4) over the shared `topology_epoch` seam so velocity remains continuous across the ownership flip.
+1. **Zero-Snap Dilation Blend:** `Prepare`, `Ack`, and `Commit` MUST NOT rewrite `ProjectileActor.position` or `velocity`. Both Arbiters evaluate the exact fixed-point `(low_arbiter_id -> high_arbiter_id)` `compute_blend_dilation` equation (`../engine/spatial-arbiter/kinematic-dilation.md` §4) over the shared `topology_epoch` seam so velocity remains continuous across the ownership flip.
 2. **`event_id` Idempotency (`../engine/spatial-arbiter/idempotency-ledger.md`):**
    - Impact relays (`OpaqueRelay`) generated by a projectile carry deterministic `(event_id, target_id)` keys recorded in the receiving Arbiter's bounded `EventIdempotencyLedger`.
    - RUDP retransmissions or boundary race hits deduplicate safely (`Duplicate`) or fail closed on bucket saturation (`Overflow`, `MEM-02`).
@@ -56,7 +56,7 @@ All variants travel inside `MeshInternalEvent::ProjectileHandoff` (`../schemas/e
 
 | Failure Window | Deterministic Recovery |
 | :--- | :--- |
-| **`Prepare` or `Ack` lost past `prepare_expiry_tick`** | Sender never transfers ownership (`acked == false`): sender emits `Abort` and deterministically cancels the projectile (`ttl_ticks = 0`) rather than risking split-brain. |
-| **`Commit` lost after `Ack`** | Receiver holds `ShadowPendingCommit` until `prepare_expiry_tick` (`commit_tick + MAX_EVENT_AGE_TICKS`), then garbage-collects it silently without simulating (`NET-02`). |
+| **`Ack` fails or violates remaining lease** | If `current_tick + 180 > prepare_expiry_tick` when ready to commit, sender emits `Abort`, keeps/cancels the projectile locally, and never risks sending an expiring `Commit`. |
+| **`Commit` lost after `Ack` or late past `prepare_expiry_tick`** | Receiver holds `ShadowPendingCommit` until `prepare_expiry_tick` (`commit_tick + PREPARE_SHADOW_TTL_TICKS`, i.e., `+420` ticks), then garbage-collects it silently (`NET-02`). Any late `Commit` on a live receiver returns `CommitAck { accepted: false }`, triggering clean sender rollback. |
 | **Sender crashes mid-handoff** | Mesh Controller broadcasts `ControllerCommand::AbortPendingHandoffs` (`arbiter-crash.md`); receiver immediately purges all `ShadowPendingCommit` entries with `snapshot.source_arbiter_id == crashed_arbiter_id`. |
 | **Topology epoch mismatch** | If `snapshot` arrives during a concurrent split/merge drain, receiver rejects (`Ack { accepted: false }`) or routes per active drain window (`split.md`, `merge.md`); uncommitted transfers never promote across unresolved epoch mismatches. |

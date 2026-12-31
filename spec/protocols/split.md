@@ -27,7 +27,7 @@ The parent acts as a **zero-downtime surrogate** throughout streaming and catch-
    - `projectiles: vec<ProjectileActor>` (`max_len: 4096`)
    - `zones: vec<ZoneActor>` (`max_len: 512`)
    - `pending_global_events: vec<GlobalEventEnvelope>` (`max_len: 64`)
-   - `ledger_buckets: vec<LedgerBucketSnapshot>` (`max_len: 64`) covering all live `MAX_EVENT_AGE_TICKS` buckets (`../engine/spatial-arbiter/idempotency-ledger.md`)
+   - `ledger_buckets: vec<LedgerBucketSnapshot>` (`max_len: 80`) covering all `60` live active buckets plus up to `15` deferred future-skew buckets (`<= 75 <= 80`) (`../engine/spatial-arbiter/idempotency-ledger.md`)
    - `entity_saturation_latches: vec<EntitySaturationLatch>` (`max_len: 4096`) preserving per-entity fail-closed latches for transferred entities.
 2. Parent streams `SplitSnapshot` over the direct TCP link (`child_tcp_endpoint`, `SplitHandoffMessage::Prepare`) or, when using RUDP (`MeshInternalEvent::SplitHandoff`), fragments the canonical binary snapshot into UDP-safe `SplitHandoffMessage::SnapshotChunk` frames (`chunk_bytes` `max_len: 32768`, well below the 65,507-byte UDP limit).
 3. Parent continues running 60Hz ticks as sole authoritative simulator (`NET-02`).
@@ -40,12 +40,12 @@ The parent acts as a **zero-downtime surrogate** throughout streaming and catch-
 2. Child applies `SplitSnapshot`, applies buffered `SplitWalDelta` parts in strict ascending `(tick, seq_in_tick)` order (advancing `last_applied_tick = T` ONLY when `is_tick_final == true` for tick `T` with no missing `seq_in_tick`), and when synchronized sends `SplitHandoffMessage::Ack { split_id, last_applied_tick }` to the parent and `ArbiterControlMessage::SplitReady { split_id, arbiter_id, last_applied_tick }` to the Mesh Controller.
 3. Once both parent and child confirm readiness via `ArbiterControlMessage::SplitReady`, the Mesh Controller schedules cutover.
 
-### Phase 4: Atomic Fenced `Commit` at `cutover_tick`
+### Phase 4: Atomic Fenced `Commit` & `CutoverFrozen` Promotion Barrier
 1. Mesh Controller assigns `cutover_tick` (with sufficient lead time for delivery), advances `topology_epoch`, and sends `ControllerCommand::CommitSplit`, `SplitHandoffMessage::Commit { split_id, topology_epoch, cutover_tick }`, and `ControllerCommand::UpdateNeighbors` to the parent, child, and adjacent siblings.
-2. **Mandatory Final-Delta Cutover Fence:**
-   - **Parent:** Completes tick `cutover_tick - 1` for `child_bounds`, emits all final `SplitWalDelta` parts for `tick = cutover_tick - 1` ending with `is_tick_final = true`, then at `current_tick == cutover_tick` removes `child_bounds` entities/projectiles from authoritative ownership (installing Ghosts for border visibility), emits `DownstreamPayload::TopologyUpdate { target_entity_id: Some(entity_id), redirect_arbiter_id: Some(child_arbiter_id), topology_epoch, ... }` to Edge Proxy Actors whose `entity_id` now resides in `child_bounds`, and enters a `MAX_EVENT_AGE_TICKS` forwarding drain window.
-   - **Child:** MUST NOT promote staged state until **both** `current_tick >= cutover_tick` **and** `last_applied_tick == cutover_tick - 1` (final part `is_tick_final == true` applied). If `current_tick == cutover_tick` is reached while the final `cutover_tick - 1` WAL part is still in flight, child buffers arriving `cutover_tick` proposals in `next_tick_stale_buffer` (up to `MAX_EVENT_AGE_TICKS`) and promotes atomically the tick the final WAL part lands; if the final part does not arrive within `MAX_EVENT_AGE_TICKS`, child aborts (`SplitHandoffMessage::Abort`).
-3. Once the drain window completes, the Mesh Controller issues `ControllerCommand::FinalizeSplit` to release parent split-drain bookkeeping.
+2. **Mandatory Final-Delta Barrier & `CutoverFrozen` Rollback Safety:**
+   - **Parent (`CutoverFrozen`):** Parent completes tick `cutover_tick - 1`, emits all final `SplitWalDelta` parts for `tick = cutover_tick - 1` ending with `is_tick_final = true`, then at `current_tick == cutover_tick` enters **`CutoverFrozen`**: it stops advancing `child_bounds` entities/projectiles/zones, forwards arriving `child_bounds` proposals to `child_arbiter_id` (without charging parent tokens), and **retains the frozen `cutover_tick - 1` rollback state** until receiving explicit promotion confirmation via `ArbiterControlMessage::SplitPromoted { split_id, topology_epoch }` (routed directly or relayed via `ControllerCommand::FinalizeSplit { split_id, topology_epoch }`).
+   - **Child (Pre-Promotion Buffering & Atomic Promotion):** Child MUST NOT promote staged state until **both** `current_tick >= cutover_tick` **and** `last_applied_tick == cutover_tick - 1` (`is_tick_final == true`). Any `child_bounds` proposals arriving between `cutover_tick` and promotion are buffered in a bounded pre-promotion queue (`<= external_inbox_capacity`) without charging tokens until promotion completes (`../engine/spatial-arbiter/ingress-and-buckets.md`). Once the final WAL part lands, child promotes atomically, notifies Session Manager via `ArbiterControlMessage::UpdateSessionOwner` for transferred players, emits `ArbiterControlMessage::SplitPromoted { split_id, topology_epoch }`, and immediately routes downstream via preserved `EntityCore.edge_udp_endpoint`.
+   - **Promotion Completion or Clean Rollback:** Upon receiving promotion confirmation (`SplitPromoted` / `FinalizeSplit { split_id, topology_epoch }`), parent discards its frozen rollback snapshot, converts boundary entities into Ghosts, emits `DownstreamPayload::TopologyUpdate { target_entity_id: Some(entity_id), redirect_arbiter_id: Some(child_arbiter_id), topology_epoch, ... }`, and completes the `MAX_EVENT_AGE_TICKS` forwarding drain window. If `child_arbiter_id` emits `SplitHandoffMessage::Abort` or misses final promotion within `MAX_EVENT_AGE_TICKS`, parent atomically **unfreezes** from `CutoverFrozen` without losing any entity or double-simulating (`NET-02`)!
 
 ---
 
@@ -53,20 +53,21 @@ The parent acts as a **zero-downtime surrogate** throughout streaming and catch-
 
 - Adjacent Arbiters receive `ControllerCommand::UpdateNeighbors` with the updated `NeighborRegion` entries so `GhostUpdate`, `OpaqueRelay`, and `ProjectileHandoffMessage` routing reflect the new split boundary immediately.
 - Edge Proxy Actors receiving downstream `topology_epoch` / redirect updates switch upstream `ActionProposal` RUDP targets to `child_arbiter_id` seamlessly (`../engine/edge-node/proxy-actor.md`).
-- During the `MAX_EVENT_AGE_TICKS` drain window, parent forwards any late `ActionProposal` or `MeshInternalEvent` whose target lies in `child_bounds` to `child_arbiter_id`.
+- During `CutoverFrozen` and the post-promotion `MAX_EVENT_AGE_TICKS` drain window, parent forwards late `ActionProposal` / `MeshInternalEvent` packets whose target lies in `child_bounds` before local token-bucket admission.
 
 ---
 
 ## 4. `Abort` Rollback & Failure Modes
 
-If catch-up stalls past timeout, `child_arbiter_id` crashes, `data_epoch` diverges incompatibly, or an `EntityId` / state-integrity fault occurs prior to `cutover_tick`:
+If catch-up stalls past timeout, `child_arbiter_id` crashes, `data_epoch` diverges incompatibly, or final WAL delivery fails prior to promotion:
 
-1. Parent or Mesh Controller emits `SplitHandoffMessage::Abort { split_id, reason }`.
-2. Parent clears split staging, retains full pre-split `Rect` authority with zero state loss, and keeps simulating uninterrupted.
-3. Child discards all staged `SplitSnapshot`/`SplitWalDelta` state (never having simulated authoritatively) and returns to the warm pool (or is recycled on crash).
+1. Parent, child, or Mesh Controller emits `SplitHandoffMessage::Abort { split_id, reason }`.
+2. Parent clears split staging (or unfreezes cleanly from `CutoverFrozen`), retains full pre-split `Rect` authority with zero state loss, and keeps simulating uninterrupted.
+3. Child discards all staged `SplitSnapshot`/`SplitWalDelta` and pre-promotion queue state (never having simulated authoritatively) and returns to the warm pool (or is recycled on crash).
 
 ---
 
-## 5. Open Zone-Actor Gap
+## 5. Zone-Actor Split Semantics (`T3-03` Resolution)
 
-`GAP(T3-03)`: When a split line bisects an active static `ZoneActor`'s `CollisionGeometry`, whether both Arbiters evaluate pulses independently or only the center-owning Arbiter escalates pulses remains open in [`spec/gaps/T3-03-zone-actor-handoff.md`](../gaps/T3-03-zone-actor-handoff.md). Attached-zone transfer rules are likewise tracked under `GAP(T3-03)`.
+- **Attached Zones:** Any `ZoneActor` with `attached_entity == Some(owner_id)` migrates atomically with `owner_id` inside `SplitSnapshot.zones` and `SplitWalDelta.zone_updates` so buffs/auras never separate from their carrier.
+- **Static Overlapping Zones:** Any static `ZoneActor` (`attached_entity == None`) transfers strictly to the single Arbiter whose cell contains `zone.position` at cutover. Only that center-owning Arbiter ticks timers and evaluates `CollisionGeometry` against **both** local entities and neighbor-owned Ghosts in ascending `EntityId` order, emitting per-victim `OpaqueRelay` packets across the split seam (`../engine/spatial-arbiter/projectiles.md`). No dual pulse evaluation occurs across the seam (`NET-02`).

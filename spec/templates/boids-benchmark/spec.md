@@ -12,7 +12,7 @@
 
 ## 1. Design Goals
 
-1. **Prove the plugin seam:** Implement all 10 callbacks of [`game-plugin/interface.md`](../../engine/game-plugin/interface.md) using only engine primitives and a 6-byte `game_ext` payload.
+1. **Prove the plugin seam:** Implement all 11 callbacks of [`game-plugin/interface.md`](../../engine/game-plugin/interface.md) using only engine primitives and a 6-byte `game_ext` payload.
 2. **Drive full mesh dynamics:** Combine deterministic flocking movement with a single kinetic pushback projectile intent so splits, merges, Ghost relays, handoffs, cross-boundary KiDi blending, and idempotency ledgers all execute under repeatable load.
 3. **Cross-language parity:** Produce bit-identical states and trajectories across Python, Rust, Blood, and other conforming engines using `q32_32` math ([`ADR-0001`](../../decisions/0001-deterministic-fixed-point-math.md)).
 
@@ -133,15 +133,16 @@ When `resolve_game_action` evaluates `"0x0100"`:
 | Callback | `boids-benchmark` Behavior |
 | :--- | :--- |
 | `validate_game_intent` | Accepts `"0x0100"` (22 B, `game_schema_version == 1`, non-zero aim, `1 <= force <= 100`) and `"0x0101"` (14 B, `game_schema_version == 1`, `radius > 0`, `1 <= force <= 100`); rejects all others. |
-| `resolve_game_action` | For `"0x0100"`: rejects via `ActionOutcome.rejection` if `pulse_cooldown_ticks > 0`, else updates cooldown and spawns the 6-byte pulse projectile. For `"0x0101"`: emits a `GlobalEventRequest` with `[game_schema_version = 1, force: i32]` and `event_id = ctx.derive_event_id("BOIDS-GE", 0)`. |
+| `resolve_game_action` | For `"0x0100"`: rejects via `ActionOutcome.rejection` if `pulse_cooldown_ticks > 0`, else updates cooldown and spawns the 6-byte pulse projectile. For `"0x0101"`: emits a `GlobalEventRequest` with `[game_schema_version = 1, force: i32]` and `event_id = ctx.derive_event_id("BOIDS-GE", event_id, 0)`. |
 | `resolve_internal_relay` | Decodes 22-byte `[game_schema_version = 1, dir_x, dir_y, force]` and adds the projectile-direction kinetic impulse to `target_core.knockback_vel`. |
 | `on_projectile_hit` | Decodes 6-byte `[game_schema_version = 1, force: i32]` and emits local knockback mutation (`victim_ext == Some`) or 22-byte cross-boundary `ActionOutcome.outgoing_relays` impulse (`victim_ext == None`). |
-| `on_global_event` | Applies a radial kinetic push from `event.payload` (`[game_schema_version = 1, force: i32]`) to `affected_entities` in ascending `EntityId` order. |
+| `on_global_event` | When `chunk_index == 0` with entities or iterating subsequent chunks: applies a radial kinetic push from `event.payload` (`[game_schema_version = 1, force: i32]`) to `affected_entities` in ascending `EntityId` order. |
 | `tick_entity` | Decrements `pulse_cooldown_ticks` by `1` (saturating at `0`) in `game_ext` for every active boid (player and NPC) once per 60Hz tick. |
 | `tick_local_npc` | Runs the deterministic separation/alignment/cohesion step (§3.1) over `neighbors` (using `EntityCore.group_tag` / `GhostUpdate.group_tag` as `flock_id`) and returns `desired_velocity` in `NpcDecision`. |
 | `filter_ext_for_observer` | Returns the full 6-byte `subject_ext` unchanged (no hidden private fields). |
 | `build_initial_entity` | Initializes `EntityCore` at requested spawn coordinate with `move_speed = max_speed` (6.0 m/s), `is_active = true`, `group_tag = flock_id`, and 6-byte `game_ext`. |
 | `handle_hard_event` | No-op returning `Ok(())` (template stores no durable gameplay tables). |
+| `apply_meta_command` | Returns empty `ActionOutcome` (template emits no durable Meta commands). |
 
 ---
 

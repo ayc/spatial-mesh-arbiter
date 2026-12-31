@@ -1,0 +1,480 @@
+{
+  "schema_version": 1,
+  "profile": "arpg",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "max_proc_depth": 1,
+  "max_procs_per_entity_per_tick": 4,
+  "stat_compilation_cases": [
+    {
+      "name": "base_compilation_agility_150_diminishing",
+      "level": 10,
+      "vigor": 20,
+      "agility": 150,
+      "endurance": 30,
+      "intellect": 40,
+      "perception": 25,
+      "willpower": 15,
+      "spirit": 10,
+      "attunement": 20,
+      "fortune": 20,
+      "modifiers": [],
+      "expected": {
+        "max_hp": 720,
+        "max_resource": 460,
+        "physical_damage_multiplier": 5583457476,
+        "spell_damage_multiplier": 6871947656,
+        "elemental_damage_multiplier": 5583457476,
+        "attack_speed": 9448927996,
+        "move_speed": 31138512880,
+        "crit_chance": 644245090,
+        "crit_multiplier": 7301444404,
+        "cooldown_reduction": 515396080,
+        "damage_reduction_pct": 0,
+        "resistance_fire": 21474836480,
+        "resistance_physical": 47244640250
+      }
+    },
+    {
+      "name": "four_pass_overflow_buffering_before_clamp",
+      "level": 10,
+      "vigor": 10,
+      "agility": 50,
+      "endurance": 10,
+      "intellect": 10,
+      "perception": 25,
+      "willpower": 10,
+      "spirit": 10,
+      "attunement": 10,
+      "fortune": 10,
+      "modifiers": [
+        [
+          "FlatAdd",
+          "crit_chance",
+          2147483648
+        ],
+        [
+          "FlatAdd",
+          "crit_chance",
+          1717986918
+        ],
+        [
+          "FlatAdd",
+          "crit_chance",
+          -1503238554
+        ],
+        [
+          "FlatAdd",
+          "resistance_fire",
+          515396075520
+        ],
+        [
+          "FlatAdd",
+          "damage_reduction_pct",
+          3435973837
+        ]
+      ],
+      "expected": {
+        "max_hp": 450,
+        "max_resource": 220,
+        "physical_damage_multiplier": 4939212386,
+        "spell_damage_multiplier": 4939212386,
+        "elemental_damage_multiplier": 4939212386,
+        "attack_speed": 6012954196,
+        "move_speed": 25769803780,
+        "crit_chance": 3006477102,
+        "crit_multiplier": 6871947674,
+        "cooldown_reduction": 128849020,
+        "damage_reduction_pct": 2147483648,
+        "resistance_fire": 365072220160,
+        "resistance_physical": 19327352830
+      }
+    }
+  ],
+  "falloff_curve_cases": [
+    {
+      "curve": "None",
+      "dist": 0,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 4294967296
+    },
+    {
+      "curve": "None",
+      "dist": 10737418240,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 4294967296
+    },
+    {
+      "curve": "None",
+      "dist": 21474836480,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 4294967296
+    },
+    {
+      "curve": "None",
+      "dist": 21479131447,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 4294967296
+    },
+    {
+      "curve": "None",
+      "dist": 34359738368,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 4294967296
+    },
+    {
+      "curve": "None",
+      "dist": 34364033335,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 4294967296
+    },
+    {
+      "curve": "None",
+      "dist": 42949672960,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 4294967296
+    },
+    {
+      "curve": "None",
+      "dist": 64424509440,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 4294967296
+    },
+    {
+      "curve": "Linear",
+      "dist": 0,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 4294967296
+    },
+    {
+      "curve": "Linear",
+      "dist": 10737418240,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 3435973837
+    },
+    {
+      "curve": "Linear",
+      "dist": 21474836480,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 2576980378
+    },
+    {
+      "curve": "Linear",
+      "dist": 21479131447,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 2576636781
+    },
+    {
+      "curve": "Linear",
+      "dist": 34359738368,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 1546188228
+    },
+    {
+      "curve": "Linear",
+      "dist": 34364033335,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 1545844630
+    },
+    {
+      "curve": "Linear",
+      "dist": 42949672960,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 858993459
+    },
+    {
+      "curve": "Linear",
+      "dist": 64424509440,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 858993459
+    },
+    {
+      "curve": "InverseSquare",
+      "dist": 0,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 4294967296
+    },
+    {
+      "curve": "InverseSquare",
+      "dist": 10737418240,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 3607772528
+    },
+    {
+      "curve": "InverseSquare",
+      "dist": 21474836480,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 2576980377
+    },
+    {
+      "curve": "InverseSquare",
+      "dist": 21479131447,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 2576636815
+    },
+    {
+      "curve": "InverseSquare",
+      "dist": 34359738368,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 1824154649
+    },
+    {
+      "curve": "InverseSquare",
+      "dist": 34364033335,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 1823981157
+    },
+    {
+      "curve": "InverseSquare",
+      "dist": 42949672960,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 1546188226
+    },
+    {
+      "curve": "InverseSquare",
+      "dist": 64424509440,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 1546188226
+    },
+    {
+      "curve": "Step",
+      "dist": 0,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 4294967296
+    },
+    {
+      "curve": "Step",
+      "dist": 10737418240,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 4294967296
+    },
+    {
+      "curve": "Step",
+      "dist": 21474836480,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 4294967296
+    },
+    {
+      "curve": "Step",
+      "dist": 21479131447,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 2147483648
+    },
+    {
+      "curve": "Step",
+      "dist": 34359738368,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 2147483648
+    },
+    {
+      "curve": "Step",
+      "dist": 34364033335,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 858993459
+    },
+    {
+      "curve": "Step",
+      "dist": 42949672960,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 858993459
+    },
+    {
+      "curve": "Step",
+      "dist": 64424509440,
+      "norm_radius": 42949672960,
+      "expected_multiplier": 858993459
+    }
+  ],
+  "hit_pipeline_cases": [
+    {
+      "name": "negative_resistance_minus_50_amplifies_1_5x",
+      "params": {
+        "base_damage": 429496729600,
+        "damage_type": "Fire",
+        "base_res": -214748364800,
+        "victim_hp": 1000
+      },
+      "expected": {
+        "incoming_q32": 644245094400,
+        "incoming_int": 150,
+        "absorbed": 0,
+        "hp_loss": 150,
+        "hp_after": 850,
+        "barrier_after": 0,
+        "leech_hp": 0,
+        "immune": false,
+        "dodged": false,
+        "procs_fired": 1,
+        "reactive_proc_enqueued": false,
+        "killed": false
+      }
+    },
+    {
+      "name": "barrier_full_absorption_suppresses_step11_procs_and_leech",
+      "params": {
+        "base_damage": 515396075520,
+        "damage_type": "Slashing",
+        "victim_hp": 1000,
+        "victim_barrier_hp": 200,
+        "lifesteal_pct": 429496730,
+        "thorns_available": true
+      },
+      "expected": {
+        "incoming_q32": 515396075520,
+        "incoming_int": 120,
+        "absorbed": 120,
+        "hp_loss": 0,
+        "hp_after": 1000,
+        "barrier_after": 80,
+        "leech_hp": 0,
+        "immune": false,
+        "dodged": false,
+        "procs_fired": 0,
+        "reactive_proc_enqueued": false,
+        "killed": false
+      }
+    },
+    {
+      "name": "barrier_partial_overflow_fires_step11_procs_on_actual_hp_loss",
+      "params": {
+        "base_damage": 515396075520,
+        "damage_type": "Slashing",
+        "victim_hp": 1000,
+        "victim_barrier_hp": 50,
+        "lifesteal_pct": 429496730,
+        "thorns_available": true
+      },
+      "expected": {
+        "incoming_q32": 515396075520,
+        "incoming_int": 120,
+        "absorbed": 50,
+        "hp_loss": 70,
+        "hp_after": 930,
+        "barrier_after": 0,
+        "leech_hp": 7,
+        "immune": false,
+        "dodged": false,
+        "procs_fired": 2,
+        "reactive_proc_enqueued": true,
+        "killed": false
+      }
+    },
+    {
+      "name": "invulnerable_ignores_damage_allows_healing",
+      "params": {
+        "base_damage": 429496729600,
+        "damage_type": "Slashing",
+        "is_invulnerable": true,
+        "victim_hp": 500,
+        "victim_max_hp": 1000
+      },
+      "expected": {
+        "hp_after": 500,
+        "barrier_after": 0,
+        "hp_loss": 0,
+        "absorbed": 0,
+        "immune": true,
+        "dodged": false,
+        "procs_fired": 0,
+        "reactive_proc_enqueued": false,
+        "killed": false
+      }
+    },
+    {
+      "name": "invulnerable_healing_still_applies",
+      "params": {
+        "base_damage": 429496729600,
+        "damage_type": "Healing",
+        "is_invulnerable": true,
+        "victim_hp": 500,
+        "victim_max_hp": 1000
+      },
+      "expected": {
+        "hp_after": 600,
+        "barrier_after": 0,
+        "hp_loss": 0,
+        "healed": 100,
+        "absorbed": 0,
+        "immune": false,
+        "dodged": false,
+        "procs_fired": 0,
+        "reactive_proc_enqueued": false,
+        "killed": false
+      }
+    },
+    {
+      "name": "true_damage_bypasses_evasion_block_res_dr",
+      "params": {
+        "base_damage": 343597383680,
+        "damage_type": "TrueDamage",
+        "evaded": true,
+        "is_blocked": true,
+        "base_res": 365072220160,
+        "damage_reduction_pct": 2147483648,
+        "victim_hp": 1000
+      },
+      "expected": {
+        "incoming_q32": 343597383680,
+        "incoming_int": 80,
+        "absorbed": 0,
+        "hp_loss": 80,
+        "hp_after": 920,
+        "barrier_after": 0,
+        "leech_hp": 0,
+        "immune": false,
+        "dodged": false,
+        "procs_fired": 1,
+        "reactive_proc_enqueued": false,
+        "killed": false
+      }
+    },
+    {
+      "name": "reactive_proc_depth_1_prevents_recursive_thorns",
+      "params": {
+        "base_damage": 214748364800,
+        "damage_type": "Slashing",
+        "damage_origin": "ReactiveProc",
+        "proc_depth": 1,
+        "thorns_available": true,
+        "victim_hp": 1000
+      },
+      "expected": {
+        "incoming_q32": 214748364800,
+        "incoming_int": 50,
+        "absorbed": 0,
+        "hp_loss": 50,
+        "hp_after": 950,
+        "barrier_after": 0,
+        "leech_hp": 0,
+        "immune": false,
+        "dodged": false,
+        "procs_fired": 1,
+        "reactive_proc_enqueued": false,
+        "killed": false
+      }
+    },
+    {
+      "name": "max_procs_per_entity_per_tick_4_ceiling",
+      "params": {
+        "base_damage": 214748364800,
+        "damage_type": "Slashing",
+        "thorns_available": true,
+        "procs_this_tick": 4,
+        "victim_hp": 1000
+      },
+      "expected": {
+        "incoming_q32": 214748364800,
+        "incoming_int": 50,
+        "absorbed": 0,
+        "hp_loss": 50,
+        "hp_after": 950,
+        "barrier_after": 0,
+        "leech_hp": 0,
+        "immune": false,
+        "dodged": false,
+        "procs_fired": 0,
+        "reactive_proc_enqueued": false,
+        "killed": false
+      }
+    }
+  ]
+}

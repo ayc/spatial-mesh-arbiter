@@ -68,4 +68,9 @@ For multi-node topology, R-Tree splitting/merging, session lifecycle, and Event 
 
 Before merging networking, topology, or runtime changes, verify the conformance suite documented in [`conformance/scenarios/README.md`](../../conformance/scenarios/README.md) (Scenarios A–T), including white-box test-control scenarios P, Q, and R ([`ADR-0006`](../decisions/0006-transport-and-spec-versioning.md)).
 
-- **Live 2D Debug Canvas (`GAP(T4-03)`):** Read-only telemetry streaming and interactive 2D visualization overlays for local/staging mesh inspection remain open in [`spec/gaps/T4-03-debug-canvas-spec.md`](../gaps/T4-03-debug-canvas-spec.md).
+### Live 2D Debug Canvas Stream (`T4-03` Resolution)
+
+Implementations supporting local/staging visual inspection MAY run an out-of-process browser/native viewer fed by an **optional, `127.0.0.1`-only, disabled-in-production** `GET /debug/stream` SSE/WebSocket endpoint:
+
+- **Non-blocking SPSC snapshot ring (`NO-IO-01`, `NO-IO-02`):** After `tick()` commits, the host thread writes a read-only telemetry frame into a bounded lock-free SPSC ring (capacity `4`, dropping oldest frames if the viewer lags). The pure `tick()` loop never touches sockets or viewer state.
+- **Streamed layers:** Controller R-Tree `Rect`s (plus active handoff state), `EntityCore` positions/velocities, border Ghost strips, `ProjectileActor` / `ZoneActor` footprints, `combat_radius` / `visible_radius` rings, `dilation_factor`, and `cross_boundary_blend_width_meters` bands (all `q32_32` raw ints serialized as JSON). Interactive pan/zoom and recorded-replay scrubbing operate purely viewer-side.

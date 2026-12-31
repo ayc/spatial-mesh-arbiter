@@ -235,10 +235,21 @@ types:
       - { name: code, type: ArpgMetaErrorCode }
       - { name: message, type: string, max_len: 256 }
 
+  RecoveryInboxEntry:
+    kind: record
+    doc: "Single bounded recovery inbox item summary (max 100 entries per character per T3-09)."
+    fields:
+      - { name: entry_id, type: uuid }
+      - { name: item_id, type: u16 }
+      - { name: quantity, type: u32 }
+      - { name: reason, type: string, max_len: 32 }
+      - { name: expires_unix_s, type: u64 }
+      - { name: claimed, type: bool }
+
   ArpgMetaRequest:
     kind: enum
     tag_type: u16
-    doc: "The 37 ARPG-owned Meta lane requests forwarded opaquely by the engine Edge Node (ADR-0003 §6.5). Excludes RequestLogout, which is engine-owned (0x0002 / engine.logout)."
+    doc: "The 40 ARPG-owned Meta lane requests forwarded opaquely by the engine Edge Node (ADR-0003 §6.5). Excludes RequestLogout, which is engine-owned (0x0002 / engine.logout)."
     variants:
       # --- Chat (3) ---
       - id: 0
@@ -401,7 +412,7 @@ types:
           - { name: reason, type: ReportReason }
           - { name: details, type: string, max_len: 512 }
 
-      # --- LFG / Matchmaking (2) ---
+      # --- LFG / Matchmaking & Recovery Inbox (5) ---
       - id: 35
         name: LfgEnqueue
         fields:
@@ -409,6 +420,17 @@ types:
           - { name: role, type: PartyRole }
       - id: 36
         name: LfgDequeue
+      - id: 37
+        name: LfgRespondReadyCheck
+        fields:
+          - { name: ready_check_id, type: uuid }
+          - { name: accept, type: bool }
+      - id: 38
+        name: ListRecoveryInbox
+      - id: 39
+        name: ClaimRecoveryInboxEntry
+        fields:
+          - { name: entry_id, type: uuid }
 
   ArpgMetaResponse:
     kind: enum
@@ -511,7 +533,7 @@ types:
         fields:
           - { name: snapshot, type: FriendsSnapshot }
 
-      # --- LFG ---
+      # --- LFG & Recovery ---
       - id: 19
         name: LfgMatchFound
         fields:
@@ -522,24 +544,34 @@ types:
         fields:
           - { name: position, type: u32 }
           - { name: estimated_wait_seconds, type: u32 }
+      - id: 21
+        name: LfgReadyCheckPrompt
+        fields:
+          - { name: ready_check_id, type: uuid }
+          - { name: activity, type: LfgActivity }
+          - { name: timeout_seconds, type: u8 }
+      - id: 22
+        name: RecoveryInboxSync
+        fields:
+          - { name: entries, type: "vec<RecoveryInboxEntry>", max_len: 100 }
 
       # --- Moderation ---
-      - id: 21
+      - id: 23
         name: PlayerMuted
         fields:
           - { name: until_unix_s, type: u64 }
           - { name: reason, type: string, max_len: 256 }
-      - id: 22
+      - id: 24
         name: ReportAcknowledged
         fields:
           - { name: report_id, type: uuid }
 
       # --- General / Error ---
-      - id: 23
+      - id: 25
         name: SystemAlert
         fields:
           - { name: message, type: string, max_len: 256 }
-      - id: 24
+      - id: 26
         name: Error
         fields:
           - { name: error, type: ArpgMetaError }

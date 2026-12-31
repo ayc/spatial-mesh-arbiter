@@ -25,7 +25,7 @@ All Event Bus payloads MUST be encoded using canonical binary framing (`ADR-0004
 
 ## 2. Non-Blocking Arbiter Publisher (`NO-IO-01`, `MEM-01`)
 
-1. **Bounded Outbound Channel:** Inside `tick()`, `ActionOutcome.hard_events` (`vec<HardEventRecord>`, `max_len: 64`) is pushed onto a **bounded, non-blocking** in-memory channel to an off-loop publisher worker. The 60Hz loop MUST NEVER block on broker network I/O or disk fsync (`NO-IO-01`).
+1. **Bounded Outbound Channel:** Inside `tick()`, `ActionOutcome.hard_events` (`vec<HardEventRecord>`, `max_len: 256`) is pushed onto a **bounded, non-blocking** in-memory channel to an off-loop publisher worker. The 60Hz loop MUST NEVER block on broker network I/O or disk fsync (`NO-IO-01`).
 2. **Saturation Policy (`MEM-02`):** If the bounded publisher channel reaches capacity under extreme outage, the Arbiter MUST NOT block `tick()`; it increments saturation telemetry and triggers backpressure/alerting per deployment policy.
 3. **Idempotent Producer:** The off-loop publisher drains batches and produces to `hard_state.arbiter.{arbiter_id}` with broker idempotence enabled and `acks=all`.
 
@@ -36,7 +36,7 @@ All Event Bus payloads MUST be encoded using canonical binary framing (`ADR-0004
 Meta Platform services consume `hard_state.arbiter.{arbiter_id}` and `controller.mesh.events` using consumer groups with **at-least-once** delivery:
 
 1. **Commit-After-Persist:** A consumer MUST NOT commit its Kafka/Redpanda offset before the corresponding durable Postgres transaction commits.
-2. **`event_id` Deduplication:** Every consumer MUST record/check `event_id` atomically inside its durable database transaction so rebalance or crash replays execute idempotently with zero double-application.
+2. **Shared SQL Idempotency Table (`T2-05` Resolution):** Every consumer service executes `INSERT INTO transactions.idempotency_keys (event_id, consumer_group, processed_at) VALUES ($1, $2, now()) ON CONFLICT (event_id, consumer_group) DO NOTHING` atomically inside its durable Postgres transaction; if zero rows insert, treat as an at-least-once replay and commit offset without re-applying.
 3. **Game Plugin Dispatch (`BOUND-01`):** Engine-owned lifecycle events (such as `ArbiterCrashedEvent`) are handled by Meta Platform (`crash-recovery.md`). Game-owned `HardEventRecord` payloads (`event_type`, `payload: bytes`) are dispatched opaquely to `handle_hard_event(event_type, payload)` (`../game-plugin/interface.md`).
 
 ---
@@ -53,6 +53,8 @@ Silent dropping of unprocessable Event Bus records is forbidden (`MEM-02`, `ADR-
 - `error_code: u16`, `error_message: string` (`max_len: 256`), `failed_unix_us: u64`.
 - `original_payload: bytes` (`max_len: 40960`) — Exact raw failing record bytes (sized to carry worst-case `HardEventRecord` and `ArbiterCrashedEvent` frames) for deterministic offline triage and replay.
 
-### 4.1 Open Policy Gap
+### 4.1 Bounded Retry Schedule & Non-Blocking DLQ Policy (`T2-05` Resolution)
 
-`GAP(T2-05)`: Exact retry count and backoff schedule, whether the engine mandates a shared SQL `processed_events` schema or per-service dedupe tables, and whether consecutive DLQ writes trigger a partition circuit-breaker pause remain open in [`spec/gaps/T2-05-hard-event-consumption.md`](../../gaps/T2-05-hard-event-consumption.md).
+1. **Retry Budget & Backoff:** Failing transient persistence errors retry up to **`5` attempts** with exponential backoff **`100 ms`, `500 ms`, `2 s`, `5 s`, `15 s`** (`attempt_count = 1..=5`). Non-retryable poison/schema-decode errors route to DLQ immediately (`attempt_count = 1`).
+2. **Non-Blocking Quarantine Advance:** After exhausting retries (or decoding failure), the consumer MUST publish `DeadLetterRecord` to the DLQ topic, flush/ack broker delivery, **commit and advance** the source partition offset (preventing one malformed/poison record from stalling unrelated accounts on that partition), and increment `dlq_quarantined_total`.
+3. **Consecutive-DLQ Alerting:** Emitting `>= 10` consecutive `DeadLetterRecord` entries on a single partition fires a high-severity operational alert (`consumer_dlq_burst`) for operator inspection without halting partition consumption unless explicitly tripped by operator intervention.

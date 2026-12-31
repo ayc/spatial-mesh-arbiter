@@ -1,6 +1,6 @@
 # ARPG Attributes, Stats & Status Effect Layering
 
-- **Status:** Normative (Open gaps: `GAP(T1-01)`, `GAP(T1-05)`)
+- **Status:** Normative (Resolves `T1-01`, `T1-05`, `T2-02`)
 - **Invariants:** `DET-01`, `DET-02`, `DET-03`, `NO-IO-01`, `BOUND-01`, `BOUND-02`
 - **Referenced Schemas:** [`PrimaryAttributes` / `SecondaryAttributes` / `OffensiveStats` / `DefensiveStats` / `StatModifier` / `StatModifierOp` / `StatModifierTarget` / `OffenseField` / `DefenseField` / `CoreField` / `StatusEffectKind` / `ActiveStatusEffect` / `ArpgEntityExt`](../../../schemas/templates/arpg/stats.yaml)
 - **Related Specs:** [`combat-pipeline.md`](./combat-pipeline.md), [`ability-framework.md`](./ability-framework.md), [`../../../decisions/0001-deterministic-fixed-point-math.md`](../../../decisions/0001-deterministic-fixed-point-math.md)
@@ -51,17 +51,33 @@ Minor values come from three additive sources: base level-up allocation, equipme
 
 Hidden non-attribute systems (*Karma*, *Soul Weight*, *Rhythm* ability combos, and *Adaptive Resistance*) are likewise kept out of tooltips and configured off-tick via Data Epoch assets.
 
+- **Secondary Attribute Formulas (`T1-01` Resolution):** All five hidden `SecondaryAttributes` start at `0` (`q32_32`) and update purely via fixed-point steps:
+  - `momentum`: gains `+fx_from_str("0.10")` per hit within `180` ticks (cap `"1.0"`), granting `+2%` attack speed and `+1%` damage per `"0.10"` stack; resets to `"0.0"` when hit gap exceeds `180` ticks.
+  - `poise`: `base = endurance * "2.0" + armor_poise`, preventing interrupt iff `poise >= incoming_impact_force`.
+  - `echo`: gains `+fx_from_str("0.01")` per kill of a monster archetype (cap `"0.25"`), granting `echo * "0.5"` bonus damage and `echo * "0.2"` damage reduction against that archetype; decays `"0.001"` per 600 ticks without kills.
+  - `affinity`: gains `+fx_from_str("0.005")` per cast of a matching `DamageType` (cap `"0.20"`), adding matching damage multiplier and `+5 * affinity` resistance.
+  - `synchrony`: gains `+fx_from_str("0.02")` per minute with the same party roster (cap `"0.20"`), granting matching healing/threat share bonus; resets to `"0.0"` on roster change.
+
 ---
 
-## 2. Stat Compilation Pipeline (Meta → Arbiter)
+## 2. Stat Compilation Pipeline (`T1-01` & `T1-05` Resolution)
 
 The Spatial Arbiter has zero knowledge of inventory graphs, rarities, or affix tiers. Compilation runs off-tick in the Meta Platform:
 
 1. **Trigger:** Equipment swap, level-up, durability threshold crossing, or loot claim in Meta.
 2. **Attribute Aggregation:** Sum base allocation plus all equipped item Major/Minor affixes into `PrimaryAttributes`.
-3. **Derived Conversion (`GAP(T1-01)`):** Convert each Minor Attribute into offensive, defensive, vital, and utility stats, then add direct derived affixes. Exact conversion formulas, curve shapes (linear vs. diminishing returns vs. breakpoints), level multipliers, and `SecondaryAttributes` threshold formulas remain open in [`GAP(T1-01)`](../../../gaps/T1-01-arpg-stat-compilation-formulas.md).
-4. **Cap Enforcement (`GAP(T1-05)`):** Clamp compiled derived stats using `fx_clamp` in `q32_32`. Concrete cap ceilings (e.g., crit, CDR, block, evasion, damage reduction, lifesteal, spell vamp), post-buff re-enforcement, excess buff banking vs. discard, and negative stat floors remain open in [`GAP(T1-05)`](../../../gaps/T1-05-arpg-stat-caps-and-overflow.md).
-5. **Atomic Push:** Emit an update command carrying flat `OffensiveStats`, `DefensiveStats`, `SecondaryAttributes`, and core vitals/physics bonuses to the owning Arbiter.
+3. **Linear + Step Derived Formulas (`T1-01`):** Evaluate exact `q32_32` coefficients (configurable in `data/attribute-formulas.json`, zero floats per `DET-01`), adding level scaling `level_mult = 1 + (level - 1) * "0.02"`:
+   - `max_hp = 100 + level * 20 + endurance * 12 + vigor * 3`
+   - `max_resource = 50 + level * 5 + intellect * 8 + spirit * 4`
+   - `physical_damage_multiplier = "1.0" + vigor * "0.015"`, `spell_damage_multiplier = "1.0" + intellect * "0.015"`, `elemental_damage_multiplier = "1.0" + attunement * "0.015"`
+   - `attack_speed = "1.0" + agility * "0.008"`, `move_speed = "5.0" + min(agility, 100) * "0.02"` (diminishing step past `100` agility: `+fx_from_str("0.005")` per point)
+   - `crit_chance = "0.05" + perception * "0.004"`, `crit_multiplier = "1.5" + fortune * "0.01"`, `cooldown_reduction = intellect * "0.003"`
+   - `evasion_rating = agility * "5.0"`, `block_chance = vigor * "0.002"`, `resistances[k] = attunement * "0.25" + (endurance * "0.2" if physical else 0)`
+   - `status_effect_resistance = willpower * "0.005"`, `curse_resistance = resolve * "0.005"`, `healing_received_multiplier = "1.0" + spirit * "0.005"`, `proc_chance_multiplier = "1.0" + fortune * "0.005"`
+4. **Stat Caps & Buff Overflow Clamping (`T1-05`):** Retain un-clamped additive/multiplicative intermediate sums during Pass 1–3, then apply final `fx_clamp` ceilings in Pass 4 so excess buffs buffer against incoming debuffs before final output clamping:
+   - Percentage ceilings: `crit_chance <= "0.75"`, `cooldown_reduction <= "0.50"`, `block_chance <= "0.75"`, `evasion <= "0.60"`, `damage_reduction_pct <= "0.50"`, `lifesteal_pct <= "0.25"`, `spell_vamp_pct <= "0.25"`.
+   - Floors: all non-resistance stats (`crit_chance`, `move_speed`, `damage_reduction_pct`, multipliers) clamp to minimum `"0.0"`; `resistances[0..15]` clamp to `["-100.0", "85.0"]`.
+5. **Atomic Meta Push (`GameMetaCommand`):** Emit `MeshInternalEvent::GameMetaCommand` carrying `ArpgMetaCommand::UpdateBaseStats` (with `game_schema_version = 2`) to the owning Arbiter (`apply_meta_command`).
 
 ---
 
@@ -71,8 +87,8 @@ The legacy contract decision `T2-02` (base offensive stats mutability) is **sett
 
 - **Base stats are immutable during Arbiter simulation.** The Arbiter MUST NOT mutate stored `ArpgEntityExt.offensive` or `ArpgEntityExt.defensive` in response to buffs, debuffs, procs, or combat math.
 - **Wholesale swap only from Meta.** Meta stat pushes atomically replace the base `OffensiveStats` / `DefensiveStats` records inside `ArpgEntityExt` (a wholesale replacement, never a field mutation merged with buff deltas).
-- **Buffs always layer non-destructively.** Temporary buffs and debuffs are stored solely as `ActiveStatusEffect` entries (`max_len: 12`) on `ArpgEntityExt` (exact worst-case serialized size including 2-byte `game_schema_version` prefix is **`3617` bytes** `<= 4096`-byte cap of `EntityRecord.game_ext`, `DownstreamPayload::EntityDelta.game_ext_delta`, and `EntityDeltaSnapshot.game_ext_delta`). When Meta swaps base gear mid-buff via `MeshInternalEvent::UpdateEntityStats`, active modifiers automatically layer over the new base on the next evaluation with zero stale-state bugs, and buff expiry requires only removing the `ActiveStatusEffect`.
-- **Compact third-party observer projection (`ArpgEntityDelta`):** `filter_ext_for_observer` returns full `ArpgEntityExt` (`<= 3617` bytes incl. 2-byte prefix) for `subject_id == observer_id`, and projects third-party observers (`subject_id != observer_id`) into compact [`ArpgEntityDelta`](../../../schemas/templates/arpg/stats.yaml) (exact worst-case **`68` bytes** incl. 2-byte prefix).
+- **Buffs always layer non-destructively.** Temporary buffs and debuffs are stored solely as `ActiveStatusEffect` entries (`max_len: 12`) on `ArpgEntityExt` (exact worst-case serialized size including 2-byte `game_schema_version = 2` prefix, `barrier_hp`, and `active_cast` is **`3662` bytes** `<= 4096`-byte cap of `EntityRecord.game_ext`, `DownstreamPayload::EntityDelta.game_ext_delta`, and `EntityDeltaSnapshot.game_ext_delta`). When Meta swaps base gear mid-buff via `MeshInternalEvent::GameMetaCommand` (`ArpgMetaCommand::UpdateBaseStats`), active modifiers automatically layer over the new base on the next evaluation with zero stale-state bugs, and buff expiry requires only removing the `ActiveStatusEffect`.
+- **Compact third-party observer projection (`ArpgEntityDelta`):** `filter_ext_for_observer` returns full `ArpgEntityExt` (`<= 3662` bytes incl. 2-byte prefix) for `subject_id == observer_id`, and projects third-party observers (`subject_id != observer_id`) into compact [`ArpgEntityDelta`](../../../schemas/templates/arpg/stats.yaml) (exact worst-case **`68` bytes** incl. 2-byte prefix).
 
 ### 3.1 `OffensiveStats` & `DefensiveStats`
 
@@ -91,7 +107,7 @@ When computing effective offensive stats (Phase 1 Pre-Roll), effective defensive
 | 1 | `FlatAdd` | `0` | Accumulate additive deltas via `fx_add_sat` onto the matching `OffenseField`, `DefenseField`, or `CoreField` selector (`StatModifierTarget`). Also append `StatModifierTarget::AddConditional` entries (bounded to capacity). |
 | 2 | `Multiplicative` | `1` | Apply multiplicative factors via `fx_mul_floor_sat` after all `FlatAdd` entries have summed. |
 | 3 | `Override` | `2` | Replace the targeted field outright (for example, chrono-slow overriding `CoreField::TimeScale` to `"0.3"`). |
-| 4 | Clamp | — | Apply `fx_clamp` bounds per `GAP(T1-05)` before using effective stats. |
+| 4 | Clamp | — | Re-enforce post-buff cap ceilings and non-negative / `[-100, 85]` floors via `fx_clamp` (§2) before using effective stats. |
 
 Legacy `FlatOffense`/`FlatDefense` and `MultOffense`/`MultDefense` map directly to `StatModifierOp::FlatAdd` / `StatModifierOp::Multiplicative` paired with `StatModifierTarget::Offense` / `StatModifierTarget::Defense`.
 
@@ -103,7 +119,7 @@ Legacy `FlatOffense`/`FlatDefense` and `MultOffense`/`MultDefense` map directly 
 
 Each entry in `ArpgEntityExt.active_effects` carries `effect_id`, `kind` (`StatusEffectKind`: `Buff`, `Debuff`, `DamageOverTime`, `HealOverTime`, `CrowdControl`, `Stun`, `Slow`, `Stealth`, `Aura`, `Curse`, `Trigger`), `caster_id`, `remaining_ticks`, `next_pulse_tick`, `data_epoch`, `stacks`, `modifiers`, and optional opaque `pulse_payload` (`max_len: 64`, encoding the compact 46-byte [`ArpgDotPulsePayload`](../../../schemas/templates/arpg/stats.yaml) + 2-byte `game_schema_version` prefix = `48 <= 64` bytes).
 
-During **Step 6b (`tick_entity`)** of [`tick-loop.md`](../../../engine/spatial-arbiter/tick-loop.md) (executed once per 60Hz tick for every active owned player and NPC in strictly ascending `EntityId` order):
+During **Step 6b (`tick_entity`)** of [`tick-loop.md`](../../../engine/spatial-arbiter/tick-loop.md) (executed once per 60Hz tick for **every owned entity** — both active and inactive, players and NPCs — in strictly ascending `EntityId` order):
 
 1. Iterate `active_effects` deterministically (`DET-02`).
 2. **Pulse check:** If `pulse_payload` is present and `current_tick >= next_pulse_tick`, decode `ArpgDotPulsePayload` pinned to `effect.data_epoch`, construct the Phase 2 mitigation context with `damage_origin = PeriodicEffect` (preserving `caster_id` for kill credit), resolve damage/healing on the owning entity, and advance `next_pulse_tick` by `pulse_interval_ticks`.

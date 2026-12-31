@@ -76,7 +76,7 @@ When an Arbiter retires after a merge ([`../../protocols/merge.md`](../../protoc
 
 1. The Controller transitions the node to `Draining` and issues `ControllerCommand::DrainAndShutdown { reason }` over TCP (`reason` distinguishes `0 = recycle_to_pool`, `1 = scale_down_terminate`, or deployment-defined maintenance codes).
 2. The Arbiter stops accepting new authoritative ownership, forwards any residual packets arriving within the `MAX_EVENT_AGE_TICKS` drain window to the absorbing Arbiter (when retiring from a merge), and flushes its bounded off-loop `HardEventRecord` publisher queue.
-3. **Recycling (`recycle_to_pool`):** The Arbiter wipes all simulation state (entities, projectiles, zones, Ghosts, idempotency ledger buckets, stale buffer, token buckets), resets `current_tick` synchronization state upon next assignment, confirms clean state to the Controller, and re-enters `Ready`.
+3. **Recycling (`recycle_to_pool`):** The Arbiter wipes all simulation state (entities, projectiles, zones, Ghosts, idempotency ledger buckets, stale buffer, token buckets), keeps its transient allocator `local_seq` strictly monotonic across process lifetime (never resetting `local_seq` to `0` on recycle, preventing ABA transient ID collisions if recycled), resets `current_tick` synchronization state upon next assignment, confirms clean state to the Controller, and re-enters `Ready`.
 4. **Termination (`scale_down_terminate`):** The Arbiter closes sockets cleanly after flush completion and exits with status `0`.
 5. **Eviction protection:** Only the Mesh Controller may retire an `Allocated` Arbiter. Orchestrator autoscalers MUST NOT evict `Allocated` processes directly.
 

@@ -52,7 +52,7 @@ Sent over TCP to an Arbiter when it is first allocated from the [Warm Pool](warm
 
 - Carries `topology_epoch: u32`, `start_tick: u64` (authoritative shard tick used to bootstrap a fresh/replacement Arbiter's clock prior to metronome pacing), `bounds: Rect`, and `neighbors: vec<NeighborRegion>` (`max_len: 64`).
 - Each `NeighborRegion` contains `arbiter_id`, `rtree_depth` (used for the deterministic tie-breaker in §2.1), `bounds`, `udp_endpoint`, `tcp_endpoint`, and the neighbor's latest reported `dilation_factor`.
-- Neighbors MUST be emitted in strictly ascending `arbiter_id` order (`DET-02`).
+- Neighbors MUST be sorted by shortest Chebyshev/Manhattan boundary distance from `bounds` (tie-breaking by ascending `arbiter_id`, `DET-02`); if adjacency ever exceeds `64` micro-cells, retain the nearest `64` neighbors and refuse topology mutations whose active neighbor set would overflow `64` immediate seam neighbors.
 
 ### 3.2 `ControllerCommand::UpdateNeighbors`
 

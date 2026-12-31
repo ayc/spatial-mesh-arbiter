@@ -243,6 +243,7 @@ CREATE TABLE transactions.recovery_inbox (
     reason          TEXT NOT NULL,          -- Maps to InboxReason enum
     source_tx_id    UUID,                   -- Links back to pending transaction
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at      TIMESTAMPTZ NOT NULL DEFAULT (now() + INTERVAL '30 days'),
     claimed         BOOLEAN NOT NULL DEFAULT false,
     claimed_at      TIMESTAMPTZ
 );

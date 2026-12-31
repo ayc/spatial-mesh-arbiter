@@ -10,7 +10,7 @@
 
 ## 1. v1 Arbiter Crash Model (`ADR-0005`)
 
-In **v1**, Spatial Arbiter crashes are modeled strictly as **bounded-loss (total soft-state loss)** events (`ADR-0005`). Rolling off-host checkpoints and hot-standby surrogate takeovers are explicitly deferred post-v1 (`GAP(T2-06)`).
+In **v1**, Spatial Arbiter crashes are modeled strictly as **bounded-loss (total soft-state loss)** events (`ADR-0005`). Rolling off-host checkpoints and hot-standby surrogate takeovers are permanently out of v1 scope per [`ADR-0005`](../../decisions/0005-v1-arbiter-crash-model.md).
 
 ### 1.1 Meta Platform Responsibilities on `ArbiterCrashedEvent`
 
@@ -37,6 +37,6 @@ Full client/Edge/Arbiter failover sequencing is normative in [`../../protocols/e
 
 ---
 
-## 3. Deferred Scope (`GAP(T2-06)`)
+## 3. Out-of-Scope Surrogate Recovery (`T2-06` Permanently Closed Under `ADR-0005`)
 
-`GAP(T2-06)`: Warm surrogate WAL replication, `QUARANTINED` cell takeover, and zero-rollback entity continuity across Arbiter crashes are explicitly deferred to v2+ by `ADR-0005` and MUST NOT be implemented in v1 ([`spec/gaps/T2-06-surrogate-recovery.md`](../../gaps/T2-06-surrogate-recovery.md)).
+Warm surrogate WAL replication, `QUARANTINED` cell takeover, and zero-rollback entity continuity across Arbiter crashes are permanently excluded from v1 by [`ADR-0005`](../../decisions/0005-v1-arbiter-crash-model.md) §2.2 and MUST NOT be implemented in v1. Introducing surrogate recovery in a future major version requires an accepted superseding ADR (`ADR-0007+`).

@@ -42,8 +42,8 @@ Meta Platform, the target Arbiter, and the Edge Node MUST agree on a compatible 
 
 ## 4. `MeshInternalEvent::SpawnEntity` & `AuthResult`
 
-1. **Spawn Envelope Dispatch (`NET-03`):** Meta delivers `MeshInternalEvent::SpawnEntity(SoftStateSnapshot)` containing `{ entity_id, core, game_ext, snapshot_tick, data_epoch }` to the target Arbiter (`arbiter.{arbiter_id}.commands` / authenticated RUDP mesh channel).
-2. **Arbiter Ingress:** At the start of its next 60Hz tick, the target Arbiter verifies `data_epoch` and spatial ownership (forwarding via split/merge drain if topology shifted concurrently), inserts `EntityRecord { core, game_ext }` into its ascending `EntityId` map (`DET-02`), and initializes downstream replication.
+1. **Spawn Envelope Dispatch (`NET-03`):** Meta derives a fresh deterministic `event_id: uuid`, constructs `SoftStateSnapshot { entity_id, core, game_ext, snapshot_tick, data_epoch }` (initializing `core.edge_node_id`, `core.edge_udp_endpoint`, `core.session_id`, `last_acked_client_seq = 0`, `handoff_seq = 0`, `logout_fuse_ticks = None`), and delivers `MeshInternalEvent::SpawnEntity { event_id, snapshot }` (`arbiter.{arbiter_id}.commands` / authenticated RUDP mesh channel).
+2. **Arbiter Ingress & Epoch Guard:** At the start of its next 60Hz tick, the target Arbiter deduplicates `SpawnEntity` via `(event_id, snapshot.entity_id)` in `EventIdempotencyLedger` (`ADR-0002`, plus active `entities.contains_key(&entity_id)` guard), verifies `snapshot.data_epoch <= current_data_epoch` (or active `previous_active_epoch` / staged retry, forwarding via split/merge drain if topology shifted concurrently), inserts `EntityRecord { core, game_ext }` into its ascending `EntityId` map (`DET-02`), and initializes downstream replication to `core.edge_udp_endpoint`.
 3. **Session & Client Bootstrap:** Meta commits `SessionMapping { session_id, account_id, entity_id, edge_node_id, arbiter_id, data_epoch }` and instructs the Edge Node to return `EdgeEnvelope::AuthResponse(AuthResult)` with:
    - `status: AuthStatus::Ok`
    - `session_id: Some(...)`, `entity_id: Some(...)`

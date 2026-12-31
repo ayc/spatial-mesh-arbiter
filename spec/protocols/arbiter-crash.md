@@ -11,7 +11,7 @@
 
 In **v1**, a Spatial Arbiter crash is a **bounded-loss (total soft-state loss)** event (`ADR-0005`). All in-memory `EntityRecord`, `ProjectileActor`, `ZoneActor`, and uncommitted handoff state hosted by the crashed Arbiter is discarded. Economic and persistent integrity is preserved via durable `HardEventRecord` streams committed prior to the crash.
 
-`GAP(T2-06)`: Hot-standby surrogate WAL replay, `QUARANTINED` takeover, and zero-rollback continuity are explicitly deferred post-v1 by `ADR-0005` ([`spec/gaps/T2-06-surrogate-recovery.md`](../gaps/T2-06-surrogate-recovery.md)).
+**Out-of-v1-Scope Ruling (`T2-06` Closed):** Hot-standby surrogate WAL replay, `QUARANTINED` takeover, and zero-rollback continuity are permanently excluded from v1 by [`ADR-0005`](../decisions/0005-v1-arbiter-crash-model.md) (no open gap; future surrogate recovery requires a superseding ADR).
 
 ---
 

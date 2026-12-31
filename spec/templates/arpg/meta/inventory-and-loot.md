@@ -20,7 +20,7 @@ The Inventory Service owns all `inventory.*` tables in [`meta_services.sql`](../
 - `inventory.equipment`: Equipped non-stackable instances (`(character_id, slot_name)` -> `instance_id` across `head`, `chest`, `legs`, `feet`, `gloves`, `main_hand`, `off_hand`, `ring_1`, `ring_2`, `amulet`, `belt`).
 - `inventory.attribute_allocations`: Allocated 12 Minor Attributes and `unspent_points`.
 
-All inventory mutations execute inside PostgreSQL ACID transactions using row-level locking (`SELECT ... FOR UPDATE`) or optimistic version checks so concurrent requests (`MoveInventoryItem`, `EquipItem`, `GuildBankDeposit`, vendor trades) never duplicate or orphan an `instance_id`. Event-driven mutations (`LootClaimed`, `PlayerDied`) MUST additionally insert `(event_id, consumer_group)` into `transactions.idempotency_keys` before committing Redpanda offsets (`GAP(T2-05)`).
+All inventory mutations execute inside PostgreSQL ACID transactions using row-level locking (`SELECT ... FOR UPDATE`) or optimistic version checks so concurrent requests (`MoveInventoryItem`, `EquipItem`, `GuildBankDeposit`, vendor trades) never duplicate or orphan an `instance_id`. Event-driven mutations (`LootClaimed`, `PlayerDied`) MUST additionally insert `(event_id, consumer_group)` into `transactions.idempotency_keys` before committing Redpanda offsets per [`event-bus-and-dlq.md`](../../../engine/meta-platform/event-bus-and-dlq.md).
 
 ### 1.2 Meta-Lane Requests, Responses & Wire Types
 
@@ -33,6 +33,8 @@ The Edge Node injects trusted `character_id` and forwards opaque `ClientLane::Me
 | `UnequipItem { equipment_slot, bag_slot }` | Moves `instance_id` to `bag_slot` (or fails with `ArpgMetaErrorCode::InventoryFull`); recompiles stats. | `InventorySync(InventorySnapshot)` or `Error` |
 | `InspectItem { slot }` | Resolves `ItemDetail` (`base_item_id`, `instance_id`, `quality_tier`, `affixes: vec<ResolvedAffix>`, `durability: option<DurabilityInfo>`). | `ItemDetailResponse(ItemDetail)` or `Error` |
 | `RepairItem { slot }` / `RepairAllItems` | Verifies NPC vendor proximity; restores `durability = max_durability` & debits gold atomically (`currency.wallets`). | `RepairComplete(RepairResult)` + `InventorySync` |
+| `ListRecoveryInbox` | Returns all unclaimed non-expired `RecoveryInboxEntry` rows (`<= 100` active entries per character). | `RecoveryInboxSync(vec<RecoveryInboxEntry>)` |
+| `ClaimRecoveryInboxEntry { entry_id }` | Inserts item into `inventory.bags` atomically; if full, keeps row untouched in `transactions.recovery_inbox` and returns `ArpgMetaErrorCode::InventoryFull`. | `InventorySync` + `RecoveryInboxSync` or `Error` |
 
 `InventorySnapshot` carries `character_id`, `bag_slots: vec<InventorySlot>`, `equipment_slots: vec<InventorySlot>`, `bag_capacity`, and compiled `primary_attributes` (`PrimaryAttributes`).
 
@@ -43,9 +45,9 @@ The Edge Node injects trusted `character_id` and forwards opaque `ClientLane::Me
    - (a) loads `inventory.attribute_allocations`,
    - (b) sums equipped `inventory.equipment` base stats and `inventory.item_affixes` (expanding `major` equally across its 3 Minors; applying `degraded_stat_penalty_pct` if degraded; skipping items with `durability == 0`),
    - (c) adds `quests.character_achievements` permanent attribute bonuses and `progression.talent_allocations` derived bonuses,
-   - (d) converts total [`PrimaryAttributes`](../../../schemas/templates/arpg/stats.yaml) into derived stats (`GAP(T1-01)` in [`T1-01-arpg-stat-compilation-formulas.md`](../../../gaps/T1-01-arpg-stat-compilation-formulas.md)),
+   - (d) converts total [`PrimaryAttributes`](../../../schemas/templates/arpg/stats.yaml) into derived stats ([`attributes-and-stats.md`](../rules/attributes-and-stats.md) §2),
    - (e) merges direct derived bonuses, `conditionals` (`OffensiveCondition`), `conversion_table`, and [`SecondaryAttributes`](../../../schemas/templates/arpg/stats.yaml), and
-   - (f) enforces stat caps (`GAP(T1-05)` in [`T1-05-arpg-stat-caps-and-overflow.md`](../../../gaps/T1-05-arpg-stat-caps-and-overflow.md)) before pushing `OffensiveStats` / `DefensiveStats` / `SecondaryAttributes` to the hosting Arbiter via `SessionMapping` (if online).
+   - (f) enforces stat caps (`attributes-and-stats.md` §2.4) before dispatching `MeshInternalEvent::GameMetaCommand` (`ArpgMetaCommand::UpdateBaseStats`) to the hosting Arbiter via `SessionMapping` (if online).
 3. **Durability Degradation & Repair:** Consuming `ArpgHardEvent::PlayerDied` reduces equipped `durability` by `death_durability_loss_pct` (`10%` of `max_durability`), reduced by `endurance` (`endurance * 0.002`, capped at `50%`). Crossing below `degraded_threshold_pct` (`25%`) applies a `50%` stat penalty and recompiles; `0` durability contributes zero stats. Repair cost per item is `(max_durability - current) * base_cost * (1 + item_level * 0.5)` debited from `currency.wallets`.
 
 ---
@@ -54,10 +56,10 @@ The Edge Node injects trusted `character_id` and forwards opaque `ClientLane::Me
 
 ### 2.1 Drop Evaluation (`MonsterDied` -> `LootSpawned`)
 
-1. **Trigger:** When a Spatial Arbiter emits `ArpgHardEvent::MonsterDied` ([`hard_events.yaml`](../../../schemas/templates/arpg/hard_events.yaml)), the Loot Service consumes the record idempotently via `transactions.idempotency_keys` (`GAP(T2-05)` in [`T2-05-hard-event-consumption.md`](../../../gaps/T2-05-hard-event-consumption.md)).
+1. **Trigger:** When a Spatial Arbiter emits `ArpgHardEvent::MonsterDied` ([`hard_events.yaml`](../../../schemas/templates/arpg/hard_events.yaml)), the Loot Service consumes the record idempotently via `transactions.idempotency_keys` ([`event-bus-and-dlq.md`](../../../engine/meta-platform/event-bus-and-dlq.md)).
 2. **Table Evaluation (`data/drop-tables.json`):** For standard monsters, the table rolls once using the `killer`'s `fortune` attribute and `eligible_entities = participating_entities`. For world bosses (`loot_mode = "personal_per_participant"`), Meta checks `loot.boss_lockouts` (`locked_until`, `24`h cooldown) and evaluates the drop table independently per participant using each participant's `fortune` (`eligible_entities = [single_entity]`).
 3. **Quality, Affixes & Pity:** Quality tier (`0..4`) is rolled against curve thresholds shifted by `fortune` and hot-reloadable `global_loot_modifiers`. Non-unique equipment inserts `inventory.item_instances` + `inventory.item_affixes` rows (max affixes `1/2/4/5/6` for Common..Legendary); `loot.pity_counters` increments on non-unique rolls (accelerated by `fortune`) and resets when the tracked unique drops (guaranteed at `pity_hard_threshold = 200`).
-4. **Durable `loot.drops` Record & Spawn:** Meta inserts `loot.drops` with `status = 'ROLLED'`, issues the spawn command to `arbiter.{arbiter_id}.commands`, and transitions `status` to `'SPAWNED'` (`drop_id`, `instance_id`, `base_item_id`, `quality_tier`, Q32.32 `location_x`/`location_y`, `eligible_entities`, `despawn_at`). The Arbiter renders the in-world drop and emits `ArpgHardEvent::LootSpawned`.
+4. **Durable `loot.drops` Record & Spawn (`GameMetaCommand`):** Meta inserts `loot.drops` with `status = 'ROLLED'`, dispatches `MeshInternalEvent::GameMetaCommand` (`ArpgMetaCommand::SpawnWorldLoot`, `game_schema_version = 2`) to the owning Arbiter (`apply_meta_command`), and transitions `status` to `'SPAWNED'` (`drop_id`, `instance_id`, `base_item_id`, `quality_tier`, Q32.32 `location_x`/`location_y`, `eligible_entities`, `despawn_at`). The Arbiter renders the in-world drop and emits `ArpgHardEvent::LootSpawned`.
 
 ### 2.2 Party Loot Distribution & Anti-Dupe Claiming (`LootClaimed`)
 
@@ -85,12 +87,14 @@ On `ArbiterCrashedEvent` ([`crash-recovery.md`](../../../engine/meta-platform/cr
 
 Operations that consume durable state to trigger an ephemeral Arbiter effect (e.g., `ConsumeItem` via `ArpgIntentId::ITEM_USE_CONSUMABLE` `"0x0113"`) MUST use `transactions.pending`:
 
-1. **Debit & Pend:** Meta removes/decrements the item in `inventory.bags` and inserts `transactions.pending { tx_id, character_id, tx_type, item_id, quantity, arbiter_id, status: 'PENDING' }` in one transaction, then dispatches the effect command carrying `tx_id` to `arbiter.{arbiter_id}.commands`.
+1. **Debit & Pend:** Meta removes/decrements the item in `inventory.bags`, inserts `transactions.pending { tx_id, character_id, tx_type, item_id, quantity, arbiter_id, status: 'PENDING' }` in one transaction, and dispatches `MeshInternalEvent::GameMetaCommand` (`ArpgMetaCommand::ApplyConsumable`) carrying `tx_id` to the owning Arbiter (`apply_meta_command`).
 2. **Confirm (`PendingTransactionResult`):** Upon applying the effect, the Arbiter emits `ArpgHardEvent::PendingTransactionResult { tx_id, character_id, status: Confirmed, reason }` ([`hard_events.yaml`](../../../schemas/templates/arpg/hard_events.yaml)). Meta updates `transactions.pending.status` from `'PENDING'` to `'CONFIRMED'` and sets `resolved_at`.
 3. **Refund / Reconciliation:** If `PendingTransactionResult` reports `TransactionOutcomeStatus::Refunded` or `Failed`, if `ArbiterCrashedEvent` hits `arbiter_id`, or during Spawn Handshake login reconciliation when `PENDING` rows exceed `pending_timeout_seconds` (`30`s), Meta atomically marks the row `'REFUNDED'` and inserts a `CrashRefund` entry into `transactions.recovery_inbox`.
 
-### 3.2 Recovery Inbox & Open Overflow Policy (`GAP(T3-09)`)
+### 3.2 Recovery Inbox Overflow & Expiry Contract (`T3-09` Resolution)
 
-`transactions.recovery_inbox` (`entry_id`, `character_id`, `item_id`, `quantity`, `reason` in `CrashRefund`/`DeferredLoot`/`AuctionPurchase`/`GmCompensation`/`EventReward`, `source_tx_id`, `created_at`, `claimed`, `claimed_at`) buffers durable item grants that cannot be placed directly into `inventory.bags`. Configured retention is `30` days (`MEM-01`).
+`transactions.recovery_inbox` (`entry_id`, `character_id`, `item_id`, `quantity`, `reason` in `CrashRefund`/`DeferredLoot`/`AuctionPurchase`/`GmCompensation`/`EventReward`, `source_tx_id`, `created_at`, `expires_at`, `claimed`, `claimed_at`) buffers durable item grants that cannot fit directly into `inventory.bags`:
 
-`GAP(T3-09)`: Claim-when-inventory-full behavior, per-character unclaimed inbox cap (`MEM-01`), whether the `30`-day expiry timer pauses or expires when bags are full, and client notification framing remain open in [`T3-09-arpg-recovery-inbox-overflow.md`](../../../gaps/T3-09-arpg-recovery-inbox-overflow.md).
+- **Soft/hard capacity (`MEM-01`):** `max_inbox_entries_per_character = 100`. Reaching `100` unclaimed entries blocks voluntary new `AuctionPurchase` or bank-overflow transfers while ALWAYS accepting critical `CrashRefund` and `DeferredLoot` rows (alerting client via `RecoveryInboxSync` / `SystemAlert`).
+- **Claim-when-full:** `ClaimRecoveryInboxEntry { entry_id }` fails closed with `ArpgMetaErrorCode::InventoryFull` (`3`), leaving the `recovery_inbox` row intact and unclaimed until bag space is freed (never silently dropped or forced past `bag_capacity`).
+- **Unpaused 30-day expiry & notification:** Every row persists with `expires_at = created_at + INTERVAL '30 days'` (never paused when bags are full); new inserts immediately push `RecoveryInboxSync` (plus `ListRecoveryInbox` on spawn/demand) to connected clients.

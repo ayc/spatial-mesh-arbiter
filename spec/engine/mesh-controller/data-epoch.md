@@ -70,14 +70,14 @@ At **Step 1** of every 60Hz tick ([`tick-loop.md`](../spatial-arbiter/tick-loop.
 1. **Atomic pointer/handle swap:** Replace the active epoch handle (`current_data_epoch`, `LiveConfig`, and parsed immutable game-asset handle) atomically at the tick boundary. In-flight ticks never observe a partially swapped configuration.
 2. **Heartbeat confirmation:** The next `ArbiterHeartbeat` reports the updated `data_epoch` back to the Mesh Controller so rollout convergence is observable across the fleet.
 3. **Safe fallback on failure:** If fetching, checksum verification, or parsing fails after retries exhaust, the Arbiter **MUST retain the previous active `data_epoch`** unchanged, log/emit a `data_epoch_prepare_failed` event/metric, and continue simulating at 60Hz without crash or pause.
-4. **Epoch-pinned opaque game payloads:**
+4. **Epoch-pinned opaque game payloads & CDN fallback:**
    - Every `ActionProposal`, `ProjectileActor`, `ZoneActor`, `GlobalEventRequest`, and `GlobalEventEnvelope` carries its originating `data_epoch: u32`.
    - Proposals with `proposal.data_epoch < current_data_epoch` fail closed with `ActionFailed` (`RejectReason::DataEpochMismatch`); newer proposals buffer up to `MAX_EVENT_AGE_TICKS` per [`../spatial-arbiter/ingress-and-buckets.md`](../spatial-arbiter/ingress-and-buckets.md) §4.
-   - Scheduled `GlobalEventEnvelope` entries execute under their pinned `data_epoch` using the active bundle or the retained previous-epoch handle (`§5`, [`global-events.md`](global-events.md) §2.3).
+   - Scheduled `GlobalEventEnvelope` entries execute under their pinned `data_epoch` using the active bundle or a reference-counted retained old-epoch handle (`§5`, [`global-events.md`](global-events.md) §2.3); if an Arbiter reboots/joins missing a historical CDN artifact, it fetches the content-addressed manifest on demand off-tick (`NO-IO-01`) or falls back safely if unavailable.
    - Game-template assets inside the bundle remain opaque bytes to the engine core (`BOUND-01`); only the linked game template interprets its versioned internal payload schema (`game_schema_version`).
 
 ---
 
-## 5. Mandatory Graceful Old-Epoch Retention
+## 5. Mandatory Reference-Counted Old-Epoch Retention
 
-After swapping from `previous_active_epoch` to `new_epoch` (even across non-consecutive numeric jumps such as `5 -> 7`), an Arbiter **MUST** retain the read-only handle for **`previous_active_epoch`** until all in-flight pinned `ProjectileActor`, `ZoneActor`, and `pending_global_events` entries (plus any game-plugin epoch-pinned timers within the bounded actor/event horizon) referencing `previous_active_epoch` complete or expire, then release the old handle off-tick (no heavy deallocation spikes inside `tick()`). This guarantees that any global event or projectile scheduled immediately before an epoch swap executes cleanly under its pinned epoch without stalling, wedging, or leaking game-specific types into the engine (`BOUND-01`).
+After swapping from `previous_active_epoch` to `new_epoch` (even across non-consecutive numeric jumps such as `5 -> 7`), an Arbiter **MUST** maintain a bounded reference-counted epoch table retaining read-only handles for every older `data_epoch` still referenced by any live `ProjectileActor`, `ZoneActor`, `pending_global_events` entry, or active `SoftStateSnapshot` / game-plugin pinned actor until all referencing actors/events complete or expire, then release zero-ref handles off-tick (never deallocating large bundles inside `tick()`).

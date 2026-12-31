@@ -180,6 +180,7 @@
       "source_tick": 101,
       "movement_class": "Normal",
       "is_keyframe": true,
+      "current_tick": 102,
       "obstacles": [
         [
           4294967296,
@@ -189,6 +190,57 @@
         ]
       ],
       "expected_result": "AcceptSnap"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 25769803776,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 21474836480,
+      "new_y": 0,
+      "new_vx": 25769803776,
+      "new_vy": 0,
+      "source_tick": 99,
+      "movement_class": "Normal",
+      "is_keyframe": true,
+      "current_tick": 120,
+      "obstacles": [],
+      "expected_result": "DropStale"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 25769803776,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 2147483648,
+      "new_y": 0,
+      "new_vx": 25769803776,
+      "new_vy": 0,
+      "source_tick": 105,
+      "movement_class": "Normal",
+      "is_keyframe": true,
+      "current_tick": 165,
+      "obstacles": [],
+      "expected_result": "DropExpired"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 0,
+      "last_vy": -25769803776,
+      "last_tick": 100,
+      "new_x": 0,
+      "new_y": -5153960755,
+      "new_vx": 0,
+      "new_vy": -25769803776,
+      "source_tick": 101,
+      "movement_class": "Normal",
+      "is_keyframe": false,
+      "current_tick": 102,
+      "obstacles": [],
+      "expected_result": "DegradeGhost"
     }
   ]
 }

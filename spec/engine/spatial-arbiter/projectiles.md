@@ -1,6 +1,6 @@
 # Game-Blind Projectiles & Zone Actors
 
-- **Status:** Normative (Open gaps: `GAP(T3-01)`, `GAP(T3-03)`)
+- **Status:** Normative (Resolves `T3-01` & `T3-03`)
 - **Invariants:** `DET-01`, `DET-02`, `DET-03`, `DET-04`, `NET-02`, `MEM-01`, `BOUND-01`, `BOUND-02`
 - **Referenced Schemas:** [`ProjectileActor` / `ZoneActor` / `EntityCore` / `ActionOutcome`](../../schemas/engine/entity_core.yaml), [`CollisionGeometry` / `Vec2F` / `EntityId`](../../schemas/engine/primitives.yaml), [`DilationConfig` / `LiveConfig`](../../schemas/engine/config.yaml)
 - **Related Specs:** [`tick-loop.md`](tick-loop.md), [`kinematic-dilation.md`](kinematic-dilation.md), [`kinematics-collision.md`](kinematics-collision.md), [`idempotency-ledger.md`](idempotency-ledger.md), [`../game-plugin/interface.md`](../game-plugin/interface.md), [`../../protocols/projectile-handoff.md`](../../protocols/projectile-handoff.md)
@@ -26,8 +26,22 @@ During Step 8 of [`tick-loop.md`](tick-loop.md), the Arbiter iterates owned `Pro
 
 ### 2.1 Motion Integration & Cross-Boundary Dilation Blend
 
-1. **Optional homing steering (`GAP(T3-01)`):** When `homing_target` is `Some(target_id)` and the target exists locally with `core.is_active == true` (or as a `Healthy` Ghost), compute the unit direction toward the target and orient `velocity` at the projectile's current speed magnitude.
-   - `GAP(T3-01)`: Deterministic Q32.32 angular turn-rate clamping and placement of `max_turn_rate_rad_per_tick` remain open in [`spec/gaps/T3-01-projectile-turn-rate.md`](../../gaps/T3-01-projectile-turn-rate.md). Non-homing projectiles skip steering entirely.
+1. **Homing steering (`T3-01` Resolution):** When `homing_target` is `Some(target_id)` and the target exists locally with `core.is_active == true` (or as a `Healthy` Ghost with `is_active == true`), steer `velocity` toward `target.position` while preserving constant speed `speed = fx_hypot_floor(vel.x, vel.y)` and clamping angular turn per tick to `max_angle = projectile.max_turn_rate_rad_per_tick` (on `max_turn_rate_rad_per_tick <= 0`, zero clamping / unlimited turn):
+   ```text
+   desired = target.position - projectile.position
+   if fx_hypot_floor(desired.x, desired.y) > 0 and speed > 0:
+       cur_u = vel / speed; des_u = desired / hypot(desired)
+       cos_a = fx_clamp(cur_u.x * des_u.x + cur_u.y * des_u.y, -1.0, 1.0)
+       if max_angle > 0 and cos_a < fx_cos_rad(max_angle):
+           cross = cur_u.x * des_u.y - cur_u.y * des_u.x
+           sin_max = if cross >= 0: fx_sin_rad(max_angle) else: -fx_sin_rad(max_angle)
+           cos_max = fx_cos_rad(max_angle)
+           new_dir = Vec2F(cur_u.x * cos_max - cur_u.y * sin_max, cur_u.x * sin_max + cur_u.y * cos_max)
+       else:
+           new_dir = des_u
+       projectile.velocity = Vec2F(new_dir.x * speed, new_dir.y * speed)   // Exact Q32.32 fx_mul_floor_sat
+   ```
+   Non-homing projectiles (`homing_target == None`) skip steering entirely.
 2. **Cross-boundary blend dilation:** Compute `step_dilation` using `compute_blend_dilation` from [`kinematic-dilation.md`](kinematic-dilation.md) §4 against the shared neighbor boundary and `live_config.dilation.cross_boundary_blend_width_meters` (default `"4.0"` m). When not inside a boundary blend band, `step_dilation == dilation_factor`.
 3. **Euler step (`velocity` in meters/second, `TICK_HZ = 60`):**
 
@@ -40,35 +54,34 @@ projectile.position = Vec2F(
 )
 ```
 
-4. **Static obstacle check:** Run `static_grid.query_segment_aabb(prev_pos, projectile.position)` ([`kinematics-collision.md`](kinematics-collision.md) §3). If blocked by static geometry, trigger detonation/despawn (§2.3) immediately at the impact point.
+4. **Static obstacle check:** Run `static_grid.query_segment_aabb(prev_pos, projectile.position)` ([`kinematics-collision.md`](kinematics-collision.md) §3). If blocked by static geometry, halt at the entry intersection and evaluate impact/area detonation (§2.3) if `projectile.detonate_on_impact == true` before despawning.
 5. **Boundary handoff check:** If the projected next position exits the local cell into a neighbor's jurisdiction (tie-broken by depth then lowest `arbiter_id`), initiate the `Prepare -> Ack -> Commit` protocol defined in [`../../protocols/projectile-handoff.md`](../../protocols/projectile-handoff.md). Do not rewrite `position` or `velocity` during handoff.
 
 ### 2.2 Timer Decrement & Armed Fuse Guard
 
 After motion integration:
 
-- Decrement `fuse_remaining_ticks` using saturating subtraction by `1` (or scaled integer counter step per template convention). While `fuse_remaining_ticks > 0`, the projectile is **unarmed** and MUST NOT evaluate entity collision hits.
-- Decrement `ttl_ticks` using saturating subtraction by `1`.
-- If a projectile transitions from `fuse_remaining_ticks > 0` to `fuse_remaining_ticks == 0`, it arms immediately and may trigger collision or fuse detonation on the current tick.
+- Decrement `fuse_remaining_ticks` using fixed 60Hz saturating subtraction by `1` (`u32_sub_sat`, never scaled by dilation or template counters, `DET-04`). While `fuse_remaining_ticks > 0`, the projectile is **unarmed** and MUST NOT evaluate entity collision hits.
+- Decrement `ttl_ticks` using fixed 60Hz saturating subtraction by `1`.
+- If a projectile transitions from `fuse_remaining_ticks > 0` to `fuse_remaining_ticks == 0`, it arms immediately and triggers collision or fuse detonation on the current tick.
 
-### 2.3 Swept Collision Evaluation, Pierce & Detonation Triggers
+### 2.3 Swept Collision Evaluation, Pierce & Area Detonation
 
-For each armed projectile moving along segment `[prev_pos, projectile.position]`, collect candidate targets using **swept segment-to-target evaluation**: compute the closest point `c_pos` on segment `[prev_pos, projectile.position]` to `target.position` (using exact Q32.32 clamped projection `t = clamp(dot(target - prev_pos, seg) / dot(seg, seg), 0, 1)`) and test `CollisionGeometry` overlap ([`kinematics-collision.md`](kinematics-collision.md) §5) centered at `c_pos` with `effective_tol = fx_add_sat(live_config.ghost_anomaly_margin, target.radius)` (for stationary `prev_pos == projectile.position`, `c_pos == projectile.position`). This eliminates high-speed projectile tunneling past thin targets while keeping `Circle`, `Cone`, and `Box` semantics uniform.
+For each armed projectile moving along segment `[prev_pos, projectile.position]`, evaluate **swept collision** against candidate targets:
+- **`CollisionGeometry::Circle`:** Exact continuous segment-to-circle closest-point capsule check (`c_pos = clamp(dot(target - prev_pos, seg) / dot(seg, seg), 0, 1)`) with `effective_tol = fx_add_sat(live_config.ghost_anomaly_margin, target.radius)`.
+- **`CollisionGeometry::Cone` and `CollisionGeometry::Box`:** Sample translated swept sub-steps `steps = clamp(ceil_q32(dist / max(min_dim / 2, "0.5")), 1, 16)` uniformly along `[prev_pos, projectile.position]` (`t = i / steps` for `i = 0..=steps`), preventing oriented-box or cone tunneling without rotational degeneracy.
 
-1. **Authoritative local targets:** Iterate owned entities in **strictly ascending `EntityId` order** (`DET-02`). Skip `entity_id == projectile.owner_id`, any entity with `core.is_active == false`, and any `entity_id` already recorded in `projectile.hit_entities` (`max_len: 64`, preventing a piercing projectile from hitting the same entity on consecutive ticks while traversing its bounding radius).
-   - For each overlapping victim, append `entity_id` to `projectile.hit_entities`, increment `projectile.impact_sequence += 1`, invoke `on_projectile_hit(ctx, projectile, victim.core, Some(victim.game_ext), world, recorded_rng)` ([`../game-plugin/interface.md`](../game-plugin/interface.md)), and apply the returned `ActionOutcome` in ascending `EntityId` order.
-   - Decrement `pierce_remaining` **after** registering the hit (`pierce_remaining = u16_sub_sat(pierce_remaining, 1)`). `pierce_remaining` counts **remaining hits allowed before despawn** (`pierce_remaining == 1` means single-hit: first hit decrements `1 -> 0` and immediately removes the projectile; `pierce_remaining == 0` is treated identically as single-hit and removes on first hit). Stop evaluating further victims once `pierce_remaining == 0` or `len(projectile.hit_entities) == 64`.
-2. **Ghost targets (cross-boundary):** Check overlapping Ghost entities in ascending `EntityId` order (excluding `owner_id` and `projectile.hit_entities`). On hit, append `ghost.entity_id` to `projectile.hit_entities`, increment `projectile.impact_sequence += 1`, derive deterministic `impact_id` per §1.1, and reserve `(impact_id, ghost.entity_id)` in the [Event Idempotency Ledger](idempotency-ledger.md).
-   - On `Inserted`: invoke `on_projectile_hit(ctx, projectile, ghost_core_view, None, world, recorded_rng)` so the game plugin builds its canonical game-specific `OpaqueRelay` payload inside `ActionOutcome.outgoing_relays` (for example, Boids' 22-byte `[version, dir_x, dir_y, force]` steering impulse or ARPG's `ArpgCrossSeamHitPayload`); the engine stamps `event_id = impact_id`, `target_arbiter_id = ghost.source_arbiter_id`, `target_id = ghost.entity_id`, and `impact_tick = current_tick` on each emitted relay, transmits over `RudpChannel::ReliableUnordered` (`NET-03`), decrements `pierce_remaining`, and stops if `pierce_remaining == 0`.
-   - On `Duplicate`: suppress silently.
-   - On `Overflow`: fail closed (do not invoke callback or relay; increment `overflow_drop_count`).
-3. **Detonation / removal triggers:** Remove the `ProjectileActor` from the active map when **any** of the following holds:
-   - Static obstacle collision occurred.
-   - Collision exhaustion: a hit was registered and `pierce_remaining == 0` after decrement.
-   - `fuse_remaining_ticks == 0` on a fuse-detonating actor whose timer fired this tick.
-   - `ttl_ticks == 0`.
+Combine matching local targets and Ghost targets, filter out `owner_id`, `is_active == false`, and existing `projectile.hit_entities`, sort candidates in **strictly ascending `EntityId` order** (`DET-02`), and process each candidate:
 
-Before removing a detonating projectile, if the game template binds a detonation hook, execute `on_projectile_hit` / relay logic with deterministic IDs derived from `(projectile_id, impact_sequence, current_tick)` so retries deduplicate cleanly across boundaries.
+1. **Authoritative local vs. Ghost victim:**
+   - Append `victim_id` into `projectile.hit_entities` while preserving strictly ascending `EntityId` order in `hit_entities` (`max_len: 64`).
+   - Increment `projectile.impact_sequence += 1`.
+   - If locally owned: invoke `on_projectile_hit(ctx, projectile, victim.core, Some(victim.game_ext), world, recorded_rng)` and apply `ActionOutcome` in ascending `EntityId` order.
+   - If border Ghost: derive deterministic `impact_id` (§1.1), reserve `(impact_id, ghost.entity_id)` in [`idempotency-ledger.md`](idempotency-ledger.md), and on `Inserted` invoke `on_projectile_hit(ctx, projectile, ghost_core_view, None, world, recorded_rng)` (suppress on `Duplicate`, fail closed + increment `overflow_drop_count` on `Overflow`), stamping `(event_id = impact_id, target_arbiter_id = ghost.source_arbiter_id, target_id = ghost.entity_id, impact_tick = current_tick)` onto returned `OpaqueRelay` entries transmitted via `RudpChannel::ReliableUnordered` (`NET-03`).
+   - Decrement `pierce_remaining` (`u16_sub_sat(pierce_remaining, 1)`). Stop collecting victims once `pierce_remaining == 0` or `len(projectile.hit_entities) == 64`.
+2. **Area detonation & removal (`detonate_on_impact` / fuse expiry):** When removing a `ProjectileActor` due to wall collision, collision exhaustion (`pierce_remaining == 0`), fuse expiry (`fuse_remaining_ticks == 0`), or `ttl_ticks == 0`:
+   - If removal is triggered by fuse expiry OR `(projectile.detonate_on_impact == true and wall_or_hit_triggered)`, execute the deterministic area detonation sweep across all eligible active local entities + Ghosts in ascending `EntityId` order (invoking `on_projectile_hit` / idempotency-checked `OpaqueRelay` with monotonic `impact_sequence` so retries deduplicate cleanly across boundaries).
+   - Remove the `ProjectileActor` from the active map immediately afterward.
 
 ---
 
@@ -86,34 +99,34 @@ A `ZoneActor` represents a stationary or entity-attached periodic collision regi
 ### 3.2 Pulse Schedule & Duration Lifecycle
 
 ```text
-function tick_zone(zone, entities_asc, current_tick):
+function tick_zone(zone, entities_asc, ghosts_asc, current_tick):
     if zone.remaining_duration_ticks == 0:
         return RemoveZone
 
     zone.remaining_duration_ticks -= 1
+    if zone.fuse_remaining_ticks > 0:
+        zone.fuse_remaining_ticks -= 1
+        if zone.fuse_remaining_ticks > 0:
+            return if zone.remaining_duration_ticks == 0: RemoveZone else: KeepZone
 
     if zone.ticks_until_next_pulse > 0:
         zone.ticks_until_next_pulse -= 1
-        return KeepZone
+        return if zone.remaining_duration_ticks == 0: RemoveZone else: KeepZone
 
-    // Pulse fires on this tick: independent per-pulse geometric overlap.
-    victims = []
-    for (entity_id, entity) in entities_asc:   // DET-02
-        if not entity.core.is_active:
-            continue
-        if geometry_overlaps(zone.collision, zone.position, entity.core.position, entity.core.radius):
-            victims.push(entity_id)
+    // Pulse fires on this tick: independent per-pulse geometric overlap over active locals + non-duplicate Ghosts in ascending EntityId order.
+    victims = merge_sorted_unique_asc(
+        [eid for (eid, e) in entities_asc if e.core.is_active and geometry_overlaps(zone.collision, zone.position, e.core.position, e.core.radius)],
+        [gid for (gid, g) in ghosts_asc if g.is_active and gid not in entities_asc and geometry_overlaps(zone.collision, zone.position, g.position, g.radius)],
+    )
 
-    for victim_id in victims:   // Already ascending EntityId
+    for victim_id in victims:   // Already ascending EntityId (DET-02)
         zone.impact_sequence += 1
-        // Canonical zone_as_projectile_view(zone) projection:
-        //   ProjectileActor { projectile_id: zone.zone_id, owner_id: zone.owner_id,
-        //     position: zone.position, velocity: Vec2F(0, 0), collision: zone.collision,
-        //     homing_target: None, pierce_remaining: 0, hit_entities: [],
-        //     fuse_remaining_ticks: 0, ttl_ticks: zone.remaining_duration_ticks,
-        //     origin_arbiter_id: self.arbiter_id, impact_sequence: zone.impact_sequence,
-        //     data_epoch: zone.data_epoch, game_payload: zone.game_payload }
-        apply_outcome(on_projectile_hit(ctx, zone_as_projectile_view(zone), entities[victim_id].core, Some(entities[victim_id].game_ext), world, recorded_rng))
+        if victim_id in entities_asc:
+            apply_outcome(on_projectile_hit(ctx, zone_as_projectile_view(zone), entities[victim_id].core, Some(entities[victim_id].game_ext), world, recorded_rng))
+        else:
+            impact_id = derive_impact_id(zone.zone_id, zone.impact_sequence, current_tick)
+            if ledger.try_record(current_tick, current_tick, (impact_id, victim_id)) == Inserted:
+                apply_outcome(on_projectile_hit(ctx, zone_as_projectile_view(zone), ghost_core_view(ghosts[victim_id]), None, world, recorded_rng))
 
     // Reset to (pulse_interval_ticks - 1) so a zone with interval P fires every exact P ticks (not P + 1).
     zone.ticks_until_next_pulse = if zone.pulse_interval_ticks > 0: zone.pulse_interval_ticks - 1 else: 0
@@ -123,9 +136,10 @@ function tick_zone(zone, entities_asc, current_tick):
 ```
 
 - **Independent pulses:** Hit eligibility is recomputed fresh on every pulse tick. Entering/leaving between pulses produces no missed or cached duplicate hits.
-- **Interval guard:** When spawning a `ZoneActor`, `pulse_interval_ticks` SHOULD be `>= 1` to avoid continuous per-tick re-trigger loops unless explicitly intended.
-- **Split & merge transfer:** Live `ZoneActor` records serialize verbatim in `SplitSnapshot.zones` and `MergeSnapshot.zones` ([`handoffs.yaml`](../../schemas/engine/handoffs.yaml)).
-- **Cross-boundary zone handoff (`GAP(T3-03)`):** Atomic transfer rules for attached zones crossing cell borders and split lines bisecting static zone `CollisionGeometry` remain open in [`spec/gaps/T3-03-zone-actor-handoff.md`](../../gaps/T3-03-zone-actor-handoff.md).
+- **Arming fuse (`fuse_remaining_ticks`):** While `fuse_remaining_ticks > 0`, the zone counts down at 60Hz (`DET-04`) without pulsing; on reaching `0`, its pulse schedule executes immediately.
+- **Cross-boundary zone ownership & handoff (`T3-03` Resolution):**
+  - **Attached zones (`attached_entity: Some(entity_id)`):** Attached `ZoneActor` records transfer **atomically inside `EntitySnapshot.attached_zones`** (`max_len: 8`) whenever the host entity migrates via [`entity-handoff.md`](../../protocols/entity-handoff.md) (or inside `SplitSnapshot.zones` / `MergeSnapshot.zones`). They are never handed off out-of-band.
+  - **Static zones crossing cell seams or split lines:** A static `ZoneActor` is simulated **exclusively by the Arbiter owning `zone.position`** (`NET-02`). Victims residing across an adjacent seam are evaluated against border Ghosts (including Ghosts added automatically along split borders) and applied atomically via `OpaqueRelay` + idempotency ledger deduplication rather than duplicating the `ZoneActor` onto both cells.
 
 ---
 

@@ -31,7 +31,7 @@ During the engine Spawn Handshake ([`spawn-handshake.md`](../../../engine/meta-p
 
 1. **Coordinate Resolution:** Resolve spawn `(x, y)` from `identity.characters.last_save_zone`, falling back to the `is_default = true` row in `lifecycle.save_zones` (stored as Q32.32 `BIGINT` raw `i64` bits, filtered by `required_level`).
 2. **Attribute & Stat Compilation:** Load `inventory.attribute_allocations`, `inventory.equipment`, `progression.talent_allocations`, and `quests.character_achievements`, then execute the Inventory stat compilation pipeline ([`inventory-and-loot.md`](inventory-and-loot.md) §1.3) to produce `OffensiveStats`, `DefensiveStats`, `SecondaryAttributes`, `max_hp`, `max_resource`, and `move_speed`.
-3. **Extension Encoding:** Return `(EntityCore, game_ext: bytes)` where `game_ext` encodes [`ArpgEntityExt`](../../../schemas/templates/arpg/stats.yaml) initialized with full `hp = max_hp`, `resource = max_resource`, `level`, `faction_id`, `is_dead = false`, compiled `offensive` / `defensive` / `secondary`, empty `active_effects`, empty `cooldowns`, `is_invulnerable = false`, `resurrect_window_ticks = None`, and `logout_fuse_ticks = None`.
+3. **Extension Encoding:** Return `(EntityCore, game_ext: bytes)` where `EntityCore` initializes `logout_fuse_ticks = None` (engine-owned) and `game_ext` encodes [`ArpgEntityExt`](../../../schemas/templates/arpg/stats.yaml) (`game_schema_version = 2`) initialized with `hp = max_hp`, `barrier_hp = 0`, `resource = max_resource`, `level`, `faction_id`, `is_dead = false`, compiled `offensive` / `defensive` / `secondary`, empty `active_effects`, empty `cooldowns`, `is_invulnerable = false`, `resurrect_window_ticks = None`, and `active_cast = None`.
 
 ### 2.3 Save Boundary, Death/Respawn & Crash Reconciliation
 
@@ -53,7 +53,7 @@ Meta Progression and Quest services subscribe to `hard_state.arbiter.{arbiter_id
 | `ZoneCaptured` | Awards flat objective XP to participating `faction` members | Advances `CaptureObjective` objectives & achievement counters |
 | `LootClaimed` | — | Advances `CollectItem` objectives |
 
-Every consumer MUST check/insert `(event_id, consumer_group)` in `transactions.idempotency_keys` within the same PostgreSQL transaction before committing its Redpanda offset. `GAP(T2-05)`: Retry limits, backoff schedule, shared vs. per-service dedupe conventions, and poison-pill circuit-breaker rules remain open in [`T2-05-hard-event-consumption.md`](../../../gaps/T2-05-hard-event-consumption.md).
+Every consumer MUST insert `(event_id, consumer_group)` into `transactions.idempotency_keys` within the same PostgreSQL transaction before committing its Redpanda offset, following the `5`-attempt retry backoff (`100 ms, 500 ms, 2 s, 5 s, 15 s`) and non-blocking `DeadLetterRecord` quarantine policy locked in [`event-bus-and-dlq.md`](../../../engine/meta-platform/event-bus-and-dlq.md) (`T2-05`).
 
 ---
 
@@ -70,7 +70,7 @@ Every consumer MUST check/insert `(event_id, consumer_group)` in `transactions.i
 
 1. **Level-Up Grants:** Crossing `xp_required(level)` increments `progression.character_level.level`, grants `base_attribute_points + floor(level / 10)` (`base = 5`) into `unspent_attribute` (synced with `inventory.attribute_allocations.unspent_points`), grants `1` talent point into `unspent_talent`, and records milestone unlocks (`ability_slot_1..5`, `passive_slot_1..4`) in `progression.skill_unlocks` (`unlock_id`, `unlocked_at_level`).
 2. **Attribute & Talent Allocation:** Players distribute `unspent_points` across the 12 Minor Attributes (`inventory.attribute_allocations`) and invest `unspent_talent` across 4 universal trees (`body`, `mind`, `soul`, `fate`) in `progression.talent_allocations` (`tree_id`, `node_id`, `current_rank`). Talent definitions (`data/talent-trees.json`, pinned to `data_epoch`) enforce `required_points_in_tree` per tier and support passive `derived_bonus` nodes, `unique_modifier` flags, and rank-1 `exclusive_with` keystones.
-3. **Stat Recompilation & Respec:** Any attribute or talent allocation—or full atomic gold-cost respec (`base_respec_cost_gold * level`, `last_respec_at` enforcing a `24`-hour cooldown)—triggers Inventory stat compilation, pushes updated stats to the hosting Arbiter, and synchronizes the client via [`ArpgMetaResponse::InventorySync`](../../../schemas/templates/arpg/meta.yaml) (or [`ArpgMetaResponse::Error`](../../../schemas/templates/arpg/meta.yaml) with [`ArpgMetaErrorCode`](../../../schemas/templates/arpg/meta.yaml)).
+3. **Stat Recompilation & Respec:** Any attribute or talent allocation—or full atomic gold-cost respec (`base_respec_cost_gold * level`, `last_respec_at` enforcing a `24`-hour cooldown)—triggers Inventory stat compilation, dispatches `MeshInternalEvent::GameMetaCommand` (`ArpgMetaCommand::UpdateBaseStats`) to the hosting Arbiter, and synchronizes the client via [`ArpgMetaResponse::InventorySync`](../../../schemas/templates/arpg/meta.yaml) (or [`ArpgMetaResponse::Error`](../../../schemas/templates/arpg/meta.yaml) with [`ArpgMetaErrorCode`](../../../schemas/templates/arpg/meta.yaml)).
 4. **Paragon Reserved:** `progression.paragon` (`paragon_level`, `paragon_xp`) is reserved in schema but disabled in v1.
 
 ---

@@ -47,7 +47,7 @@ For every `ClientEnvelope` on `ClientLane::Action` with `intent_id >= EngineInte
 
 - `EngineIntentId.MOVEMENT` (`"0x0001"`): Steps local prediction (`prediction-rollback.md`) from `ClientMovementInput` and emits `EngineAction::Movement { client_seq, position, velocity, facing, aim_x, aim_y, flags }` inside `ActionProposal`.
 - `EngineIntentId.LOGOUT` (`"0x0002"`): Emits `EngineAction::InitiateLogout { is_safe_zone }` where `is_safe_zone` is derived from server-known zone bounds (never client-supplied).
-- **Session Route Failover (`EdgeControlMessage`):** On spawn or Edge crash resume (`../../protocols/edge-crash.md`), Edge sends `EdgeControlMessage::ClaimSessionRoute { entity_id, session_id, edge_node_id, topology_epoch }` (over `WireMessageType::EDGE_CONTROL_MESSAGE`, `RudpChannel::ReliableUnordered`) so the Arbiter updates its downstream route for `entity_id`; on graceful disconnect Edge emits `EdgeControlMessage::ReleaseSessionRoute`.
+- **Session Route Failover (`EdgeControlMessage`):** On spawn or Edge crash resume (`../../protocols/edge-crash.md`), Edge sends `EdgeControlMessage::ClaimSessionRoute { entity_id, session_id, edge_node_id, edge_udp_endpoint, topology_epoch }` (over `WireMessageType::EDGE_CONTROL_MESSAGE`, `RudpChannel::ReliableUnordered`) so the Arbiter updates `EntityCore.edge_node_id` and `EntityCore.edge_udp_endpoint` for `entity_id`; on graceful disconnect Edge emits `EdgeControlMessage::ReleaseSessionRoute`.
 
 ### 3.3 Authenticated Intra-Mesh RUDP
 
@@ -70,9 +70,9 @@ The Proxy Actor consumes `DownstreamPayload` variants from its owning Arbiter an
 | `DownstreamPayload` | Edge Proxy Action | Outbound `EdgeEnvelope` |
 | :--- | :--- | :--- |
 | `EntityDelta` | Route by `observer_entity_id` to the target Proxy Actor, de-duplicate by monotonic `server_tick`, reconcile prediction (`prediction-rollback.md`), quantize `EntityCore` position/velocity to `NetVec2` (`WireQuantization.NET_COORD_SCALE = 100`) and `facing` to `i32` (`WireQuantization.FACING_QUANTIZED_SCALE = 10000`), carry `game_ext_delta` verbatim (`max_len: 4096`). | `WorldSnapshot` (`EntityDeltaSnapshot`) |
-| `EntityDespawn` | Route by `observer_entity_id` to the target Proxy Actor (distinguishing interest-set exit from self-logout), remove `entity_id` from that observer's interpolation buffer, and append `entity_id` to snapshot `despawned` list. | `WorldSnapshot.despawned` |
-| `ActionAck` | Clear pending `event_id` entry; commit client-visible confirmation if needed. | `Ack` (or state delta) |
-| `ActionFailed` | Clear pending `event_id` entry; roll back optimistic client prediction and map `reason_code` to `RejectReason`. | `Reject(EdgeReject)` |
+| `EntityDespawn` | Route by `observer_entity_id` (enforcing monotonic `server_tick` per session, distinguishing interest-set exit from self-logout), remove `entity_id` from that observer's interpolation buffer, and append `entity_id` to snapshot `despawned` list. | `WorldSnapshot.despawned` |
+| `ActionAck` | Route by `observer_entity_id`, clear pending `event_id` entry; commit client-visible confirmation if needed. | `Ack` (or state delta) |
+| `ActionFailed` | Route by `observer_entity_id`, clear pending `event_id` entry; roll back optimistic client prediction and map `reason_code` to `RejectReason`. | `Reject(EdgeReject)` |
 | `GameNotification` | Forward opaque `NotificationFrame.payload` targeting `entity_id` without inspection (`BOUND-01`). | `MetaResponse` / game notification frame |
 | `DilationTelemetry` | Update cached `dilation_factor` and `entity_count`; forward inside `WorldSnapshot.dilation_factor`. | `WorldSnapshot.dilation_factor` |
 | `TopologyUpdate` | If `target_entity_id == Some(id)`, update/redirect only that entity's Proxy Actor; if `None`, apply cell-wide to all Proxy Actors routed to the sending Arbiter. | Cache update / upstream redirect |

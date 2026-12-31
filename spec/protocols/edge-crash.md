@@ -18,10 +18,10 @@ Unlike Spatial Arbiters, Edge Nodes hold **no authoritative simulation state**. 
 1. **Heartbeat Contract (`../engine/meta-platform/session-manager.md`):** Every registered Edge Node (`EdgeNodeRegistration`) writes a Redis liveness heartbeat every **`2` seconds** with a **`6`-second TTL** (`3` missed beats).
 2. **Bulk Orphaning:** When `edge:{edge_node_id}:heartbeat` expires:
    - Meta Session Manager marks `edge_node_id` dead and bulk-transitions every `SessionMapping` referencing `edge_node_id` to `Orphaned` (retaining each mapping for a **`300`-second** grace TTL).
-   - For each distinct `arbiter_id` hosting affected entities, Meta publishes a notification on `arbiter.{arbiter_id}.commands` listing `(edge_node_id, affected_entities)`.
-3. **Arbiter Pause / Fuse:** Upon receiving the notification, each owning Spatial Arbiter:
-   - Halts outbound `DownstreamPayload` RUDP traffic to the dead Edge Node's `udp_endpoint`.
-   - For player entities: starts the **`60`-second (`3600`-tick)** wilderness logout fuse while keeping the entity simulated in-world.
+   - For each distinct `arbiter_id` hosting affected entities, Meta publishes `ControllerCommand::EdgeNodeDead { event_id, edge_node_id, affected_entities }` via Mesh Controller (deduplicated idempotently under `(event_id, 0)` in `EventIdempotencyLedger`).
+3. **Guarded Arbiter Pause / Fuse:** Upon receiving `ControllerCommand::EdgeNodeDead`, each owning Spatial Arbiter checks `entity.core.edge_node_id == Some(cmd.edge_node_id)` BEFORE acting (ignoring stale/late crash notices after fast-path failover already moved `edge_node_id` to a healthy Edge!). For matching entities:
+   - Halts outbound `DownstreamPayload` RUDP traffic to the dead Edge Node's `edge_udp_endpoint`.
+   - For player entities: arms `EntityCore.logout_fuse_ticks = Some(live_config.logout_fuse_ticks)` (default `3600` ticks = `60`s) while keeping the entity simulated in-world.
    - For AI Node entities (`AiNodeRegistration`): transitions affected external commander entities to passive/local fallback (`../engine/ai-node/protocol.md` §5).
 
 ---
@@ -37,8 +37,8 @@ Unlike Spatial Arbiters, Edge Nodes hold **no authoritative simulation state**. 
    - The new Edge Node verifies the credential with Meta Session Manager.
    - Because `SessionMapping` is marked `Orphaned` for `prior_session_id` (and `account_id` matches), Meta skips live-owner conflict checks, atomically updates `SessionMapping.edge_node_id` to the new Edge Node's ID, clears the `Orphaned` flag, and returns `(entity_id, arbiter_id, data_epoch)`.
 4. **Arbiter Downstream Route Switch:**
-   - The new Edge Node sends `EdgeControlMessage::ClaimSessionRoute { entity_id, session_id, edge_node_id, topology_epoch }` (`WireMessageType::EDGE_CONTROL_MESSAGE`, `RudpChannel::ReliableUnordered`, authenticated with `MeshAuthHeader`, `NET-03`) to `arbiter_id` to claim downstream routing for `entity_id`.
-   - The Arbiter cancels the entity's active logout fuse, atomically swaps the entity's downstream target to the new Edge Node's `udp_endpoint`, and pushes a full `DownstreamPayload::EntityDelta` + `DilationTelemetry` + `TopologyUpdate` bootstrap.
+   - The new Edge Node sends `EdgeControlMessage::ClaimSessionRoute { entity_id, session_id, edge_node_id, edge_udp_endpoint, topology_epoch }` (`WireMessageType::EDGE_CONTROL_MESSAGE`, `RudpChannel::ReliableUnordered`, authenticated with `MeshAuthHeader`, `NET-03`) to `arbiter_id` to claim downstream routing for `entity_id`.
+   - The Arbiter clears `EntityCore.logout_fuse_ticks = None`, atomically swaps both `EntityCore.edge_node_id` and `EntityCore.edge_udp_endpoint`, and pushes a full `DownstreamPayload::EntityDelta` + `DilationTelemetry` + `TopologyUpdate` bootstrap to `edge_udp_endpoint`.
 5. **Proxy Reconstruction & Resumption:**
    - The new Edge Proxy Actor ensures `data_epoch` assets are loaded (`data-epoch-rollout.md`), initializes its 60Hz prediction state (`../engine/edge-node/prediction-rollback.md`), resets per-session anti-cheat accumulators cleanly, and emits `EdgeEnvelope::AuthResponse(AuthResult { status: Ok, ... })` followed by the bootstrap `EdgeEnvelope::WorldSnapshot`.
 
@@ -46,5 +46,5 @@ Unlike Spatial Arbiters, Edge Nodes hold **no authoritative simulation state**. 
 
 ## 4. Stale Orphan Expiry
 
-- **Logout Fuse Expiry (`60s`):** If the player does not reconnect before `3600` ticks elapse, the Arbiter despawns `entity_id` and emits `DownstreamPayload::EntityDespawn`.
+- **Logout Fuse Expiry (`60s` default):** If the player does not reconnect before `logout_fuse_ticks` elapses, the Arbiter despawns `entity_id` and emits `DownstreamPayload::EntityDespawn { observer_entity_id, entity_id, server_tick }`.
 - **Session Mapping Expiry (`300s`):** If `resume_session_id` arrives after the `300s` orphan TTL or after the entity despawned, resume is rejected (or falls back cleanly to a fresh Spawn Handshake per `spawn-and-logout.md`).

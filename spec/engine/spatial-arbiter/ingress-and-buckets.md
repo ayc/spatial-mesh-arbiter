@@ -24,14 +24,19 @@ Queue capacities are immutable startup guardrails configured via `BootConfig` in
 | `controller_inbox` | `controller_inbox_capacity` | `256` | Mesh Controller (`ControllerCommand` over TCP) | Apply TCP backpressure / increment `controller_inbox_overflow_count`. Never silently discard control-plane commands. |
 | `stale_proposals_buffer` | `stale_proposals_capacity` | `1000` | Holdover from prior `tick()` awaiting `data_epoch` | Reject non-movement with `ActionFailed` (`RejectReason::QueueFull`, code `5`); drop/coalesce `Movement`. |
 
-### 2.1 Zero-Trust Pre-Ingress Gates
+### 2.1 Strict Pre-Ingress Order & Zero-Trust Gates
 
-Before an inbound envelope enters any queue:
+Inbound packets execute in the following strict non-reorderable pipeline order (`MEM-01`, `MEM-03`):
 
-1. **Canonical framing (`NET-04`):** Decode per [`ADR-0004`](../../decisions/0004-canonical-binary-wire-encoding.md). Reject truncated bytes, invalid `bool`/`option` tags, unknown enum discriminants, out-of-order maps, or `max_len` violations with `RejectReason::MalformedFrame` (code `0`).
-2. **Protocol version (`NET-04`):** Reject unsupported `wire_version` with `RejectReason::UnsupportedVersion` (code `1`).
-3. **Intra-mesh auth (`NET-03`):** Every `MeshInternalEvent` arriving over UDP MUST pass `MeshAuthHeader` verification (valid `auth_epoch`, monotonic per-sender replay/sequence check, constant-time HMAC-SHA256 over `header[0..31] || payload_bytes`) per [`ADR-0006`](../../decisions/0006-transport-and-spec-versioning.md) §2.2 **before** touching `internal_inbox` or RUDP retransmission buffers.
-4. **Allowed external actions:** `external_inbox` accepts only the three `EngineAction` variants (`Movement`, `InitiateLogout`, `GameIntent`). Authoritative internal envelopes (`OpaqueRelay`, handoff messages, `SpawnEntity`) arriving from an Edge path MUST be rejected immediately.
+1. **Canonical framing (`NET-04`):** Decode per [`ADR-0004`](../../decisions/0004-canonical-binary-wire-encoding.md). Reject truncated bytes, invalid `bool`/`option` tags, unknown enum discriminants, out-of-order maps, or `max_len` violations with `RejectReason::MalformedFrame` (`0`).
+2. **Protocol version (`NET-04`):** Reject unsupported `wire_version` with `RejectReason::UnsupportedVersion` (`1`).
+3. **Intra-mesh auth (`NET-03`):** Every `MeshInternalEvent` and Edge-to-Arbiter `ActionProposal` arriving over UDP MUST pass the 63-byte `MeshAuthHeader` verification (valid `auth_epoch`, monotonic per-`(sender_id, dest_id, channel)` sequence check, constant-time HMAC-SHA256 over `header[0..31] || payload_bytes`) per [`ADR-0006`](../../decisions/0006-transport-and-spec-versioning.md) §2.2 **before** touching `internal_inbox`, `external_inbox`, or RUDP retransmission buffers.
+4. **Allowed external actions:** `external_inbox` accepts only the three `EngineAction` variants (`Movement`, `InitiateLogout`, `GameIntent`). Authoritative internal envelopes (`OpaqueRelay`, handoff messages, `SpawnEntity`, `GameMetaCommand`) arriving from an Edge path MUST be rejected immediately.
+5. **Routing & lifecycle check BEFORE token-bucket admission:**
+   - If the Arbiter is in `CutoverFrozen` awaiting `SplitPromoted`/`MergePromoted`, OR if `entity_id` is inside a `MAX_EVENT_AGE_TICKS` post-cutover/post-handoff forwarding drain window, forward the `ActionProposal` directly to the new owning Arbiter **without consuming tokens or emitting `ActionFailed(EntityNotFound)`**.
+   - On a split child Arbiter prior to cutover completion, enqueue incoming proposals for promoted/incoming entities into the bounded `pre_promotion_queue` (`<= 1024`, draining post-promotion without `EntityNotFound` or token penalty).
+   - Otherwise, if `entity_id` is not locally owned, reject immediately with `RejectReason::EntityNotFound` (`7`) **before** allocating any token-bucket entry (`MEM-01`).
+6. **Per-entity token bucket admission (`MEM-03`) & epoch gates (§3, §4):** Consume tokens only after step 5 confirms local ownership, then check `topology_epoch` / `data_epoch` and queue into `external_inbox` or `stale_proposals_buffer`.
 
 ---
 
@@ -112,14 +117,14 @@ else:
 
 ---
 
-## 5. Proposal Deduplication & Relay Rule
+## 5. Unified Deduplication & Relay Rule (`MEM-01`, `NET-03`)
 
-1. **Duplicate external proposals:** After epoch checks pass, non-movement proposals are checked against the Arbiter's deduplication state keyed by `event_id: uuid`. Replayed `event_id` values are suppressed without re-executing `resolve_game_action`.
-2. **Internal relays (`OpaqueRelay`):** Every `MeshInternalEvent::OpaqueRelay` is checked through the [Event Idempotency Ledger](idempotency-ledger.md) using `(relay.event_id, relay.target_id)` and `relay.impact_tick`.
-   - `Inserted`: invoke `resolve_internal_relay` on `relay.target_id`.
-   - `DeferUntilTick`: hold in bounded `stale_proposals_buffer` until `current_tick >= relay.impact_tick`.
-   - `Duplicate`: suppress silently.
-   - `Overflow` or `Expired`: fail closed (drop application; increment `overflow_drop_count` on `Overflow`).
+1. **External discrete proposals (`ActionProposal`):** After epoch checks pass, non-movement proposals are checked against the bounded per-Arbiter / 60-tick deduplication state keyed by `(event_id, entity_id)` (matching `EventIdempotencyLedger` capacity bounds). On duplicate `event_id`: suppress re-execution of `resolve_game_action` and emit/replay the cached terminal outcome (`ActionAck` or `ActionFailed`, bounded `<= 64` per entity / `8192` per bucket) so RUDP retries never strand a sender without an outcome (`NET-01`).
+2. **Authoritative internal events (`OpaqueRelay`, `SpawnEntity`, `EdgeNodeDead`, `GameMetaCommand`):**
+   - `OpaqueRelay`: checked via [`EventIdempotencyLedger`](idempotency-ledger.md) under `(relay.event_id, relay.target_id)` and `relay.impact_tick` (`Inserted` -> `resolve_internal_relay`, `DeferUntilTick` -> `stale_proposals_buffer`, `Duplicate` -> suppress, `Overflow` / `Expired` -> fail closed + telemetry).
+   - `SpawnEntity`: deduplicated via `(spawn.event_id, spawn.snapshot.entity_id)` at `current_tick` (plus active `entities.contains_key(&entity_id)` check) so redelivery can never resurrect or duplicate an entity (`ADR-0002`).
+   - `EdgeNodeDead`: deduplicated via `(cmd.event_id, cmd.edge_node_id)` so TCP reconnect replay never double-arms logout fuses or resets active fuses.
+   - `GameMetaCommand`: deduplicated via `(cmd.event_id, cmd.entity_id)` before invoking `apply_meta_command`; absent entities fail closed via `ActionFailed` / recovery telemetry rather than silent drop (`MEM-02`).
 3. **One-hop limit:** An Arbiter receiving a `MeshInternalEvent` MUST NOT re-relay it as another broadcast hop. Only the originating Arbiter holding the external `ActionProposal` fans out boundary relays.
 
 ---

@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "profile": "arbiter",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "prepare_shadow_ttl_ticks": 420,
+  "rudp_retransmit_timeout_ticks": 180,
+  "cases": [
+    {
+      "name": "timely_ack_commit_promoted",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 606,
+      "commit_arrival_tick": 608,
+      "receiver_knows_handoff": true,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "CommitPromoted",
+        "effective_commit_tick": 607,
+        "commit_ack_accepted": true,
+        "final_owner": "Receiver"
+      }
+    },
+    {
+      "name": "boundary_exact_lease_commits",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 847,
+      "commit_arrival_tick": 848,
+      "receiver_knows_handoff": true,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "CommitPromoted",
+        "effective_commit_tick": 847,
+        "commit_ack_accepted": true,
+        "final_owner": "Receiver"
+      }
+    },
+    {
+      "name": "late_ack_aborts_insufficient_lease",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 848,
+      "commit_arrival_tick": null,
+      "receiver_knows_handoff": true,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "AbortInsufficientLease",
+        "commit_ack_accepted": null,
+        "final_owner": "Sender"
+      }
+    },
+    {
+      "name": "expired_shadow_live_receiver_rollback",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 847,
+      "commit_arrival_tick": 1028,
+      "receiver_knows_handoff": true,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "UnfreezeResumeSender",
+        "commit_ack_accepted": false,
+        "final_owner": "Sender"
+      }
+    },
+    {
+      "name": "unknown_handoff_live_receiver_rollback",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 606,
+      "commit_arrival_tick": 610,
+      "receiver_knows_handoff": false,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "UnfreezeResumeSender",
+        "commit_ack_accepted": false,
+        "final_owner": "Sender"
+      }
+    },
+    {
+      "name": "timeout_no_ack",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": null,
+      "commit_arrival_tick": null,
+      "receiver_knows_handoff": true,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "TimeoutNoAck",
+        "commit_ack_accepted": null,
+        "final_owner": "Sender"
+      }
+    },
+    {
+      "name": "commit_lost_awaits_crash_adjudication",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 606,
+      "commit_arrival_tick": null,
+      "receiver_knows_handoff": true,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "CommitLostAwaitCrash",
+        "commit_ack_accepted": null,
+        "final_owner": "PendingCrashAdjudication"
+      }
+    }
+  ]
+}

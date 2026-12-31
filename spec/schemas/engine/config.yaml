@@ -44,4 +44,5 @@ types:
       - { name: separation_radius, type: q32_32, default: "1.5", doc: "Personal space radius (meters) for soft separation." }
       - { name: max_push_per_tick, type: q32_32, default: "0.3", doc: "Max soft-separation push per tick before dilation (meters)." }
       - { name: knockback_retention, type: q32_32, default: "0.85", doc: "Per-tick Q32.32 knockback velocity retention factor r in (0, 1)." }
+      - { name: logout_fuse_ticks, type: u32, default: 3600, doc: "Wilderness and Edge-crash logout fuse duration in fixed 60Hz ticks (60s = 3600 ticks; configurable lower for sandbox conformance)." }
       - { name: dilation, type: DilationConfig }

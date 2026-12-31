@@ -34,8 +34,8 @@ Meta Platform is the **sole allocator** of persistent player and NPC `EntityId` 
 
 1. **Single Concurrent Session:** `max_sessions_per_account = 1`. A concurrent login attempt for an `account_id` with a live non-orphaned `SessionMapping` MUST either reject with `AuthStatus::SessionConflict` or execute explicit prior-session teardown per deployment policy.
 2. **Login Rate Limit:** Authentication attempts are capped at **`10` requests per minute** per account/source (`AuthStatus::RateLimited` on excess).
-3. **Token Lifetimes:** Access token TTL is **`3600` seconds** (`1 hour`); refresh token TTL is **`604800` seconds** (`7 days`).
-4. **Open Auth Gap:** `GAP(T2-04)` — Exact cryptographic token encoding/signing format, Edge local validation vs. Meta introspection cache, and single-use refresh-token rotation policy remain open in [`spec/gaps/T2-04-session-lifecycle-and-auth.md`](../../gaps/T2-04-session-lifecycle-and-auth.md).
+3. **Token Lifetimes & Auth Verification (`T2-04` Resolution):** Access tokens are Ed25519-signed short-lived JWT/binary tokens with **`3600` seconds** (`1 hour`) TTL; Edge verifies signatures locally via cached JWKS public keys and checks `session:revoked:{jti}` in Redis. Single-use rotating refresh tokens (`604800` seconds / `7 days` per-token TTL, **`30` days** max chain lifetime) are `SHA-256`-hashed in Postgres/Redis; replaying a consumed refresh token immediately revokes the family (`edge-node/wire-protocol.md` §6).
+4. **Arbiter Rebalance Updates:** Meta consumes `ArbiterControlMessage::UpdateSessionOwner { entity_id, session_id, new_arbiter_id, topology_epoch }` from split/merge promotions to keep `SessionMapping.arbiter_id` current for crash failover and reconnection.
 
 ---
 

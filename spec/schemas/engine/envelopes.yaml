@@ -109,6 +109,23 @@ types:
         name: GlobalEventRequest
         fields:
           - { name: request, type: GlobalEventRequest }
+      - id: 5
+        name: SplitPromoted
+        fields:
+          - { name: split_id, type: uuid }
+          - { name: topology_epoch, type: u32 }
+      - id: 6
+        name: MergePromoted
+        fields:
+          - { name: merge_id, type: uuid }
+          - { name: topology_epoch, type: u32 }
+      - id: 7
+        name: UpdateSessionOwner
+        fields:
+          - { name: entity_id, type: EntityId }
+          - { name: session_id, type: uuid }
+          - { name: new_arbiter_id, type: u32 }
+          - { name: topology_epoch, type: u32 }
 
   EdgeControlMessage:
     kind: enum
@@ -121,6 +138,7 @@ types:
           - { name: entity_id, type: EntityId }
           - { name: session_id, type: uuid }
           - { name: edge_node_id, type: u32 }
+          - { name: edge_udp_endpoint, type: string, max_len: 128 }
           - { name: topology_epoch, type: u32 }
       - id: 1
         name: ReleaseSessionRoute
@@ -234,6 +252,7 @@ types:
         name: FinalizeSplit
         fields:
           - { name: split_id, type: uuid }
+          - { name: topology_epoch, type: u32 }
       - id: 13
         name: CommitMerge
         fields:
@@ -295,12 +314,14 @@ types:
           - { name: entity_id, type: EntityId }
           - { name: requester_arbiter_id, type: u32 }
       - id: 8
-        name: UpdateEntityStats
-        doc: "Game-blind Meta-to-Arbiter base-state update carrying opaque game_ext_patch bytes."
+        name: GameMetaCommand
+        doc: "Game-blind Meta-to-Arbiter command routed via callback #11 apply_meta_command and deduplicated by (event_id, entity_id)."
         fields:
+          - { name: event_id, type: uuid }
           - { name: entity_id, type: EntityId }
           - { name: data_epoch, type: u32 }
-          - { name: game_ext_patch, type: bytes, max_len: 4096 }
+          - { name: command_type, type: u16 }
+          - { name: payload, type: bytes, max_len: 4096 }
 
   P2pPeerTarget:
     kind: record
@@ -330,14 +351,17 @@ types:
         fields:
           - { name: observer_entity_id, type: EntityId, doc: "Recipient observer whose view lost entity_id (equals entity_id on self-despawn/logout)." }
           - { name: entity_id, type: EntityId }
+          - { name: server_tick, type: u64 }
       - id: 2
         name: ActionAck
         fields:
+          - { name: observer_entity_id, type: EntityId }
           - { name: event_id, type: uuid }
           - { name: accepted_tick, type: u64 }
       - id: 3
         name: ActionFailed
         fields:
+          - { name: observer_entity_id, type: EntityId }
           - { name: event_id, type: uuid }
           - { name: reason_code, type: u16 }
           - { name: detail, type: string, max_len: 128 }

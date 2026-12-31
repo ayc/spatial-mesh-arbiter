@@ -1,10 +1,11 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
+  "game_schema_version": 2,
   "data_epoch": 1,
   "fixed_point_format": "q32_32_raw_i64_round_half_away_from_zero",
   "q32_32_scale": 4294967296,
   "tick_rate_hz": 60,
-  "note": "Reference sample definitions migrated from frozen docs/3-gameplay-systems/{01,02,03,04}*.md. All fractional values use exact q32_32 raw integers (ADR-0001, DET-01); zero floating-point literals appear in this file. NPC archetype entries are illustrative pending GAP(T3-06).",
+  "note": "Reference sample definitions migrated from frozen docs/3-gameplay-systems/{01,02,03,04}*.md. All fractional values use exact q32_32 raw integers (ADR-0001, DET-01); zero floating-point literals appear in this file. Canonical NPC definitions align with data/npcs.json and TargetFilterTag.",
   "damage_type_registry": {
     "SLASHING": 0,
     "PIERCING": 1,

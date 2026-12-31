@@ -106,7 +106,7 @@ function compute_blend_dilation(
     return (alpha, effective)
 ```
 
-- `signed_distance` is the signed distance in meters (`q32_32`) from position `p: Vec2F` to the shared `Rect` boundary (negative inside source, zero on the seam, positive toward destination).
+- **Canonical seam orientation (`DET-03`):** For any seam separating Arbiters `A` and `B`, both Arbiters and Edge predictors MUST orient the seam identically from the lower `arbiter_id` cell toward the higher `arbiter_id` cell (`low_id = min(A, B)`, `high_id = max(A, B)`, `source_dilation = dilation(low_id)`, `dest_dilation = dilation(high_id)`): `signed_distance` is negative inside `low_id`, `0` on the seam, and positive inside `high_id` (distance measured perpendicularly from position `p: Vec2F` to the shared `Rect` boundary in meters, `q32_32`). Evaluating the exact same `(source_dilation, dest_dilation, signed_distance)` tuple guarantees bit-identical `effective` dilation on both sides of the seam.
 - `position_next.x = fx_add_sat(position.x, fx_div_trunc_sat(fx_mul_floor_sat(velocity.x, effective), fx_from_i32(60)))` (and symmetrically for `y`, converting meters/second to meters/tick at 60Hz).
 - Handoff transitions (`Prepare -> Ack -> Commit`) transfer authority only; they MUST NOT rewrite `position` or `velocity` to force a dilation jump.
 - If `blend_width == 0`, `fx_div_trunc_sat` saturates deterministically per `ADR-0001`; valid configs SHOULD keep `blend_width > 0`.
