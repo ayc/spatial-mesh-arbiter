@@ -1,0 +1,421 @@
+// Conformance test suite for `wire.codec` and `wire.rudp_auth` (`WIRE-01`, `ADR-0004`, `ADR-0006`).
+// Embeds all `valid_records`, `authenticated_rudp_ghost_update`, and `malformed_records`
+// from `conformance/vectors/wire_frames/pilot_frames.json`.
+
+fn push4(mut v: Vec<u8>, b0: u8, b1: u8, b2: u8, b3: u8) {
+    v.push(b0)
+    v.push(b1)
+    v.push(b2)
+    v.push(b3)
+}
+
+fn push8(mut v: Vec<u8>, b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, b7: u8) {
+    push4(mut v, b0, b1, b2, b3)
+    push4(mut v, b4, b5, b6, b7)
+}
+
+fn bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let n: u64 = a.len() as u64
+    let i: u64 = 0
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn pilot_vec2f_value() -> wire.codec.Vec2F {
+    wire.codec.Vec2F {
+        x: wire.codec.SimFixed { raw: 53687091200 },
+        y: wire.codec.SimFixed { raw: -13958643712 },
+    }
+}
+
+fn pilot_vec2f_expected_bytes() -> Vec<u8> {
+    // 000000800c000000000000c0fcffffff
+    let out: Vec<u8> = Vec.new()
+    push8(mut out, 0x00, 0x00, 0x00, 0x80, 0x0c, 0x00, 0x00, 0x00)
+    push8(mut out, 0x00, 0x00, 0x00, 0xc0, 0xfc, 0xff, 0xff, 0xff)
+    out
+}
+
+fn pilot_dilation_config_value() -> wire.codec.DilationConfig {
+    wire.codec.DilationConfig {
+        safe_entity_threshold: 300,
+        critical_entity_threshold: 1000,
+        minimum_dilation_factor: wire.codec.SimFixed { raw: 858993459 },
+        curve_exponent: 2,
+        cross_boundary_blend_width_meters: wire.codec.SimFixed { raw: 17179869184 },
+    }
+}
+
+fn pilot_dilation_config_expected_bytes() -> Vec<u8> {
+    // 2c010000e80300003333333300000000020000000004000000
+    let out: Vec<u8> = Vec.new()
+    push4(mut out, 0x2c, 0x01, 0x00, 0x00)
+    push4(mut out, 0xe8, 0x03, 0x00, 0x00)
+    push8(mut out, 0x33, 0x33, 0x33, 0x33, 0x00, 0x00, 0x00, 0x00)
+    out.push(0x02)
+    push8(mut out, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00)
+    out
+}
+
+fn pilot_cone_value() -> wire.codec.CollisionGeometry {
+    wire.codec.CollisionGeometry.Cone {
+        radius: wire.codec.SimFixed { raw: 64424509440 },
+        angle_degrees: wire.codec.SimFixed { raw: 257698037760 },
+        direction: wire.codec.Vec2F {
+            x: wire.codec.SimFixed { raw: 4294967296 },
+            y: wire.codec.SimFixed { raw: 0 },
+        },
+    }
+}
+
+fn pilot_cone_expected_bytes() -> Vec<u8> {
+    // 01000000000f000000000000003c00000000000000010000000000000000000000
+    let out: Vec<u8> = Vec.new()
+    out.push(0x01)
+    push8(mut out, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00)
+    push8(mut out, 0x00, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00)
+    push8(mut out, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00)
+    push8(mut out, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+    out
+}
+
+fn pilot_ghost_update_value() -> wire.codec.GhostUpdate {
+    wire.codec.GhostUpdate {
+        entity_id: wire.codec.EntityId { raw: 30064771114 },
+        source_arbiter_id: 11,
+        source_tick: 1200,
+        position: wire.codec.Vec2F {
+            x: wire.codec.SimFixed { raw: 431644213248 },
+            y: wire.codec.SimFixed { raw: -215822106624 },
+        },
+        velocity: wire.codec.Vec2F {
+            x: wire.codec.SimFixed { raw: 1073741824 },
+            y: wire.codec.SimFixed { raw: -2147483648 },
+        },
+        movement_class: wire.codec.GhostMovementClass.HighSpeed,
+        is_keyframe: true,
+    }
+}
+
+fn pilot_ghost_update_expected_bytes() -> Vec<u8> {
+    // 2a000000070000000b000000b0040000000000000000008064000000000000c0cdffffff000000400000000000000080ffffffff0101
+    let out: Vec<u8> = Vec.new()
+    push8(mut out, 0x2a, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00)
+    push4(mut out, 0x0b, 0x00, 0x00, 0x00)
+    push8(mut out, 0xb0, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+    push8(mut out, 0x00, 0x00, 0x00, 0x80, 0x64, 0x00, 0x00, 0x00)
+    push8(mut out, 0x00, 0x00, 0x00, 0xc0, 0xcd, 0xff, 0xff, 0xff)
+    push8(mut out, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00)
+    push8(mut out, 0x00, 0x00, 0x00, 0x80, 0xff, 0xff, 0xff, 0xff)
+    out.push(0x01)
+    out.push(0x01)
+    out
+}
+
+fn pilot_hmac_key_bytes() -> Vec<u8> {
+    // 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
+    let k: Vec<u8> = Vec.new()
+    push8(mut k, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77)
+    push8(mut k, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff)
+    push8(mut k, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77)
+    push8(mut k, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff)
+    k
+}
+
+fn pilot_expected_hmac_tag_bytes() -> Vec<u8> {
+    // c1b46825198486f82adff1519aec6d512fe87a6ab6a0c4edd041aea732734ab5
+    let t: Vec<u8> = Vec.new()
+    push8(mut t, 0xc1, 0xb4, 0x68, 0x25, 0x19, 0x84, 0x86, 0xf8)
+    push8(mut t, 0x2a, 0xdf, 0xf1, 0x51, 0x9a, 0xec, 0x6d, 0x51)
+    push8(mut t, 0x2f, 0xe8, 0x7a, 0x6a, 0xb6, 0xa0, 0xc4, 0xed)
+    push8(mut t, 0xd0, 0x41, 0xae, 0xa7, 0x32, 0x73, 0x4a, 0xb5)
+    t
+}
+
+fn pilot_expected_envelope_bytes() -> Vec<u8> {
+    // 01000a0036000000 || ghost_update_bytes
+    let env: Vec<u8> = Vec.new()
+    push8(mut env, 0x01, 0x00, 0x0a, 0x00, 0x36, 0x00, 0x00, 0x00)
+    let ghost: Vec<u8> = pilot_ghost_update_expected_bytes()
+    let i: u64 = 0
+    while i < (ghost.len() as u64) {
+        env.push(ghost[i])
+        i = i + 1
+    }
+    env
+}
+
+fn pilot_expected_full_datagram_bytes() -> Vec<u8> {
+    // 010000030000000b00000063000000000000005f000000000000000f000000 || tag || envelope
+    let clean: Vec<u8> = Vec.new()
+    // 31-byte header prefix:
+    push8(mut clean, 0x01, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x0b)
+    push8(mut clean, 0x00, 0x00, 0x00, 0x63, 0x00, 0x00, 0x00, 0x00)
+    push8(mut clean, 0x00, 0x00, 0x00, 0x5f, 0x00, 0x00, 0x00, 0x00)
+    push4(mut clean, 0x00, 0x00, 0x00, 0x0f)
+    clean.push(0x00)
+    clean.push(0x00)
+    clean.push(0x00)
+    let tag: Vec<u8> = pilot_expected_hmac_tag_bytes()
+    let i: u64 = 0
+    while i < (tag.len() as u64) {
+        clean.push(tag[i])
+        i = i + 1
+    }
+    let env: Vec<u8> = pilot_expected_envelope_bytes()
+    let j: u64 = 0
+    while j < (env.len() as u64) {
+        clean.push(env[j])
+        j = j + 1
+    }
+    clean
+}
+
+test "pilot_frames valid_records round-trip byte-for-byte" {
+    let ok: bool = try {
+        // 1. Vec2F
+        let v2: wire.codec.Vec2F = pilot_vec2f_value()
+        let v2_enc: Vec<u8> = wire.codec.encode_vec2f_bytes(v2)
+        let v2_exp: Vec<u8> = pilot_vec2f_expected_bytes()
+        assert bytes_equal(v2_enc, v2_exp)
+        let v2_dec: wire.codec.Vec2F = wire.codec.decode_vec2f_strict(v2_exp)?
+        assert v2_dec == v2
+
+        // 2. DilationConfig
+        let dc: wire.codec.DilationConfig = pilot_dilation_config_value()
+        let dc_enc: Vec<u8> = wire.codec.encode_dilation_config_bytes(dc)
+        let dc_exp: Vec<u8> = pilot_dilation_config_expected_bytes()
+        assert bytes_equal(dc_enc, dc_exp)
+        let dc_dec: wire.codec.DilationConfig = wire.codec.decode_dilation_config_strict(dc_exp)?
+        assert dc_dec == dc
+
+        // 3. CollisionGeometry::Cone
+        let cg: wire.codec.CollisionGeometry = pilot_cone_value()
+        let cg_enc: Vec<u8> = wire.codec.encode_collision_geometry_bytes(cg)
+        let cg_exp: Vec<u8> = pilot_cone_expected_bytes()
+        assert bytes_equal(cg_enc, cg_exp)
+        let cg_dec: wire.codec.CollisionGeometry = wire.codec.decode_collision_geometry_strict(cg_exp)?
+        assert cg_dec == cg
+
+        // 4. GhostUpdate
+        let gu: wire.codec.GhostUpdate = pilot_ghost_update_value()
+        let gu_enc: Vec<u8> = wire.codec.encode_ghost_update_bytes(gu)
+        let gu_exp: Vec<u8> = pilot_ghost_update_expected_bytes()
+        assert bytes_equal(gu_enc, gu_exp)
+        let gu_dec: wire.codec.GhostUpdate = wire.codec.decode_ghost_update_strict(gu_exp)?
+        assert gu_dec == gu
+
+        true
+    } catch {
+        _ => false
+    }
+    assert ok
+}
+
+test "pilot_frames authenticated_rudp_ghost_update build and verify" {
+    let key: Vec<u8> = pilot_hmac_key_bytes()
+    let ghost: wire.codec.GhostUpdate = pilot_ghost_update_value()
+    let payload: Vec<u8> = wire.codec.encode_ghost_update_bytes(ghost)
+    let envelope: Vec<u8> = wire.codec.wrap_envelope(1, 10, payload)
+    let expected_env: Vec<u8> = pilot_expected_envelope_bytes()
+    assert bytes_equal(envelope, expected_env)
+
+    let datagram: Vec<u8> = wire.rudp_auth.build_rudp_datagram(
+        key,
+        1,
+        wire.rudp_auth.RudpChannel.Unreliable,
+        3,
+        11,
+        99,
+        95,
+        15,
+        envelope,
+    )
+    let expected_dg: Vec<u8> = pilot_expected_full_datagram_bytes()
+    assert (datagram.len() as u64) == 125
+    assert bytes_equal(datagram, expected_dg)
+
+    let verified_ok: bool = try {
+        let pkt: wire.rudp_auth.VerifiedRudpPacket =
+            wire.rudp_auth.verify_rudp_datagram(datagram, key, 1, 3)?
+        assert pkt.header.wire_version == 1
+        assert pkt.header.channel == wire.rudp_auth.RudpChannel.Unreliable
+        assert pkt.header.auth_epoch == 3
+        assert pkt.header.sender_id == 11
+        assert pkt.header.seq == 99
+        assert pkt.header.ack_seq == 95
+        assert pkt.header.ack_bits == 15
+        assert bytes_equal(pkt.header.hmac_tag, pilot_expected_hmac_tag_bytes())
+
+        let env: wire.codec.EnvelopeFrame = wire.codec.unwrap_envelope(pkt.payload, 1)?
+        assert env.msg_type == 10
+        let decoded_ghost: wire.codec.GhostUpdate =
+            wire.codec.decode_ghost_update_strict(env.payload)?
+        assert decoded_ghost == ghost
+        true
+    } catch {
+        _ => false
+    }
+    assert verified_ok
+
+    // Every single bit-flip across the 125-byte datagram MUST fail HMAC/header verification.
+    let idx: u64 = 0
+    while idx < (datagram.len() as u64) {
+        let tampered: Vec<u8> = Vec.new()
+        let k: u64 = 0
+        while k < (datagram.len() as u64) {
+            if k == idx {
+                tampered.push(datagram[k] ^ 0x01)
+            } else {
+                tampered.push(datagram[k])
+            }
+            k = k + 1
+        }
+        let rejected: bool = try {
+            let _ = wire.rudp_auth.verify_rudp_datagram(tampered, key, 1, 3)?
+            false
+        } catch {
+            _ => true
+        }
+        assert rejected
+        idx = idx + 1
+    }
+
+    // Unsupported wire_version MUST fail with UnsupportedVersion.
+    let bad_ver: bool = try {
+        let _ = wire.rudp_auth.verify_rudp_datagram(datagram, key, 2, 3)?
+        false
+    } catch {
+        wire.codec.WireError.UnsupportedVersion { version: 1 } => true
+        _ => false
+    }
+    assert bad_ver
+
+    // Wrong auth_epoch MUST fail with MalformedFrame.
+    let bad_epoch: bool = try {
+        let _ = wire.rudp_auth.verify_rudp_datagram(datagram, key, 1, 4)?
+        false
+    } catch {
+        wire.codec.WireError.MalformedFrame => true
+        _ => false
+    }
+    assert bad_epoch
+
+    // Truncated < 63 bytes MUST fail with MalformedFrame.
+    let short_dg: Vec<u8> = Vec.new()
+    let si: u64 = 0
+    while si < 62 {
+        short_dg.push(datagram[si])
+        si = si + 1
+    }
+    let bad_len: bool = try {
+        let _ = wire.rudp_auth.verify_rudp_datagram(short_dg, key, 1, 3)?
+        false
+    } catch {
+        wire.codec.WireError.MalformedFrame => true
+        _ => false
+    }
+    assert bad_len
+}
+
+test "pilot_frames malformed_records reject deterministically with MalformedFrame" {
+    // 1. ghost_invalid_bool_byte: trailing byte 0x01 -> 0x02
+    let bad_bool: Vec<u8> = pilot_ghost_update_expected_bytes()
+    bad_bool[(bad_bool.len() as u64) - 1] = 0x02
+    let r1: bool = try {
+        let _ = wire.codec.decode_ghost_update_strict(bad_bool)?
+        false
+    } catch {
+        wire.codec.WireError.MalformedFrame => true
+        _ => false
+    }
+    assert r1
+
+    // 2. ghost_unknown_enum_discriminant: movement_class 0x01 -> 0x09
+    let bad_enum: Vec<u8> = pilot_ghost_update_expected_bytes()
+    bad_enum[(bad_enum.len() as u64) - 2] = 0x09
+    let r2: bool = try {
+        let _ = wire.codec.decode_ghost_update_strict(bad_enum)?
+        false
+    } catch {
+        wire.codec.WireError.MalformedFrame => true
+        _ => false
+    }
+    assert r2
+
+    // 3. vec2f_truncated: 15 bytes instead of 16
+    let v2_full: Vec<u8> = pilot_vec2f_expected_bytes()
+    let v2_trunc: Vec<u8> = Vec.new()
+    let ti: u64 = 0
+    while ti < 15 {
+        v2_trunc.push(v2_full[ti])
+        ti = ti + 1
+    }
+    let r3: bool = try {
+        let _ = wire.codec.decode_vec2f_strict(v2_trunc)?
+        false
+    } catch {
+        wire.codec.WireError.MalformedFrame => true
+        _ => false
+    }
+    assert r3
+
+    // 4. vec2f_trailing_byte: 17 bytes with trailing 0x00
+    let v2_trail: Vec<u8> = pilot_vec2f_expected_bytes()
+    v2_trail.push(0x00)
+    let r4: bool = try {
+        let _ = wire.codec.decode_vec2f_strict(v2_trail)?
+        false
+    } catch {
+        wire.codec.WireError.MalformedFrame => true
+        _ => false
+    }
+    assert r4
+}
+
+test "envelope unknown message type and max_len bounds enforcement" {
+    let payload: Vec<u8> = Vec.new()
+    payload.push(0xaa)
+    payload.push(0xbb)
+    let env: Vec<u8> = wire.codec.wrap_envelope(1, 99, payload)
+
+    let allowed: Vec<u16> = Vec.new()
+    allowed.push(10)
+    allowed.push(11)
+
+    let got_unknown_msg: bool = try {
+        let _ = wire.codec.unwrap_envelope_checked(env, 1, allowed)?
+        false
+    } catch {
+        wire.codec.WireError.UnknownMessageType { msg_type: 99 } => true
+        _ => false
+    }
+    assert got_unknown_msg
+
+    // max_len overflow rejection on decode_bytes
+    let enc = wire.codec.encoder_new()
+    wire.codec.encode_u32(mut enc, 17)
+    let bi: u64 = 0
+    while bi < 17 {
+        wire.codec.encode_u8(mut enc, 0x01)
+        bi = bi + 1
+    }
+    let oversized: Vec<u8> = wire.codec.encoder_into_bytes(move enc)
+    let got_max_len_err: bool = try {
+        let dec = wire.codec.decoder_new(oversized)
+        let _ = wire.codec.decode_bytes(mut dec, 16)?
+        false
+    } catch {
+        wire.codec.WireError.MalformedFrame => true
+        _ => false
+    }
+    assert got_max_len_err
+}

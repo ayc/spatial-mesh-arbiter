@@ -1,0 +1,726 @@
+// Pure zero-effect 60Hz Spatial Arbiter `tick()` skeleton
+// (`spec/engine/spatial-arbiter/tick-loop.md`, `spec/engine/game-plugin/interface.md`, `ADR-0003`).
+//
+// Compile-time purity proof (`NO-IO-01`, `DET-03`):
+// - Zero `IO`, `Net`, `Fs`, `Clock`, or `Random` effects in any `needs` clause.
+// - Plain-function `game-plugin` seam (`ADR-0003`: no `dyn`, no associated types).
+// - Strictly ascending `EntityId` / `actor_id` ordering (`DET-02`).
+// - Stale-before-fresh movement drain ordering (`movement_drain_ordering.json`).
+// - Deterministic replay driven by explicit `recorded_rng: u64`.
+// - No `f32`/`f64` (`DET-01`); explicit saturation and no `requires`/`ensures` traps.
+
+pub let Q32_ONE: i64 = 4294967296
+
+@derive(Copy, std.Eq, std.Show)
+pub struct PendingMovement {
+    pub actor_id: u64,
+    pub origin_tick: u64,
+    pub arrival_tick: u64,
+    pub x: i64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PendingRelay {
+    pub key: arbiter.ledger.DedupeKey,
+    pub impact_tick: u64,
+    pub payload: Vec<u8>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PendingGameIntent {
+    pub entity_id: u64,
+    pub client_seq: u32,
+    pub data_epoch: u32,
+    pub intent_id: u16,
+    pub payload: Vec<u8>,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct EntityCore {
+    pub entity_id: u64,
+    pub pos_x: i64,
+    pub pos_y: i64,
+    pub vel_x: i64,
+    pub vel_y: i64,
+    pub facing: i64,
+    pub move_speed: i64,
+    pub time_scale: i64,
+    pub last_movement_tick: u64,
+    pub is_active: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct EntityRecord {
+    pub core: EntityCore,
+    pub game_ext: Vec<u8>,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct TickContext {
+    pub current_tick: u64,
+    pub data_epoch: u32,
+    pub dilation_factor: i64,
+    pub effective_time: i64,
+    pub cell_min_x: i64,
+    pub cell_min_y: i64,
+    pub cell_max_x: i64,
+    pub cell_max_y: i64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct OutgoingRelay {
+    pub target_arbiter_id: u32,
+    pub event_id: arbiter.ledger.UuidKey,
+    pub payload: Vec<u8>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ActionOutcome {
+    // Must be applied in strictly ascending `core.entity_id` order (`DET-02`).
+    pub entity_mutations: Vec<EntityRecord>,
+    pub outgoing_relays: Vec<OutgoingRelay>,
+}
+
+// Language-neutral plain-function `game-plugin` seam (`ADR-0003` §2.4, `game-plugin/interface.md`).
+// Zero `dyn` trait objects or associated types; every simulation callback has empty `needs`.
+pub struct GamePlugin {
+    pub resolve_game_action: fn(TickContext, EntityCore, Vec<u8>, u16, Vec<u8>, u64) -> ActionOutcome,
+    pub resolve_internal_relay: fn(TickContext, EntityCore, Vec<u8>, Vec<u8>, u64) -> ActionOutcome,
+}
+
+pub struct ArbiterState {
+    pub arbiter_id: u32,
+    pub current_tick: u64,
+    pub data_epoch: u32,
+    pub dilation_factor: i64,
+    pub cell_min_x: i64,
+    pub cell_min_y: i64,
+    pub cell_max_x: i64,
+    pub cell_max_y: i64,
+    // Maintained in strictly ascending `core.entity_id` order (`DET-02`).
+    pub entities: Vec<EntityRecord>,
+    pub ledger: arbiter.ledger.EventIdempotencyLedger,
+    pub stale_movements: Vec<PendingMovement>,
+    pub external_movements: Vec<PendingMovement>,
+    pub internal_relays: Vec<PendingRelay>,
+    pub external_intents: Vec<PendingGameIntent>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TickOutputs {
+    pub tick: u64,
+    pub dilation_factor: i64,
+    pub applied_movements: Vec<PendingMovement>,
+    pub applied_relay_count: u32,
+    pub suppressed_relay_count: u32,
+    pub applied_intent_count: u32,
+    pub outgoing_relays: Vec<OutgoingRelay>,
+    pub state_digest: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TickInputFrame {
+    pub stale_movements: Vec<PendingMovement>,
+    pub external_movements: Vec<PendingMovement>,
+    pub internal_relays: Vec<PendingRelay>,
+    pub external_intents: Vec<PendingGameIntent>,
+    pub recorded_rng: u64,
+}
+
+fn clone_entity_record(rec: EntityRecord) -> EntityRecord {
+    EntityRecord {
+        core: rec.core,
+        game_ext: clone_bytes(rec.game_ext),
+    }
+}
+
+fn clone_outgoing_relay(r: OutgoingRelay) -> OutgoingRelay {
+    OutgoingRelay {
+        target_arbiter_id: r.target_arbiter_id,
+        event_id: r.event_id,
+        payload: clone_bytes(r.payload),
+    }
+}
+
+fn clone_intent(it: PendingGameIntent) -> PendingGameIntent {
+    PendingGameIntent {
+        entity_id: it.entity_id,
+        client_seq: it.client_seq,
+        data_epoch: it.data_epoch,
+        intent_id: it.intent_id,
+        payload: clone_bytes(it.payload),
+    }
+}
+
+fn clone_relays(src: Vec<PendingRelay>) -> Vec<PendingRelay> {
+    let out: Vec<PendingRelay> = Vec.new()
+    let n: u64 = src.len() as u64
+    let i: u64 = 0
+    while i < n {
+        out.push(PendingRelay {
+            key: src[i].key,
+            impact_tick: src[i].impact_tick,
+            payload: clone_bytes(src[i].payload),
+        })
+        i = i + 1
+    }
+    out
+}
+
+fn clone_movements(src: Vec<PendingMovement>) -> Vec<PendingMovement> {
+    let out: Vec<PendingMovement> = Vec.new()
+    let n: u64 = src.len() as u64
+    let i: u64 = 0
+    while i < n {
+        out.push(src[i])
+        i = i + 1
+    }
+    out
+}
+
+fn clone_intents(src: Vec<PendingGameIntent>) -> Vec<PendingGameIntent> {
+    let out: Vec<PendingGameIntent> = Vec.new()
+    let n: u64 = src.len() as u64
+    let i: u64 = 0
+    while i < n {
+        out.push(clone_intent(src[i]))
+        i = i + 1
+    }
+    out
+}
+
+fn i64_add_sat(a: i64, b: i64) -> i64 {
+    let i64_max: i64 = 9223372036854775807
+    let i64_min: i64 = -9223372036854775807 - 1
+    if b > 0 && a > i64_max - b {
+        i64_max
+    } else if b < 0 && a < i64_min - b {
+        i64_min
+    } else {
+        a + b
+    }
+}
+
+// Pure Q32.32 scaling for small normalized factors `[0, 1]` (or moderate velocities) without
+// overflowing 64-bit intermediates when `|b| <= Q32_ONE`. Uses split hi/lo 32-bit exact multiply
+// with floor toward -infinity (`ADR-0001`).
+fn q32_mul_floor_sat(a: i64, b: i64) -> i64 {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    // Split a = a_hi * 2^32 + a_lo (0 <= a_lo < 2^32) and b similarly on magnitudes.
+    let neg: bool = (a < 0) != (b < 0)
+    let ua: u64 = i64_abs_u64(a)
+    let ub: u64 = i64_abs_u64(b)
+    let a_hi: u64 = ua >> 32
+    let a_lo: u64 = ua & 0xFFFF_FFFF
+    let b_hi: u64 = ub >> 32
+    let b_lo: u64 = ub & 0xFFFF_FFFF
+
+    let p_ll: u64 = a_lo * b_lo
+    let p_lh: u64 = a_lo * b_hi
+    let p_hl: u64 = a_hi * b_lo
+    let p_hh: u64 = a_hi * b_hi
+
+    let mid_sum: u64 = (p_ll >> 32) + (p_lh & 0xFFFF_FFFF) + (p_hl & 0xFFFF_FFFF)
+    let hi_acc: u64 = (p_lh >> 32) + (p_hl >> 32) + (mid_sum >> 32)
+    let total_hi: u64 = (p_hh << 32) + hi_acc
+    let res_lo: u64 = (total_hi << 32) | (mid_sum & 0xFFFF_FFFF)
+    let rem_ll: u64 = p_ll & 0xFFFF_FFFF
+
+    let max_i64_u: u64 = 9223372036854775807
+    if !neg {
+        if (p_hh >> 32) > 0 || hi_acc > 0xFFFF_FFFF || res_lo > max_i64_u {
+            9223372036854775807
+        } else {
+            res_lo as i64
+        }
+    } else {
+        // Negative floor toward -infinity: if any discarded low bits > 0, round away from 0.
+        let rounded: u64 = if rem_ll > 0 { res_lo + 1 } else { res_lo }
+        let min_abs_u: u64 = 9223372036854775808
+        if (p_hh >> 32) > 0 || hi_acc > 0xFFFF_FFFF || rounded >= min_abs_u {
+            -9223372036854775807 - 1
+        } else {
+            -(rounded as i64)
+        }
+    }
+}
+
+fn i64_abs_u64(v: i64) -> u64 {
+    if v >= 0 {
+        v as u64
+    } else if v == (-9223372036854775807 - 1) {
+        9223372036854775808
+    } else {
+        (-v) as u64
+    }
+}
+
+fn clone_bytes(src: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let n: u64 = src.len() as u64
+    let i: u64 = 0
+    while i < n {
+        out.push(src[i])
+        i = i + 1
+    }
+    out
+}
+
+pub fn empty_outcome() -> ActionOutcome {
+    ActionOutcome {
+        entity_mutations: Vec.new(),
+        outgoing_relays: Vec.new(),
+    }
+}
+
+pub fn null_resolve_game_action(
+    _ctx: TickContext,
+    _actor_core: EntityCore,
+    _actor_ext: Vec<u8>,
+    _intent_id: u16,
+    _payload: Vec<u8>,
+    _recorded_rng: u64,
+) -> ActionOutcome {
+    empty_outcome()
+}
+
+pub fn null_resolve_internal_relay(
+    _ctx: TickContext,
+    _target_core: EntityCore,
+    _target_ext: Vec<u8>,
+    _relay_payload: Vec<u8>,
+    _recorded_rng: u64,
+) -> ActionOutcome {
+    empty_outcome()
+}
+
+pub fn null_game_plugin() -> GamePlugin {
+    GamePlugin {
+        resolve_game_action: null_resolve_game_action,
+        resolve_internal_relay: null_resolve_internal_relay,
+    }
+}
+
+// --- Movement Drain Ordering (`tick-loop.md` §3, `movement_drain_ordering.json`) ---
+// Coalesces `stale_buffer` BEFORE `external_inbox` so newer `(origin_tick, arrival_tick)`
+// always wins, and returns entries in strictly ascending `actor_id` order (`DET-02`).
+
+fn movement_is_newer_or_equal(candidate: PendingMovement, existing: PendingMovement) -> bool {
+    if candidate.origin_tick > existing.origin_tick {
+        true
+    } else if candidate.origin_tick == existing.origin_tick {
+        candidate.arrival_tick >= existing.arrival_tick
+    } else {
+        false
+    }
+}
+
+fn coalesce_movement(mut coalesced: Vec<PendingMovement>, item: PendingMovement) {
+    let n: u64 = coalesced.len() as u64
+    let i: u64 = 0
+    while i < n {
+        if coalesced[i].actor_id == item.actor_id {
+            if movement_is_newer_or_equal(item, coalesced[i]) {
+                coalesced[i] = item
+            }
+            return
+        }
+        i = i + 1
+    }
+    // Insert maintaining strictly ascending `actor_id` order (`DET-02`).
+    coalesced.push(item)
+    let idx: u64 = coalesced.len() as u64 - 1
+    while idx > 0 && coalesced[idx].actor_id < coalesced[idx - 1].actor_id {
+        let tmp: PendingMovement = coalesced[idx - 1]
+        coalesced[idx - 1] = coalesced[idx]
+        coalesced[idx] = tmp
+        idx = idx - 1
+    }
+}
+
+pub fn drain_movements_ordered(
+    stale_buffer: Vec<PendingMovement>,
+    external_inbox: Vec<PendingMovement>,
+) -> Vec<PendingMovement> {
+    let coalesced: Vec<PendingMovement> = Vec.new()
+
+    // 1. Stale buffer FIRST.
+    let stale_n: u64 = stale_buffer.len() as u64
+    let i: u64 = 0
+    while i < stale_n {
+        coalesce_movement(mut coalesced, stale_buffer[i])
+        i = i + 1
+    }
+
+    // 2. Fresh external inbox SECOND (fresher inputs overwrite stale inputs).
+    let fresh_n: u64 = external_inbox.len() as u64
+    let j: u64 = 0
+    while j < fresh_n {
+        coalesce_movement(mut coalesced, external_inbox[j])
+        j = j + 1
+    }
+
+    coalesced
+}
+
+// --- Arbiter State Constructors & Helpers ---
+
+pub fn arbiter_new(
+    arbiter_id: u32,
+    horizon: u64,
+    bucket_capacity: u32,
+    cell_min_x: i64,
+    cell_min_y: i64,
+    cell_max_x: i64,
+    cell_max_y: i64,
+) -> ArbiterState {
+    ArbiterState {
+        arbiter_id: arbiter_id,
+        current_tick: 0,
+        data_epoch: 1,
+        dilation_factor: Q32_ONE,
+        cell_min_x: cell_min_x,
+        cell_min_y: cell_min_y,
+        cell_max_x: cell_max_x,
+        cell_max_y: cell_max_y,
+        entities: Vec.new(),
+        ledger: arbiter.ledger.ledger_new(horizon, bucket_capacity),
+        stale_movements: Vec.new(),
+        external_movements: Vec.new(),
+        internal_relays: Vec.new(),
+        external_intents: Vec.new(),
+    }
+}
+
+pub fn spawn_entity_ordered(mut state: ArbiterState, record: EntityRecord) {
+    let n: u64 = state.entities.len() as u64
+    let i: u64 = 0
+    while i < n {
+        if state.entities[i].core.entity_id == record.core.entity_id {
+            state.entities[i] = record
+            return
+        }
+        i = i + 1
+    }
+    state.entities.push(record)
+    let idx: u64 = (state.entities.len() as u64) - 1
+    while idx > 0 && state.entities[idx].core.entity_id < state.entities[idx - 1].core.entity_id {
+        let tmp: EntityRecord = state.entities[idx - 1]
+        state.entities[idx - 1] = state.entities[idx]
+        state.entities[idx] = tmp
+        idx = idx - 1
+    }
+}
+
+fn find_entity_index(state: ArbiterState, entity_id: u64) -> Option<u64> {
+    let n: u64 = state.entities.len() as u64
+    let i: u64 = 0
+    while i < n {
+        if state.entities[i].core.entity_id == entity_id {
+            return Option.Some(i)
+        }
+        i = i + 1
+    }
+    Option.None
+}
+
+fn find_first_active_entity_index(state: ArbiterState) -> Option<u64> {
+    let n: u64 = state.entities.len() as u64
+    let i: u64 = 0
+    while i < n {
+        if state.entities[i].core.is_active {
+            return Option.Some(i)
+        }
+        i = i + 1
+    }
+    Option.None
+}
+
+fn sort_mutations_ascending(mut mutations: Vec<EntityRecord>) {
+    let n: u64 = mutations.len() as u64
+    let i: u64 = 1
+    while i < n {
+        let cur: u64 = i
+        while cur > 0 && mutations[cur].core.entity_id < mutations[cur - 1].core.entity_id {
+            let tmp: EntityRecord = clone_entity_record(mutations[cur - 1])
+            mutations[cur - 1] = clone_entity_record(mutations[cur])
+            mutations[cur] = tmp
+            cur = cur - 1
+        }
+        i = i + 1
+    }
+}
+
+fn apply_action_outcome(
+    mut state: ArbiterState,
+    move outcome: ActionOutcome,
+    mut out_relays: Vec<OutgoingRelay>,
+) {
+    // 1. Apply entity mutations in strictly ascending EntityId order (`DET-02`).
+    sort_mutations_ascending(mut outcome.entity_mutations)
+    let m_len: u64 = outcome.entity_mutations.len() as u64
+    let i: u64 = 0
+    while i < m_len {
+        let rec: EntityRecord = clone_entity_record(outcome.entity_mutations[i])
+        match find_entity_index(state, rec.core.entity_id) {
+            Option.Some(idx) => {
+                state.entities[idx] = rec
+            }
+            Option.None => {}
+        }
+        i = i + 1
+    }
+    // 2. Forward outgoing relays deterministically.
+    let r_len: u64 = outcome.outgoing_relays.len() as u64
+    let j: u64 = 0
+    while j < r_len {
+        out_relays.push(clone_outgoing_relay(outcome.outgoing_relays[j]))
+        j = j + 1
+    }
+}
+
+fn sort_intents_ascending(mut intents: Vec<PendingGameIntent>) {
+    let n: u64 = intents.len() as u64
+    let i: u64 = 1
+    while i < n {
+        let cur: u64 = i
+        while cur > 0 {
+            let a: PendingGameIntent = clone_intent(intents[cur])
+            let b: PendingGameIntent = clone_intent(intents[cur - 1])
+            let less: bool = if a.entity_id != b.entity_id {
+                a.entity_id < b.entity_id
+            } else {
+                a.client_seq < b.client_seq
+            }
+            if less {
+                intents[cur - 1] = a
+                intents[cur] = b
+                cur = cur - 1
+            } else {
+                cur = 0
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn make_tick_context(state: ArbiterState, time_scale: i64) -> TickContext {
+    TickContext {
+        current_tick: state.current_tick,
+        data_epoch: state.data_epoch,
+        dilation_factor: state.dilation_factor,
+        effective_time: q32_mul_floor_sat(state.dilation_factor, time_scale),
+        cell_min_x: state.cell_min_x,
+        cell_min_y: state.cell_min_y,
+        cell_max_x: state.cell_max_x,
+        cell_max_y: state.cell_max_y,
+    }
+}
+
+// Deterministic FNV-1a 64-bit state digest over post-tick authoritative state for replay checks (`DET-03`).
+fn fnv_mix_u64(hash: u64, val: u64) -> u64 {
+    let h: u64 = hash
+    let i: u64 = 0
+    while i < 8 {
+        let byte: u64 = (val >> (i * 8)) & 0xFF
+        h = h ^ byte
+        // FNV-1a 64-bit prime 1099511628211 mod 2^64 (wrapping via split 32-bit multiply).
+        h = u64_wrap_mul(h, 1099511628211)
+        i = i + 1
+    }
+    h
+}
+
+fn u64_wrap_mul(a: u64, b: u64) -> u64 {
+    let a_lo: u64 = a & 0xFFFF_FFFF
+    let a_hi: u64 = a >> 32
+    let b_lo: u64 = b & 0xFFFF_FFFF
+    let b_hi: u64 = b >> 32
+    let lo_lo: u64 = a_lo * b_lo
+    let cross: u64 = ((a_lo * b_hi) & 0xFFFF_FFFF) + ((a_hi * b_lo) & 0xFFFF_FFFF)
+    let hi_part: u64 = ((lo_lo >> 32) + cross) & 0xFFFF_FFFF
+    (hi_part << 32) | (lo_lo & 0xFFFF_FFFF)
+}
+
+fn compute_state_digest(state: ArbiterState) -> u64 {
+    let h: u64 = 14695981039346656037
+    h = fnv_mix_u64(h, state.current_tick)
+    h = fnv_mix_u64(h, state.dilation_factor as u64)
+    h = fnv_mix_u64(h, state.ledger.overflow_drop_count)
+    let n: u64 = state.entities.len() as u64
+    h = fnv_mix_u64(h, n)
+    let i: u64 = 0
+    while i < n {
+        let c: EntityCore = state.entities[i].core
+        h = fnv_mix_u64(h, c.entity_id)
+        h = fnv_mix_u64(h, c.pos_x as u64)
+        h = fnv_mix_u64(h, c.pos_y as u64)
+        h = fnv_mix_u64(h, c.last_movement_tick)
+        let ext_len: u64 = state.entities[i].game_ext.len() as u64
+        h = fnv_mix_u64(h, ext_len)
+        i = i + 1
+    }
+    h
+}
+
+/// Pure zero-effect 60Hz Arbiter tick transition (`tick-loop.md` §2, `NO-IO-01`, `DET-03`).
+/// Executes deterministically over current state, bounded queues, plain-function `GamePlugin`,
+/// and explicit `recorded_rng: u64`.
+pub fn arbiter_tick(
+    mut state: ArbiterState,
+    plugin: GamePlugin,
+    recorded_rng: u64,
+) -> TickOutputs {
+    // Step 0: Advance tick & rotate idempotency ledger slot.
+    state.current_tick = state.current_tick + 1
+    let tick: u64 = state.current_tick
+    arbiter.ledger.on_tick_start(mut state.ledger, tick)
+
+    let outgoing_relays: Vec<OutgoingRelay> = Vec.new()
+    let applied_relay_count: u32 = 0
+    let suppressed_relay_count: u32 = 0
+    let applied_intent_count: u32 = 0
+
+    // Step 4: Drain internal relays with idempotency deduplication before invoking plugin.
+    let relays: Vec<PendingRelay> = state.internal_relays
+    state.internal_relays = Vec.new()
+    let r_len: u64 = relays.len() as u64
+    let r_idx: u64 = 0
+    while r_idx < r_len {
+        let impact_tick: u64 = relays[r_idx].impact_tick
+        let key: arbiter.ledger.DedupeKey = relays[r_idx].key
+        let outcome_status: arbiter.ledger.LedgerRecordOutcome = arbiter.ledger.try_record(
+            mut state.ledger,
+            tick,
+            impact_tick,
+            key,
+        )
+        if outcome_status == arbiter.ledger.LedgerRecordOutcome.Inserted {
+            match find_first_active_entity_index(state) {
+                Option.Some(eidx) => {
+                    let target_core: EntityCore = state.entities[eidx].core
+                    let ctx: TickContext = make_tick_context(state, target_core.time_scale)
+                    let cb: fn(TickContext, EntityCore, Vec<u8>, Vec<u8>, u64) -> ActionOutcome =
+                        plugin.resolve_internal_relay
+                    let act_out: ActionOutcome = cb(
+                        ctx,
+                        target_core,
+                        clone_bytes(state.entities[eidx].game_ext),
+                        clone_bytes(relays[r_idx].payload),
+                        recorded_rng,
+                    )
+                    apply_action_outcome(mut state, move act_out, mut outgoing_relays)
+                    applied_relay_count = applied_relay_count + 1
+                }
+                Option.None => {}
+            }
+        } else {
+            suppressed_relay_count = suppressed_relay_count + 1
+        }
+        r_idx = r_idx + 1
+    }
+
+    // Step 5a: Drain movement proposals (stale BEFORE fresh, ascending EntityId).
+    let stale: Vec<PendingMovement> = state.stale_movements
+    let fresh: Vec<PendingMovement> = state.external_movements
+    state.stale_movements = Vec.new()
+    state.external_movements = Vec.new()
+    let ordered_moves: Vec<PendingMovement> = drain_movements_ordered(stale, fresh)
+    let m_len: u64 = ordered_moves.len() as u64
+    let m_idx: u64 = 0
+    while m_idx < m_len {
+        let mv: PendingMovement = ordered_moves[m_idx]
+        match find_entity_index(state, mv.actor_id) {
+            Option.Some(eidx) => {
+                state.entities[eidx].core.pos_x = mv.x
+                state.entities[eidx].core.last_movement_tick = tick
+            }
+            Option.None => {}
+        }
+        m_idx = m_idx + 1
+    }
+
+    // Step 5b: Drain discrete game intents in ascending `(entity_id, client_seq)` order (`DET-02`).
+    let intents: Vec<PendingGameIntent> = state.external_intents
+    state.external_intents = Vec.new()
+    sort_intents_ascending(mut intents)
+    let i_len: u64 = intents.len() as u64
+    let i_idx: u64 = 0
+    while i_idx < i_len {
+        let intent_entity: u64 = intents[i_idx].entity_id
+        let intent_epoch: u32 = intents[i_idx].data_epoch
+        let intent_id: u16 = intents[i_idx].intent_id
+        if intent_epoch == state.data_epoch {
+            match find_entity_index(state, intent_entity) {
+                Option.Some(eidx) => {
+                    let actor_core: EntityCore = state.entities[eidx].core
+                    let ctx: TickContext = make_tick_context(state, actor_core.time_scale)
+                    let cb: fn(TickContext, EntityCore, Vec<u8>, u16, Vec<u8>, u64) -> ActionOutcome =
+                        plugin.resolve_game_action
+                    let act_out: ActionOutcome = cb(
+                        ctx,
+                        actor_core,
+                        clone_bytes(state.entities[eidx].game_ext),
+                        intent_id,
+                        clone_bytes(intents[i_idx].payload),
+                        recorded_rng,
+                    )
+                    apply_action_outcome(mut state, move act_out, mut outgoing_relays)
+                    applied_intent_count = applied_intent_count + 1
+                }
+                Option.None => {}
+            }
+        }
+        i_idx = i_idx + 1
+    }
+
+    // Step 7: Pure dilated kinematics integration in ascending EntityId order (`DET-02`).
+    let e_len: u64 = state.entities.len() as u64
+    let e_idx: u64 = 0
+    while e_idx < e_len {
+        let core: EntityCore = state.entities[e_idx].core
+        if core.is_active {
+            let eff: i64 = q32_mul_floor_sat(state.dilation_factor, core.time_scale)
+            let dx: i64 = q32_mul_floor_sat(core.vel_x, eff)
+            let dy: i64 = q32_mul_floor_sat(core.vel_y, eff)
+            state.entities[e_idx].core.pos_x = i64_add_sat(core.pos_x, dx)
+            state.entities[e_idx].core.pos_y = i64_add_sat(core.pos_y, dy)
+        }
+        e_idx = e_idx + 1
+    }
+
+    let digest: u64 = compute_state_digest(state)
+    TickOutputs {
+        tick: tick,
+        dilation_factor: state.dilation_factor,
+        applied_movements: ordered_moves,
+        applied_relay_count: applied_relay_count,
+        suppressed_relay_count: suppressed_relay_count,
+        applied_intent_count: applied_intent_count,
+        outgoing_relays: outgoing_relays,
+        state_digest: digest,
+    }
+}
+
+/// Deterministic multi-tick replay driver (`DET-03`, `ADR-0006` §2.4).
+pub fn replay_ticks(
+    mut state: ArbiterState,
+    plugin: GamePlugin,
+    frames: Vec<TickInputFrame>,
+) -> Vec<TickOutputs> {
+    let outputs: Vec<TickOutputs> = Vec.new()
+    let n: u64 = frames.len() as u64
+    let i: u64 = 0
+    while i < n {
+        state.stale_movements = clone_movements(frames[i].stale_movements)
+        state.external_movements = clone_movements(frames[i].external_movements)
+        state.internal_relays = clone_relays(frames[i].internal_relays)
+        state.external_intents = clone_intents(frames[i].external_intents)
+        let tick_out: TickOutputs = arbiter_tick(mut state, plugin, frames[i].recorded_rng)
+        outputs.push(tick_out)
+        i = i + 1
+    }
+    outputs
+}

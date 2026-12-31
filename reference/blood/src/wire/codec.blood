@@ -1,0 +1,615 @@
+// Canonical Little-Endian binary wire codec (`spec/schemas/META.md`, `ADR-0004`).
+// Pure zero-effect implementation (`NO-IO-01`): zero `IO`/`Net`/`Fs`/`Clock`/`Random`
+// effects, explicit `fails { WireError }` signatures, and ZERO `requires`/`ensures`
+// runtime traps (`reference/blood/PROFILE.md` §5).
+// No `f32`/`f64` or `usize`/`isize` types (`DET-01`, `META.md` §2).
+
+pub let WIRE_PROTOCOL_VERSION: u16 = 1
+pub let ENVELOPE_HEADER_LEN: u64 = 8
+pub let MAX_CLIENT_WS_FRAME_BYTES: u32 = 65536
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WireError {
+    MalformedFrame,
+    UnsupportedVersion { version: u16 },
+    UnknownMessageType { msg_type: u16 },
+}
+
+// Signed Q32.32 fixed-point raw bits (`1.0 == 4294967296`, `ADR-0001`).
+@derive(Copy, std.Eq, std.Show)
+pub struct SimFixed {
+    pub raw: i64,
+}
+
+// Generational index: [32-bit index | 32-bit generation] (`primitives.yaml`).
+@derive(Copy, std.Eq, std.Show)
+pub struct EntityId {
+    pub raw: u64,
+}
+
+// RFC 4122 big-endian 16-byte UUID (`ADR-0004`).
+@derive(Copy, std.Eq, std.Show)
+pub struct UuidBytes {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Vec2F {
+    pub x: SimFixed,
+    pub y: SimFixed,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct DilationConfig {
+    pub safe_entity_threshold: u32,
+    pub critical_entity_threshold: u32,
+    pub minimum_dilation_factor: SimFixed,
+    pub curve_exponent: u8,
+    pub cross_boundary_blend_width_meters: SimFixed,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CollisionGeometry {
+    Circle {
+        radius: SimFixed,
+    },
+    Cone {
+        radius: SimFixed,
+        angle_degrees: SimFixed,
+        direction: Vec2F,
+    },
+    Box {
+        width: SimFixed,
+        length: SimFixed,
+        rotation: SimFixed,
+    },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum GhostMovementClass {
+    Normal,
+    HighSpeed,
+    Teleport,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct GhostUpdate {
+    pub entity_id: EntityId,
+    pub source_arbiter_id: u32,
+    pub source_tick: u64,
+    pub position: Vec2F,
+    pub velocity: Vec2F,
+    pub movement_class: GhostMovementClass,
+    pub is_keyframe: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct EnvelopeFrame {
+    pub wire_version: u16,
+    pub msg_type: u16,
+    pub payload: Vec<u8>,
+}
+
+pub struct Encoder {
+    pub buf: Vec<u8>,
+}
+
+pub fn encoder_new() -> Encoder {
+    Encoder { buf: Vec.new() }
+}
+
+pub fn encoder_into_bytes(move enc: Encoder) -> Vec<u8> {
+    enc.buf
+}
+
+pub fn encode_u8(mut enc: Encoder, v: u8) {
+    enc.buf.push(v)
+}
+
+pub fn encode_u16(mut enc: Encoder, v: u16) {
+    enc.buf.push((v & 0xFF) as u8)
+    enc.buf.push(((v >> 8) & 0xFF) as u8)
+}
+
+pub fn encode_u32(mut enc: Encoder, v: u32) {
+    enc.buf.push((v & 0xFF) as u8)
+    enc.buf.push(((v >> 8) & 0xFF) as u8)
+    enc.buf.push(((v >> 16) & 0xFF) as u8)
+    enc.buf.push(((v >> 24) & 0xFF) as u8)
+}
+
+pub fn encode_u64(mut enc: Encoder, v: u64) {
+    enc.buf.push((v & 0xFF) as u8)
+    enc.buf.push(((v >> 8) & 0xFF) as u8)
+    enc.buf.push(((v >> 16) & 0xFF) as u8)
+    enc.buf.push(((v >> 24) & 0xFF) as u8)
+    enc.buf.push(((v >> 32) & 0xFF) as u8)
+    enc.buf.push(((v >> 40) & 0xFF) as u8)
+    enc.buf.push(((v >> 48) & 0xFF) as u8)
+    enc.buf.push(((v >> 56) & 0xFF) as u8)
+}
+
+pub fn encode_i32(mut enc: Encoder, v: i32) {
+    // Two's-complement bit-preserving conversion to u32 before LE serialization.
+    let bits: u32 = i32_to_u32_bits(v)
+    encode_u32(mut enc, bits)
+}
+
+pub fn encode_i64(mut enc: Encoder, v: i64) {
+    // Two's-complement bit-preserving conversion to u64 before LE serialization.
+    let bits: u64 = i64_to_u64_bits(v)
+    encode_u64(mut enc, bits)
+}
+
+pub fn encode_bool(mut enc: Encoder, v: bool) {
+    if v {
+        enc.buf.push(0x01)
+    } else {
+        enc.buf.push(0x00)
+    }
+}
+
+pub fn encode_uuid(mut enc: Encoder, id: UuidBytes) {
+    // RFC 4122 big-endian network byte order (16 raw bytes, no length prefix).
+    encode_be_u64(mut enc, id.hi)
+    encode_be_u64(mut enc, id.lo)
+}
+
+pub fn encode_raw_bytes(mut enc: Encoder, data: Vec<u8>) {
+    let n: u64 = data.len() as u64
+    let i: u64 = 0
+    while i < n {
+        enc.buf.push(data[i])
+        i = i + 1
+    }
+}
+
+pub fn encode_bytes(mut enc: Encoder, data: Vec<u8>, max_len: u32) fails { WireError } {
+    let len_u64: u64 = data.len() as u64
+    if len_u64 > (max_len as u64) {
+        fail WireError.MalformedFrame
+    }
+    encode_u32(mut enc, len_u64 as u32)
+    encode_raw_bytes(mut enc, data)
+}
+
+pub fn encode_option_tag(mut enc: Encoder, is_some: bool) {
+    if is_some {
+        enc.buf.push(0x01)
+    } else {
+        enc.buf.push(0x00)
+    }
+}
+
+pub fn encode_vec2f(mut enc: Encoder, v: Vec2F) {
+    encode_i64(mut enc, v.x.raw)
+    encode_i64(mut enc, v.y.raw)
+}
+
+pub fn encode_dilation_config(mut enc: Encoder, cfg: DilationConfig) {
+    encode_u32(mut enc, cfg.safe_entity_threshold)
+    encode_u32(mut enc, cfg.critical_entity_threshold)
+    encode_i64(mut enc, cfg.minimum_dilation_factor.raw)
+    encode_u8(mut enc, cfg.curve_exponent)
+    encode_i64(mut enc, cfg.cross_boundary_blend_width_meters.raw)
+}
+
+pub fn encode_collision_geometry(mut enc: Encoder, g: CollisionGeometry) {
+    match g {
+        CollisionGeometry.Circle { radius } => {
+            encode_u8(mut enc, 0)
+            encode_i64(mut enc, radius.raw)
+        }
+        CollisionGeometry.Cone { radius, angle_degrees, direction } => {
+            encode_u8(mut enc, 1)
+            encode_i64(mut enc, radius.raw)
+            encode_i64(mut enc, angle_degrees.raw)
+            encode_vec2f(mut enc, direction)
+        }
+        CollisionGeometry.Box { width, length, rotation } => {
+            encode_u8(mut enc, 2)
+            encode_i64(mut enc, width.raw)
+            encode_i64(mut enc, length.raw)
+            encode_i64(mut enc, rotation.raw)
+        }
+    }
+}
+
+pub fn encode_ghost_movement_class(mut enc: Encoder, mc: GhostMovementClass) {
+    match mc {
+        GhostMovementClass.Normal => encode_u8(mut enc, 0),
+        GhostMovementClass.HighSpeed => encode_u8(mut enc, 1),
+        GhostMovementClass.Teleport => encode_u8(mut enc, 2),
+    }
+}
+
+pub fn encode_ghost_update(mut enc: Encoder, g: GhostUpdate) {
+    encode_u64(mut enc, g.entity_id.raw)
+    encode_u32(mut enc, g.source_arbiter_id)
+    encode_u64(mut enc, g.source_tick)
+    encode_vec2f(mut enc, g.position)
+    encode_vec2f(mut enc, g.velocity)
+    encode_ghost_movement_class(mut enc, g.movement_class)
+    encode_bool(mut enc, g.is_keyframe)
+}
+
+// --- Strict Bounds-Checked Little-Endian Decoder (`fails { WireError }`) ---
+
+pub struct Decoder {
+    pub data: Vec<u8>,
+    pub pos: u64,
+}
+
+pub fn decoder_new(data: Vec<u8>) -> Decoder {
+    let copied: Vec<u8> = Vec.new()
+    let n: u64 = data.len() as u64
+    let i: u64 = 0
+    while i < n {
+        copied.push(data[i])
+        i = i + 1
+    }
+    Decoder { data: copied, pos: 0 }
+}
+
+pub fn decoder_remaining_len(dec: Decoder) -> u64 {
+    let total: u64 = dec.data.len() as u64
+    if total >= dec.pos {
+        total - dec.pos
+    } else {
+        0
+    }
+}
+
+pub fn decoder_finish(dec: Decoder) fails { WireError } {
+    if dec.pos != (dec.data.len() as u64) {
+        fail WireError.MalformedFrame
+    }
+}
+
+pub fn decode_raw_bytes(mut dec: Decoder, len: u64) -> Vec<u8> fails { WireError } {
+    let total: u64 = dec.data.len() as u64
+    if len > total || dec.pos > total - len {
+        fail WireError.MalformedFrame
+    }
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < len {
+        out.push(dec.data[dec.pos + i])
+        i = i + 1
+    }
+    dec.pos = dec.pos + len
+    out
+}
+
+pub fn decode_u8(mut dec: Decoder) -> u8 fails { WireError } {
+    let total: u64 = dec.data.len() as u64
+    if dec.pos >= total {
+        fail WireError.MalformedFrame
+    }
+    let b: u8 = dec.data[dec.pos]
+    dec.pos = dec.pos + 1
+    b
+}
+
+pub fn decode_u16(mut dec: Decoder) -> u16 fails { WireError } {
+    let b0: u16 = decode_u8(mut dec)? as u16
+    let b1: u16 = decode_u8(mut dec)? as u16
+    b0 | (b1 << 8)
+}
+
+pub fn decode_u32(mut dec: Decoder) -> u32 fails { WireError } {
+    let b0: u32 = decode_u8(mut dec)? as u32
+    let b1: u32 = decode_u8(mut dec)? as u32
+    let b2: u32 = decode_u8(mut dec)? as u32
+    let b3: u32 = decode_u8(mut dec)? as u32
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn decode_u64(mut dec: Decoder) -> u64 fails { WireError } {
+    let lo: u64 = decode_u32(mut dec)? as u64
+    let hi: u64 = decode_u32(mut dec)? as u64
+    lo | (hi << 32)
+}
+
+pub fn decode_i32(mut dec: Decoder) -> i32 fails { WireError } {
+    let bits: u32 = decode_u32(mut dec)?
+    u32_bits_to_i32(bits)
+}
+
+pub fn decode_i64(mut dec: Decoder) -> i64 fails { WireError } {
+    let bits: u64 = decode_u64(mut dec)?
+    u64_bits_to_i64(bits)
+}
+
+pub fn decode_bool(mut dec: Decoder) -> bool fails { WireError } {
+    let b: u8 = decode_u8(mut dec)?
+    if b == 0x00 {
+        false
+    } else if b == 0x01 {
+        true
+    } else {
+        fail WireError.MalformedFrame
+    }
+}
+
+pub fn decode_option_tag(mut dec: Decoder) -> bool fails { WireError } {
+    let tag: u8 = decode_u8(mut dec)?
+    if tag == 0x00 {
+        false
+    } else if tag == 0x01 {
+        true
+    } else {
+        fail WireError.MalformedFrame
+    }
+}
+
+pub fn decode_uuid(mut dec: Decoder) -> UuidBytes fails { WireError } {
+    let hi: u64 = decode_be_u64(mut dec)?
+    let lo: u64 = decode_be_u64(mut dec)?
+    UuidBytes { hi: hi, lo: lo }
+}
+
+pub fn decode_bytes(mut dec: Decoder, max_len: u32) -> Vec<u8> fails { WireError } {
+    let len: u32 = decode_u32(mut dec)?
+    if len > max_len {
+        fail WireError.MalformedFrame
+    }
+    decode_raw_bytes(mut dec, len as u64)?
+}
+
+pub fn decode_vec2f(mut dec: Decoder) -> Vec2F fails { WireError } {
+    let rx: i64 = decode_i64(mut dec)?
+    let ry: i64 = decode_i64(mut dec)?
+    Vec2F {
+        x: SimFixed { raw: rx },
+        y: SimFixed { raw: ry },
+    }
+}
+
+pub fn decode_dilation_config(mut dec: Decoder) -> DilationConfig fails { WireError } {
+    let safe_t: u32 = decode_u32(mut dec)?
+    let crit_t: u32 = decode_u32(mut dec)?
+    let min_dil: i64 = decode_i64(mut dec)?
+    let exp: u8 = decode_u8(mut dec)?
+    let blend: i64 = decode_i64(mut dec)?
+    DilationConfig {
+        safe_entity_threshold: safe_t,
+        critical_entity_threshold: crit_t,
+        minimum_dilation_factor: SimFixed { raw: min_dil },
+        curve_exponent: exp,
+        cross_boundary_blend_width_meters: SimFixed { raw: blend },
+    }
+}
+
+pub fn decode_collision_geometry(mut dec: Decoder) -> CollisionGeometry fails { WireError } {
+    let tag: u8 = decode_u8(mut dec)?
+    if tag == 0 {
+        let r: i64 = decode_i64(mut dec)?
+        CollisionGeometry.Circle {
+            radius: SimFixed { raw: r },
+        }
+    } else if tag == 1 {
+        let r: i64 = decode_i64(mut dec)?
+        let ang: i64 = decode_i64(mut dec)?
+        let dir: Vec2F = decode_vec2f(mut dec)?
+        CollisionGeometry.Cone {
+            radius: SimFixed { raw: r },
+            angle_degrees: SimFixed { raw: ang },
+            direction: dir,
+        }
+    } else if tag == 2 {
+        let w: i64 = decode_i64(mut dec)?
+        let l: i64 = decode_i64(mut dec)?
+        let rot: i64 = decode_i64(mut dec)?
+        CollisionGeometry.Box {
+            width: SimFixed { raw: w },
+            length: SimFixed { raw: l },
+            rotation: SimFixed { raw: rot },
+        }
+    } else {
+        fail WireError.MalformedFrame
+    }
+}
+
+pub fn decode_ghost_movement_class(mut dec: Decoder) -> GhostMovementClass fails { WireError } {
+    let tag: u8 = decode_u8(mut dec)?
+    if tag == 0 {
+        GhostMovementClass.Normal
+    } else if tag == 1 {
+        GhostMovementClass.HighSpeed
+    } else if tag == 2 {
+        GhostMovementClass.Teleport
+    } else {
+        fail WireError.MalformedFrame
+    }
+}
+
+pub fn decode_ghost_update(mut dec: Decoder) -> GhostUpdate fails { WireError } {
+    let eid: u64 = decode_u64(mut dec)?
+    let arbiter: u32 = decode_u32(mut dec)?
+    let tick: u64 = decode_u64(mut dec)?
+    let pos: Vec2F = decode_vec2f(mut dec)?
+    let vel: Vec2F = decode_vec2f(mut dec)?
+    let mc: GhostMovementClass = decode_ghost_movement_class(mut dec)?
+    let kf: bool = decode_bool(mut dec)?
+    GhostUpdate {
+        entity_id: EntityId { raw: eid },
+        source_arbiter_id: arbiter,
+        source_tick: tick,
+        position: pos,
+        velocity: vel,
+        movement_class: mc,
+        is_keyframe: kf,
+    }
+}
+
+// --- Strict Top-Level Encode/Decode Helpers ---
+
+pub fn encode_vec2f_bytes(v: Vec2F) -> Vec<u8> {
+    let enc = encoder_new()
+    encode_vec2f(mut enc, v)
+    encoder_into_bytes(move enc)
+}
+
+pub fn decode_vec2f_strict(data: Vec<u8>) -> Vec2F fails { WireError } {
+    let dec = decoder_new(data)
+    let v: Vec2F = decode_vec2f(mut dec)?
+    decoder_finish(dec)?
+    v
+}
+
+pub fn encode_dilation_config_bytes(cfg: DilationConfig) -> Vec<u8> {
+    let enc = encoder_new()
+    encode_dilation_config(mut enc, cfg)
+    encoder_into_bytes(move enc)
+}
+
+pub fn decode_dilation_config_strict(data: Vec<u8>) -> DilationConfig fails { WireError } {
+    let dec = decoder_new(data)
+    let cfg: DilationConfig = decode_dilation_config(mut dec)?
+    decoder_finish(dec)?
+    cfg
+}
+
+pub fn encode_collision_geometry_bytes(g: CollisionGeometry) -> Vec<u8> {
+    let enc = encoder_new()
+    encode_collision_geometry(mut enc, g)
+    encoder_into_bytes(move enc)
+}
+
+pub fn decode_collision_geometry_strict(data: Vec<u8>) -> CollisionGeometry fails { WireError } {
+    let dec = decoder_new(data)
+    let g: CollisionGeometry = decode_collision_geometry(mut dec)?
+    decoder_finish(dec)?
+    g
+}
+
+pub fn encode_ghost_update_bytes(g: GhostUpdate) -> Vec<u8> {
+    let enc = encoder_new()
+    encode_ghost_update(mut enc, g)
+    encoder_into_bytes(move enc)
+}
+
+pub fn decode_ghost_update_strict(data: Vec<u8>) -> GhostUpdate fails { WireError } {
+    let dec = decoder_new(data)
+    let g: GhostUpdate = decode_ghost_update(mut dec)?
+    decoder_finish(dec)?
+    g
+}
+
+// --- Top-Level Canonical Envelope (`ADR-0004` §2.3) ---
+// Layout: [wire_version: u16 LE][msg_type: u16 LE][payload_len: u32 LE][payload_bytes]
+
+pub fn wrap_envelope(wire_version: u16, msg_type: u16, payload: Vec<u8>) -> Vec<u8> {
+    let enc = encoder_new()
+    encode_u16(mut enc, wire_version)
+    encode_u16(mut enc, msg_type)
+    let len_u32: u32 = payload.len() as u32
+    encode_u32(mut enc, len_u32)
+    encode_raw_bytes(mut enc, payload)
+    encoder_into_bytes(move enc)
+}
+
+pub fn unwrap_envelope(frame: Vec<u8>, expected_wire_version: u16) -> EnvelopeFrame fails { WireError } {
+    let dec = decoder_new(frame)
+    let wire_version: u16 = decode_u16(mut dec)?
+    if wire_version != expected_wire_version {
+        fail WireError.UnsupportedVersion { version: wire_version }
+    }
+    let msg_type: u16 = decode_u16(mut dec)?
+    let payload_len: u32 = decode_u32(mut dec)?
+    let payload: Vec<u8> = decode_raw_bytes(mut dec, payload_len as u64)?
+    decoder_finish(dec)?
+    EnvelopeFrame {
+        wire_version: wire_version,
+        msg_type: msg_type,
+        payload: payload,
+    }
+}
+
+pub fn unwrap_envelope_checked(
+    frame: Vec<u8>,
+    expected_wire_version: u16,
+    allowed_msg_types: Vec<u16>,
+) -> EnvelopeFrame fails { WireError } {
+    let env: EnvelopeFrame = unwrap_envelope(frame, expected_wire_version)?
+    let found: bool = false
+    let n: u64 = allowed_msg_types.len() as u64
+    let i: u64 = 0
+    while i < n {
+        if allowed_msg_types[i] == env.msg_type {
+            found = true
+        }
+        i = i + 1
+    }
+    if !found {
+        fail WireError.UnknownMessageType { msg_type: env.msg_type }
+    }
+    env
+}
+
+// --- Explicit Trap-Free Bit-Conversion & Big-Endian UUID Helpers ---
+
+fn encode_be_u64(mut enc: Encoder, v: u64) {
+    enc.buf.push(((v >> 56) & 0xFF) as u8)
+    enc.buf.push(((v >> 48) & 0xFF) as u8)
+    enc.buf.push(((v >> 40) & 0xFF) as u8)
+    enc.buf.push(((v >> 32) & 0xFF) as u8)
+    enc.buf.push(((v >> 24) & 0xFF) as u8)
+    enc.buf.push(((v >> 16) & 0xFF) as u8)
+    enc.buf.push(((v >> 8) & 0xFF) as u8)
+    enc.buf.push((v & 0xFF) as u8)
+}
+
+fn decode_be_u64(mut dec: Decoder) -> u64 fails { WireError } {
+    let b0: u64 = decode_u8(mut dec)? as u64
+    let b1: u64 = decode_u8(mut dec)? as u64
+    let b2: u64 = decode_u8(mut dec)? as u64
+    let b3: u64 = decode_u8(mut dec)? as u64
+    let b4: u64 = decode_u8(mut dec)? as u64
+    let b5: u64 = decode_u8(mut dec)? as u64
+    let b6: u64 = decode_u8(mut dec)? as u64
+    let b7: u64 = decode_u8(mut dec)? as u64
+    (b0 << 56) | (b1 << 48) | (b2 << 40) | (b3 << 32) | (b4 << 24) | (b5 << 16) | (b6 << 8) | b7
+}
+
+fn i32_to_u32_bits(v: i32) -> u32 {
+    if v >= 0 {
+        v as u32
+    } else {
+        // v in [-2^31, -1]: avoid trapping on -i32::MIN by offsetting with 2^31.
+        let shifted: i64 = (v as i64) + 2147483648
+        (shifted as u32) | 0x8000_0000
+    }
+}
+
+fn u32_bits_to_i32(bits: u32) -> i32 {
+    if (bits & 0x8000_0000) == 0 {
+        bits as i32
+    } else {
+        let low: i64 = (bits & 0x7FFF_FFFF) as i64
+        (low - 2147483648) as i32
+    }
+}
+
+fn i64_to_u64_bits(v: i64) -> u64 {
+    if v >= 0 {
+        v as u64
+    } else {
+        // Offset by 2^63 using unsigned arithmetic so i64::MIN never traps.
+        // Note: v + 2^62 + 2^62 stays within [0, 2^63 - 1] for all v < 0.
+        let mag_from_min: u64 = ((v + 4611686018427387904) + 4611686018427387904) as u64
+        mag_from_min | 0x8000_0000_0000_0000
+    }
+}
+
+fn u64_bits_to_i64(bits: u64) -> i64 {
+    if (bits & 0x8000_0000_0000_0000) == 0 {
+        bits as i64
+    } else {
+        let low: i64 = (bits & 0x7FFF_FFFF_FFFF_FFFF) as i64
+        // low - 2^63 split into two halves to avoid overflow.
+        (low - 4611686018427387904) - 4611686018427387904
+    }
+}

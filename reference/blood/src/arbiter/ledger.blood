@@ -1,0 +1,286 @@
+// Bounded Event Idempotency Ledger (`spec/engine/spatial-arbiter/idempotency-ledger.md`).
+// Pure zero-effect implementation (`NO-IO-01`, `DET-02`, `DET-03`, `MEM-01`, `MEM-02`):
+// - Empty `needs` (no IO/Net/Fs/Clock/Random effects)
+// - `horizon = 60` (`MAX_EVENT_AGE_TICKS`), bounded `bucket_capacity`
+// - Duplicate check ALWAYS precedes capacity & `saturated_fail_closed` checks
+// - Combined Scenarios H + T merge-union preserves `saturated_fail_closed` latch
+// - Explicit bounds checks; ZERO `requires`/`ensures` runtime traps (`PROFILE.md` §5).
+
+pub let MAX_EVENT_AGE_TICKS: u64 = 60
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LedgerRecordOutcome {
+    Inserted,
+    Duplicate,
+    Overflow,
+    Expired,
+}
+
+// 16-byte RFC 4122 big-endian UUID (`hi`, `lo`) for deterministic lexicographic ordering (`DET-02`).
+@derive(Copy, std.Eq, std.Show)
+pub struct UuidKey {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+// Deduplication key `(impact_id, target_id)` (`idempotency-ledger.md` §1).
+@derive(Copy, std.Eq, std.Show)
+pub struct DedupeKey {
+    pub impact_id: UuidKey,
+    pub target_id: u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct MergeReport {
+    pub imported: u32,
+    pub duplicates: u32,
+    pub overflows: u32,
+    pub saturated: bool,
+}
+
+pub struct LedgerBucket {
+    pub entries: Vec<DedupeKey>,
+    pub saturated_fail_closed: bool,
+}
+
+pub struct EventIdempotencyLedger {
+    pub horizon: u64,
+    pub bucket_capacity: u32,
+    pub buckets: Vec<LedgerBucket>,
+    pub overflow_drop_count: u64,
+    pub merge_overflow_drop_count: u64,
+}
+
+pub fn uuid_key(hi: u64, lo: u64) -> UuidKey {
+    UuidKey { hi: hi, lo: lo }
+}
+
+pub fn dedupe_key(hi: u64, lo: u64, target_id: u64) -> DedupeKey {
+    DedupeKey {
+        impact_id: UuidKey { hi: hi, lo: lo },
+        target_id: target_id,
+    }
+}
+
+pub fn dedupe_key_lt(a: DedupeKey, b: DedupeKey) -> bool {
+    if a.impact_id.hi != b.impact_id.hi {
+        a.impact_id.hi < b.impact_id.hi
+    } else if a.impact_id.lo != b.impact_id.lo {
+        a.impact_id.lo < b.impact_id.lo
+    } else {
+        a.target_id < b.target_id
+    }
+}
+
+pub fn u64_sub_sat(a: u64, b: u64) -> u64 {
+    if a >= b {
+        a - b
+    } else {
+        0
+    }
+}
+
+fn u64_add_sat(a: u64, b: u64) -> u64 {
+    let max_u64: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    if a > max_u64 - b {
+        max_u64
+    } else {
+        a + b
+    }
+}
+
+fn bucket_new() -> LedgerBucket {
+    LedgerBucket {
+        entries: Vec.new(),
+        saturated_fail_closed: false,
+    }
+}
+
+fn bucket_clear(mut b: LedgerBucket) {
+    b.entries = Vec.new()
+    b.saturated_fail_closed = false
+}
+
+fn bucket_contains(b: LedgerBucket, key: DedupeKey) -> bool {
+    let n: u64 = b.entries.len() as u64
+    let i: u64 = 0
+    while i < n {
+        if b.entries[i] == key {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+// Inserts `key` maintaining strictly ascending order (`DET-02`).
+fn bucket_insert_sorted(mut b: LedgerBucket, key: DedupeKey) {
+    b.entries.push(key)
+    let n: u64 = b.entries.len() as u64
+    if n <= 1 {
+        return
+    }
+    let idx: u64 = n - 1
+    while idx > 0 && dedupe_key_lt(b.entries[idx], b.entries[idx - 1]) {
+        let tmp: DedupeKey = b.entries[idx - 1]
+        b.entries[idx - 1] = b.entries[idx]
+        b.entries[idx] = tmp
+        idx = idx - 1
+    }
+}
+
+// Core bucket insertion rule (`idempotency-ledger.md` §3.3):
+// 1. Check Duplicate FIRST (even when at capacity or saturated).
+// 2. Fail closed if already saturated or at capacity.
+// 3. Record unseen key.
+pub fn bucket_try_insert(
+    mut b: LedgerBucket,
+    key: DedupeKey,
+    capacity: u32,
+) -> LedgerRecordOutcome {
+    if bucket_contains(b, key) {
+        return LedgerRecordOutcome.Duplicate
+    }
+    if b.saturated_fail_closed || (b.entries.len() as u64) >= (capacity as u64) {
+        b.saturated_fail_closed = true
+        return LedgerRecordOutcome.Overflow
+    }
+    bucket_insert_sorted(mut b, key)
+    LedgerRecordOutcome.Inserted
+}
+
+/// Constructs a bounded ring-buffer ledger. If `horizon == 0`, clamps safely to `1`.
+pub fn ledger_new(horizon: u64, bucket_capacity: u32) -> EventIdempotencyLedger {
+    let safe_horizon: u64 = if horizon == 0 { 1 } else { horizon }
+    let buckets: Vec<LedgerBucket> = Vec.new()
+    let i: u64 = 0
+    while i < safe_horizon {
+        buckets.push(bucket_new())
+        i = i + 1
+    }
+    EventIdempotencyLedger {
+        horizon: safe_horizon,
+        bucket_capacity: bucket_capacity,
+        buckets: buckets,
+        overflow_drop_count: 0,
+        merge_overflow_drop_count: 0,
+    }
+}
+
+/// Tick Step 0: rotates and clears the ring slot expiring at `current_tick` (`idempotency-ledger.md` §3.2).
+pub fn on_tick_start(mut ledger: EventIdempotencyLedger, current_tick: u64) {
+    let slot: u64 = current_tick % ledger.horizon
+    bucket_clear(mut ledger.buckets[slot])
+}
+
+/// Live event deduplication (`idempotency-ledger.md` §3.4).
+pub fn try_record(
+    mut ledger: EventIdempotencyLedger,
+    current_tick: u64,
+    impact_tick: u64,
+    key: DedupeKey,
+) -> LedgerRecordOutcome {
+    if current_tick >= impact_tick && (current_tick - impact_tick) >= ledger.horizon {
+        return LedgerRecordOutcome.Expired
+    }
+    let slot: u64 = impact_tick % ledger.horizon
+    let res: LedgerRecordOutcome = bucket_try_insert(
+        mut ledger.buckets[slot],
+        key,
+        ledger.bucket_capacity,
+    )
+    if res == LedgerRecordOutcome.Overflow {
+        ledger.overflow_drop_count = u64_add_sat(ledger.overflow_drop_count, 1)
+    }
+    res
+}
+
+/// Deterministic ascending sort of snapshot keys before merge-union (`DET-02`).
+fn sort_keys_ascending(entries: Vec<DedupeKey>) -> Vec<DedupeKey> {
+    let sorted: Vec<DedupeKey> = Vec.new()
+    let n: u64 = entries.len() as u64
+    let i: u64 = 0
+    while i < n {
+        sorted.push(entries[i])
+        i = i + 1
+    }
+    let idx: u64 = 1
+    while idx < n {
+        let cur: u64 = idx
+        while cur > 0 && dedupe_key_lt(sorted[cur], sorted[cur - 1]) {
+            let tmp: DedupeKey = sorted[cur - 1]
+            sorted[cur - 1] = sorted[cur]
+            sorted[cur] = tmp
+            cur = cur - 1
+        }
+        idx = idx + 1
+    }
+    sorted
+}
+
+/// Merge-union of a sibling Arbiter bucket snapshot (`idempotency-ledger.md` §4, Scenarios H + T).
+/// Latches `saturated_fail_closed = true` if either `source_saturated` is true or any
+/// imported key overflows capacity, preventing replay of dropped keys from succeeding later.
+pub fn merge_bucket_snapshot(
+    mut ledger: EventIdempotencyLedger,
+    current_tick: u64,
+    bucket_tick: u64,
+    entries: Vec<DedupeKey>,
+    source_saturated: bool,
+) -> MergeReport {
+    if current_tick >= bucket_tick && (current_tick - bucket_tick) >= ledger.horizon {
+        return MergeReport {
+            imported: 0,
+            duplicates: 0,
+            overflows: 0,
+            saturated: false,
+        }
+    }
+
+    let sorted: Vec<DedupeKey> = sort_keys_ascending(entries)
+    let slot: u64 = bucket_tick % ledger.horizon
+    let imported: u32 = 0
+    let duplicates: u32 = 0
+    let overflows: u32 = 0
+
+    let n: u64 = sorted.len() as u64
+    let i: u64 = 0
+    while i < n {
+        let res: LedgerRecordOutcome = bucket_try_insert(
+            mut ledger.buckets[slot],
+            sorted[i],
+            ledger.bucket_capacity,
+        )
+        if res == LedgerRecordOutcome.Inserted {
+            imported = imported + 1
+        } else if res == LedgerRecordOutcome.Duplicate {
+            duplicates = duplicates + 1
+        } else if res == LedgerRecordOutcome.Overflow {
+            overflows = overflows + 1
+            ledger.merge_overflow_drop_count = u64_add_sat(ledger.merge_overflow_drop_count, 1)
+        }
+        i = i + 1
+    }
+
+    if source_saturated {
+        ledger.buckets[slot].saturated_fail_closed = true
+    }
+
+    MergeReport {
+        imported: imported,
+        duplicates: duplicates,
+        overflows: overflows,
+        saturated: ledger.buckets[slot].saturated_fail_closed,
+    }
+}
+
+pub fn contains_in_horizon(ledger: EventIdempotencyLedger, key: DedupeKey) -> bool {
+    let i: u64 = 0
+    while i < ledger.horizon {
+        if bucket_contains(ledger.buckets[i], key) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}

@@ -1,0 +1,111 @@
+namespace sma.core.dilation
+
+// Pure zero-effect Kinematic Dilation (KiDi) matching
+// spec/engine/spatial-arbiter/kinematic-dilation.md and conformance/vectors/dilation_curve.json.
+//
+// Invariants:
+//   - DET-01: Zero f32/f64 types.
+//   - DET-03 / NO-IO-01: Pure functions with omitted `needs` (zero IO/Clock/Random/Net).
+//   - DET-04: Never skips ticks; scales entity time only.
+
+const MIN_DILATION_DEFAULT_RAW: i64 = 858993459
+const BLEND_WIDTH_DEFAULT_RAW: i64 = 17179869184
+
+@derive(Copy, Eq)
+pub struct DilationConfig {
+    pub safe_entity_threshold: u32,
+    pub critical_entity_threshold: u32,
+    pub minimum_dilation_factor: sma.core.fixed_math.SimFixed,
+    pub curve_exponent: u8,
+    pub cross_boundary_blend_width_meters: sma.core.fixed_math.SimFixed,
+}
+
+@derive(Copy, Eq)
+pub struct BlendDilation {
+    pub alpha: sma.core.fixed_math.SimFixed,
+    pub effective: sma.core.fixed_math.SimFixed,
+}
+
+/// Canonical defaults matching `spec/schemas/engine/config.yaml`:
+/// safe=300, critical=1000, min="0.2" (858993459), exponent=2, blend_width="4.0" (17179869184).
+pub fn default_dilation_config() -> DilationConfig {
+    DilationConfig {
+        safe_entity_threshold: 300,
+        critical_entity_threshold: 1000,
+        minimum_dilation_factor: sma.core.fixed_math.SimFixed { raw: MIN_DILATION_DEFAULT_RAW },
+        curve_exponent: 2,
+        cross_boundary_blend_width_meters: sma.core.fixed_math.SimFixed { raw: BLEND_WIDTH_DEFAULT_RAW },
+    }
+}
+
+/// Recomputes zone `dilation_factor` purely from `entity_count` and `cfg`.
+/// Zero smoothing, hysteresis, or hidden temporal state (DET-03).
+pub fn recalculate_dilation(
+    entity_count: u32,
+    cfg: DilationConfig,
+) -> sma.core.fixed_math.SimFixed {
+    let one = sma.core.fixed_math.fx_from_i32(1)
+    let zero = sma.core.fixed_math.SimFixed { raw: 0 }
+
+    if entity_count <= cfg.safe_entity_threshold
+        || cfg.critical_entity_threshold <= cfg.safe_entity_threshold {
+        return one
+    }
+    if entity_count >= cfg.critical_entity_threshold {
+        return cfg.minimum_dilation_factor
+    }
+
+    // Both differences are strictly positive and <= critical_entity_threshold <= u32::MAX.
+    let diff_num: u32 = entity_count - cfg.safe_entity_threshold
+    let diff_den: u32 = cfg.critical_entity_threshold - cfg.safe_entity_threshold
+    let max_i32_u32: u32 = std.i32.MAX.to_u32()
+
+    let raw_ratio = if diff_num <= max_i32_u32 && diff_den <= max_i32_u32 {
+        let num = sma.core.fixed_math.fx_from_i32(diff_num.to_i32())
+        let den = sma.core.fixed_math.fx_from_i32(diff_den.to_i32())
+        sma.core.fixed_math.fx_div_trunc_sat(num, den)
+    } else {
+        // Exact equivalent ((diff_num << 32) / diff_den) without narrowing > i32::MAX.
+        let scaled_num = sma.core.int128.u128_shl(
+            sma.core.int128.U128 { hi: 0, lo: diff_num.to_u64() },
+            32,
+        )
+        let q = sma.core.int128.u128_div_u64(scaled_num, diff_den.to_u64())
+        sma.core.fixed_math.SimFixed { raw: q.lo.to_i64() }
+    }
+
+    let ratio = sma.core.fixed_math.fx_clamp(raw_ratio, zero, one)
+    let curve = sma.core.fixed_math.fx_pow_u8(ratio, cfg.curve_exponent)
+    let span = sma.core.fixed_math.fx_sub_sat(one, cfg.minimum_dilation_factor)
+    let factor = sma.core.fixed_math.fx_sub_sat(one, sma.core.fixed_math.fx_mul_floor_sat(curve, span))
+    sma.core.fixed_math.fx_clamp(factor, cfg.minimum_dilation_factor, one)
+}
+
+/// Computes `(alpha, effective)` dilation across a shared neighbor seam.
+/// Matches `spec/engine/spatial-arbiter/kinematic-dilation.md` §4 bit-for-bit.
+pub fn compute_blend_dilation(
+    signed_distance: sma.core.fixed_math.SimFixed,
+    source_dilation: sma.core.fixed_math.SimFixed,
+    dest_dilation: sma.core.fixed_math.SimFixed,
+    blend_width: sma.core.fixed_math.SimFixed,
+) -> BlendDilation {
+    let zero = sma.core.fixed_math.SimFixed { raw: 0 }
+    let one = sma.core.fixed_math.fx_from_i32(1)
+    let two = sma.core.fixed_math.fx_from_i32(2)
+
+    let half = sma.core.fixed_math.fx_div_trunc_sat(blend_width, two)
+    let alpha = sma.core.fixed_math.fx_clamp(
+        sma.core.fixed_math.fx_div_trunc_sat(
+            sma.core.fixed_math.fx_add_sat(signed_distance, half),
+            blend_width,
+        ),
+        zero,
+        one,
+    )
+    let delta = sma.core.fixed_math.fx_sub_sat(dest_dilation, source_dilation)
+    let effective = sma.core.fixed_math.fx_add_sat(
+        source_dilation,
+        sma.core.fixed_math.fx_mul_floor_sat(delta, alpha),
+    )
+    BlendDilation { alpha, effective }
+}
