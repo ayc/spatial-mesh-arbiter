@@ -1,6 +1,6 @@
 {
-  "schema_version": 2,
-  "game_schema_version": 2,
+  "schema_version": 3,
+  "game_schema_version": 3,
   "data_epoch": 1,
   "fixed_point_format": "q32_32_raw_i64_round_half_away_from_zero",
   "q32_32_scale": 4294967296,
@@ -18,6 +18,20 @@
     "SHADOW": 8,
     "TRUE": 99,
     "HEALING": 100
+  },
+  "target_filter_registry": {
+    "ALL": 0,
+    "ENEMY": 1,
+    "ALLY": 2,
+    "SELF": 3,
+    "ALIVE": 4,
+    "DEAD": 5,
+    "STRUCTURE": 6,
+    "PLAYER": 7,
+    "NPC": 8,
+    "BOSS": 9,
+    "UNDEAD": 10,
+    "DEMON": 11
   },
   "abilities": [
     {
@@ -584,12 +598,7 @@
       "status_effect_id": null,
       "pulse_interval_ticks": null,
       "duration_ticks": null,
-      "target_filters": [
-        {
-          "kind": "EntityTag",
-          "value": "Structure"
-        }
-      ],
+      "target_filters": [6],
       "visuals": {
         "telegraph_type": "BOX_FILL",
         "telegraph_color": "RED",
@@ -748,9 +757,30 @@
   ],
   "npc_archetypes": [
     {
+      "archetype_id": 101,
       "archetype": "LaneCreep",
       "execution_mode": "ArbiterLocal",
-      "default_npc_tier": "T1LaneCreep",
+      "npc_tier": "T1LaneCreep",
+      "base_attributes": {
+        "vigor": 8,
+        "agility": 6,
+        "endurance": 8,
+        "intellect": 2,
+        "perception": 4,
+        "willpower": 4,
+        "spirit": 2,
+        "attunement": 2,
+        "resolve": 4,
+        "fortune": 1,
+        "presence": 3,
+        "cunning": 2
+      },
+      "max_hp": 350,
+      "move_speed_q32_32": 19327352832,
+      "aggro_radius_q32_32": 51539607552,
+      "leash_radius_q32_32": 128849018880,
+      "ability_ids": [1002],
+      "orphan_ttl_ticks": 600,
       "allowed_states": [
         "Idle",
         "Patrol/March",
@@ -763,9 +793,30 @@
       "interaction_eligibility": "combat_only"
     },
     {
+      "archetype_id": 102,
       "archetype": "NeutralMonster",
       "execution_mode": "ArbiterLocal",
-      "default_npc_tier": "T1LaneCreep",
+      "npc_tier": "T1LaneCreep",
+      "base_attributes": {
+        "vigor": 12,
+        "agility": 8,
+        "endurance": 12,
+        "intellect": 4,
+        "perception": 6,
+        "willpower": 6,
+        "spirit": 4,
+        "attunement": 4,
+        "resolve": 6,
+        "fortune": 2,
+        "presence": 5,
+        "cunning": 4
+      },
+      "max_hp": 600,
+      "move_speed_q32_32": 21474836480,
+      "aggro_radius_q32_32": 64424509440,
+      "leash_radius_q32_32": 171798691840,
+      "ability_ids": [1002],
+      "orphan_ttl_ticks": 900,
       "allowed_states": [
         "Idle",
         "Patrol/March",
@@ -778,9 +829,30 @@
       "interaction_eligibility": "combat_or_flagged"
     },
     {
+      "archetype_id": 201,
       "archetype": "BossEncounter",
       "execution_mode": "AiNodeOrCommander",
-      "default_npc_tier": "T0CombatCritical",
+      "npc_tier": "T0CombatCritical",
+      "base_attributes": {
+        "vigor": 40,
+        "agility": 18,
+        "endurance": 50,
+        "intellect": 30,
+        "perception": 25,
+        "willpower": 35,
+        "spirit": 20,
+        "attunement": 30,
+        "resolve": 35,
+        "fortune": 15,
+        "presence": 40,
+        "cunning": 20
+      },
+      "max_hp": 250000,
+      "move_speed_q32_32": 25769803776,
+      "aggro_radius_q32_32": 128849018880,
+      "leash_radius_q32_32": 343597383680,
+      "ability_ids": [2001, 2002],
+      "orphan_ttl_ticks": 3600,
       "allowed_states": [
         "Idle",
         "AcquireTarget",
@@ -793,9 +865,30 @@
       "interaction_eligibility": "phase_gated"
     },
     {
+      "archetype_id": 301,
       "archetype": "SummonedCombat",
       "execution_mode": "ArbiterLocal",
-      "default_npc_tier": "T1LaneCreep",
+      "npc_tier": "T1LaneCreep",
+      "base_attributes": {
+        "vigor": 10,
+        "agility": 10,
+        "endurance": 8,
+        "intellect": 6,
+        "perception": 8,
+        "willpower": 6,
+        "spirit": 6,
+        "attunement": 6,
+        "resolve": 6,
+        "fortune": 2,
+        "presence": 4,
+        "cunning": 4
+      },
+      "max_hp": 400,
+      "move_speed_q32_32": 23622320128,
+      "aggro_radius_q32_32": 51539607552,
+      "leash_radius_q32_32": 128849018880,
+      "ability_ids": [1001],
+      "orphan_ttl_ticks": 1200,
       "allowed_states": [
         "Idle",
         "Patrol/March",
@@ -807,9 +900,30 @@
       "interaction_eligibility": "combat_only"
     },
     {
+      "archetype_id": 401,
       "archetype": "SocialServiceNPC",
       "execution_mode": "AiNodeOrAnchor",
-      "default_npc_tier": "T3SocialStatic",
+      "npc_tier": "T3SocialStatic",
+      "base_attributes": {
+        "vigor": 5,
+        "agility": 5,
+        "endurance": 5,
+        "intellect": 10,
+        "perception": 10,
+        "willpower": 10,
+        "spirit": 10,
+        "attunement": 5,
+        "resolve": 10,
+        "fortune": 5,
+        "presence": 15,
+        "cunning": 10
+      },
+      "max_hp": 1000,
+      "move_speed_q32_32": 0,
+      "aggro_radius_q32_32": 0,
+      "leash_radius_q32_32": 0,
+      "ability_ids": [],
+      "orphan_ttl_ticks": 0,
       "allowed_states": [
         "Idle",
         "ConversationLocked",
@@ -819,9 +933,30 @@
       "interaction_eligibility": "service_open_or_idle"
     },
     {
+      "archetype_id": 501,
       "archetype": "AmbientFauna",
       "execution_mode": "ArbiterLocal",
-      "default_npc_tier": "T2Ambient",
+      "npc_tier": "T2Ambient",
+      "base_attributes": {
+        "vigor": 1,
+        "agility": 6,
+        "endurance": 1,
+        "intellect": 1,
+        "perception": 4,
+        "willpower": 1,
+        "spirit": 1,
+        "attunement": 1,
+        "resolve": 1,
+        "fortune": 1,
+        "presence": 1,
+        "cunning": 2
+      },
+      "max_hp": 25,
+      "move_speed_q32_32": 12884901888,
+      "aggro_radius_q32_32": 0,
+      "leash_radius_q32_32": 85899345920,
+      "ability_ids": [],
+      "orphan_ttl_ticks": 300,
       "allowed_states": [
         "Idle",
         "Patrol/March",
@@ -831,9 +966,30 @@
       "interaction_eligibility": "none_unless_tagged"
     },
     {
+      "archetype_id": 601,
       "archetype": "ScriptedActor",
       "execution_mode": "AiNodeOrArbiterLocal",
-      "default_npc_tier": "T2Ambient",
+      "npc_tier": "T2Ambient",
+      "base_attributes": {
+        "vigor": 10,
+        "agility": 10,
+        "endurance": 10,
+        "intellect": 10,
+        "perception": 10,
+        "willpower": 10,
+        "spirit": 10,
+        "attunement": 10,
+        "resolve": 10,
+        "fortune": 10,
+        "presence": 10,
+        "cunning": 10
+      },
+      "max_hp": 1000,
+      "move_speed_q32_32": 17179869184,
+      "aggro_radius_q32_32": 0,
+      "leash_radius_q32_32": 0,
+      "ability_ids": [],
+      "orphan_ttl_ticks": 1800,
       "allowed_states": [
         "ScriptedControl",
         "Interactive",

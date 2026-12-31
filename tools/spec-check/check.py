@@ -11,7 +11,7 @@ Enforces:
   2. Worst-case canonical LE encoded wire-size invariants (ADR-0004 + MEM-01):
      - ArpgEntityExt + 2B prefix <= EntityRecord.game_ext / EntityDelta.game_ext_delta / EntityDeltaSnapshot.game_ext_delta (4096)
      - ArpgEntityDelta + 2B prefix <= EntityDeltaSnapshot.game_ext_delta (4096)
-     - ArpgDotPulsePayload + 2B prefix <= ActiveStatusEffect.pulse_payload (64)
+     - ArpgDotPulsePayload + 2B prefix <= ActiveStatusEffect.pulse_payload (48)
      - ArpgProjectilePayload/ArpgZonePayload + 2B <= ProjectileActor/ZoneActor.game_payload (2048)
      - ArpgGlobalEventPayload/ArpgCrossSeamHitPayload/AbilityCastPayload + 2B <= 4096
      - ArpgHardEvent + 2B <= HardEventRecord.payload (16384); HardEventRecord/ArbiterCrashedEvent <= DeadLetterRecord.original_payload (40960)
@@ -1056,6 +1056,54 @@ def _check_canonical_constants_and_defaults(
 
     validate_split_fence_and_snapshot_caps(index, errors, root=root)
     validate_critical_constants_cross_check(index, errors, root=root)
+    validate_arpg_doc_consistency(index, errors, root=root)
+
+
+def validate_arpg_doc_consistency(
+    index: SchemaIndex, errors: list[str], root: pathlib.Path = REPO_ROOT
+) -> None:
+    """Verify documented ArpgEntityExt byte size, ArpgMetaRequest count, and 13-step count match schemas."""
+    if "ArpgEntityExt" in index.types:
+        worst = compute_max_wire_bytes("ArpgEntityExt", index) + 2
+        if worst > 4096:
+            errors.append(f"MEM-01: ArpgEntityExt (+2B prefix) = {worst}B exceeds 4096B.")
+        stats_yaml = root / "spec" / "schemas" / "templates" / "arpg" / "stats.yaml"
+        if stats_yaml.exists():
+            stext = stats_yaml.read_text(encoding="utf-8")
+            if f"{worst} bytes" not in stext:
+                errors.append(
+                    f"spec/schemas/templates/arpg/stats.yaml: ArpgEntityExt doc missing exact worst-case size '{worst} bytes'."
+                )
+        attr_md = root / "spec" / "templates" / "arpg" / "rules" / "attributes-and-stats.md"
+        if attr_md.exists():
+            atext = attr_md.read_text(encoding="utf-8")
+            if f"`{worst}` bytes" not in atext:
+                errors.append(
+                    f"spec/templates/arpg/rules/attributes-and-stats.md: missing exact ArpgEntityExt worst-case size '`{worst}` bytes'."
+                )
+            for stale in ("3662", "3622", "3660"):
+                if stale in atext:
+                    errors.append(
+                        f"spec/templates/arpg/rules/attributes-and-stats.md: contains stale ArpgEntityExt size '{stale}'."
+                    )
+    if "ArpgMetaRequest" in index.types:
+        expected_cnt = len(index.types["ArpgMetaRequest"].get("variants") or [])
+        char_md = root / "spec" / "templates" / "arpg" / "meta" / "character-and-progression.md"
+        if char_md.exists():
+            ctext = char_md.read_text(encoding="utf-8")
+            m = re.search(r"from the (\d+) in-world", ctext)
+            if not m or int(m.group(1)) != expected_cnt:
+                actual = m.group(1) if m else "<missing>"
+                errors.append(
+                    f"spec/templates/arpg/meta/character-and-progression.md: ArpgMetaRequest count {actual} != schema count {expected_cnt}."
+                )
+    arpg_dir = root / "spec" / "templates" / "arpg"
+    if arpg_dir.exists():
+        for md in sorted(arpg_dir.rglob("*.md")):
+            mtext = md.read_text(encoding="utf-8")
+            if "11-step" in mtext:
+                rel = md.relative_to(root).as_posix()
+                errors.append(f"{rel}: stale '11-step' combat pipeline reference (expected '13-step').")
 
 
 def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
@@ -1125,8 +1173,13 @@ def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
     check_variant_field("ArpgEntityExt", "DownstreamPayload", "EntityDelta", "game_ext_delta", extra_prefix_bytes=2)
     check_record_field("ArpgEntityExt", "EntityDeltaSnapshot", "game_ext_delta", extra_prefix_bytes=2)
     check_record_field("ArpgEntityDelta", "EntityDeltaSnapshot", "game_ext_delta", extra_prefix_bytes=2)
-    # Compact DoT pulse payload inside ActiveStatusEffect.pulse_payload (64B)
+    # Compact DoT pulse payload inside ActiveStatusEffect.pulse_payload (48B exact cap)
     check_record_field("ArpgDotPulsePayload", "ActiveStatusEffect", "pulse_payload", extra_prefix_bytes=2)
+    # World loot extension, Arbiter-to-Meta request, and cross-seam claim relay caps
+    check_record_field("ArpgWorldLootExt", "SpawnEntityDirective", "ext_payload", extra_prefix_bytes=2)
+    check_record_field("ArpgArbiterMetaRequest", "PluginMetaRequest", "payload", extra_prefix_bytes=2)
+    check_record_field("ArpgClaimRelayPayload", "OpaqueRelay", "payload", extra_prefix_bytes=2)
+    check_record_field("ArpgClaimResultRelayPayload", "OpaqueRelay", "payload", extra_prefix_bytes=2)
     # Projectile, Zone, GlobalEvent, Cross-Seam Relay, Cast, HardEvent payload caps
     check_record_field("ArpgProjectilePayload", "ProjectileActor", "game_payload", extra_prefix_bytes=2)
     check_record_field("ArpgZonePayload", "ZoneActor", "game_payload", extra_prefix_bytes=2)
@@ -1734,6 +1787,8 @@ def validate_sample_abilities_text(
     valid_damage_types: set[str] | None = None,
     valid_damage_type_ids: set[int] | None = None,
     expected_game_schema_version: int | None = None,
+    valid_target_filter_tags: dict[str, int] | None = None,
+    primary_attribute_fields: set[str] | None = None,
 ) -> None:
     def _forbid_float(s: str) -> Any:
         raise ValueError(f"DET-01 violation: JSON float literal '{s}' is forbidden; use raw q32_32 integer.")
@@ -1808,6 +1863,41 @@ def validate_sample_abilities_text(
     if "TRUEDAMAGE" in normalized_dmg_names:
         normalized_dmg_names.add("TRUE")
 
+    valid_tf_names = set(valid_target_filter_tags.keys()) if valid_target_filter_tags else None
+    valid_tf_ids = set(valid_target_filter_tags.values()) if valid_target_filter_tags else None
+
+    if valid_target_filter_tags is not None and "target_filter_registry" in data:
+        reg = data.get("target_filter_registry")
+        if reg != valid_target_filter_tags:
+            errors.append(
+                f"{rel_str}: target_filter_registry {reg!r} does not match canonical abilities.yaml TargetFilterTag {valid_target_filter_tags!r}."
+            )
+
+    def _validate_target_filters(label: str, filters: Any) -> None:
+        if filters is None:
+            return
+        if not isinstance(filters, list):
+            errors.append(f"{rel_str}: {label} target_filters must be a list.")
+            return
+        for tf in filters:
+            if _is_strict_int(tf):
+                if valid_tf_ids is not None:
+                    if tf not in valid_tf_ids:
+                        errors.append(
+                            f"{rel_str}: {label} target_filters ID {tf!r} not in canonical TargetFilterTag IDs {sorted(valid_tf_ids)}."
+                        )
+                elif tf < 0 or tf > 65535:
+                    errors.append(f"{rel_str}: {label} target_filters ID {tf!r} out of u16 range.")
+            elif isinstance(tf, str):
+                if valid_tf_names is not None and tf not in valid_tf_names:
+                    errors.append(
+                        f"{rel_str}: {label} target_filters name '{tf}' not in canonical TargetFilterTag {sorted(valid_tf_names)}."
+                    )
+            else:
+                errors.append(
+                    f"{rel_str}: {label} target_filters entry {tf!r} must be a canonical TargetFilterTag u16 ID or enum name."
+                )
+
     for idx, ab in enumerate(abilities):
         aid = ab.get("ability_id", idx)
         geom = ab.get("geometry") or {}
@@ -1850,11 +1940,7 @@ def validate_sample_abilities_text(
                 errors.append(
                     f"{rel_str}: DirectionalProjectile ability {aid} must have positive projectile_speed_q32_32 (or fuse_ticks > 0 for stationary telegraphed AoE)."
                 )
-        for tf in ab.get("target_filters") or []:
-            if not isinstance(tf, dict) or "kind" not in tf or "value" not in tf:
-                errors.append(
-                    f"{rel_str}: ability {aid} target_filters entry {tf!r} must be a structured object with 'kind' and 'value'."
-                )
+        _validate_target_filters(f"ability {aid}", ab.get("target_filters"))
 
     def _walk_cascades(node: Any, ctx: str) -> None:
         if isinstance(node, dict):
@@ -1882,19 +1968,51 @@ def validate_sample_abilities_text(
         dt_id = ge.get("damage_type_id")
         if valid_damage_type_ids is not None and dt_id is not None and dt_id not in valid_damage_type_ids:
             errors.append(f"{rel_str}: global_event {gid} has unknown damage_type_id {dt_id!r}.")
-        for tf in ge.get("target_filters") or []:
-            if not isinstance(tf, dict) or "kind" not in tf or "value" not in tf:
-                errors.append(
-                    f"{rel_str}: global_event {gid} target_filters entry {tf!r} must be a structured object with 'kind' and 'value'."
-                )
+        _validate_target_filters(f"global_event {gid}", ge.get("target_filters"))
 
+    seen_archetype_ids: set[int] = set()
+    req_npc_attrs = primary_attribute_fields or {
+        "vigor", "agility", "endurance", "intellect", "perception", "willpower",
+        "spirit", "attunement", "resolve", "fortune", "presence", "cunning",
+    }
     for idx, npc in enumerate(data.get("npc_archetypes") or []):
-        tier = npc.get("default_npc_tier")
+        arch_id = npc.get("archetype_id")
+        if not _is_strict_int(arch_id) or arch_id <= 0 or arch_id > 0xFFFFFFFF:
+            errors.append(f"{rel_str}: npc_archetypes[{idx}].archetype_id {arch_id!r} must be positive u32.")
+        elif arch_id in seen_archetype_ids:
+            errors.append(f"{rel_str}: duplicate npc_archetypes archetype_id {arch_id}.")
+        else:
+            seen_archetype_ids.add(arch_id)
+        tier = npc.get("npc_tier")
         if valid_npc_tiers and tier not in valid_npc_tiers:
             errors.append(
-                f"{rel_str}: npc_archetypes[{idx}] has invalid default_npc_tier '{tier}' "
+                f"{rel_str}: npc_archetypes[{idx}] has invalid npc_tier '{tier}' "
                 f"(valid: {sorted(valid_npc_tiers)})."
             )
+        attrs = npc.get("base_attributes")
+        if not isinstance(attrs, dict) or set(attrs.keys()) != req_npc_attrs or any(not _is_strict_int(v) for v in attrs.values()):
+            errors.append(
+                f"{rel_str}: npc_archetypes[{idx}].base_attributes must contain all 12 integer PrimaryAttributes fields."
+            )
+        mhp = npc.get("max_hp")
+        if not _is_strict_int(mhp) or mhp <= 0:
+            errors.append(f"{rel_str}: npc_archetypes[{idx}].max_hp must be a positive integer.")
+        for qkey in ("move_speed_q32_32", "aggro_radius_q32_32", "leash_radius_q32_32"):
+            qv = npc.get(qkey)
+            if not _is_strict_int(qv) or qv < 0:
+                errors.append(f"{rel_str}: npc_archetypes[{idx}].{qkey} must be a non-negative integer.")
+        ottl = npc.get("orphan_ttl_ticks")
+        if not _is_strict_int(ottl) or ottl < 0 or ottl > 0xFFFFFFFF:
+            errors.append(f"{rel_str}: npc_archetypes[{idx}].orphan_ttl_ticks must be a non-negative u32.")
+        ab_ids = npc.get("ability_ids")
+        if not isinstance(ab_ids, list):
+            errors.append(f"{rel_str}: npc_archetypes[{idx}].ability_ids must be a list of u32 ability IDs.")
+        else:
+            for ab_id in ab_ids:
+                if not _is_strict_int(ab_id) or (defined_ability_ids and ab_id not in defined_ability_ids):
+                    errors.append(
+                        f"{rel_str}: npc_archetypes[{idx}].ability_ids references undefined ability_id {ab_id!r}."
+                    )
 
 
 ALLOWED_SCENARIO_PROFILES = {"core-math", "wire", "arbiter", "mesh", "arpg", "infra"}
@@ -1967,6 +2085,9 @@ def check_extra_artifacts(
         dmg_tdef = index.types.get("DamageType") or {}
         valid_dmg_names = {v["name"] for v in (dmg_tdef.get("variants") or [])} if dmg_tdef else None
         valid_dmg_ids = {v["id"] for v in (dmg_tdef.get("variants") or [])} if dmg_tdef else None
+        tf_tdef = index.types.get("TargetFilterTag") or {}
+        valid_tf_tags = {e["name"]: e["value"] for e in (tf_tdef.get("values") or [])} if tf_tdef else None
+        primary_attr_fields = set(index.record_fields.get("PrimaryAttributes", {}).keys()) or None
         validate_sample_abilities_text(
             sample_json.relative_to(REPO_ROOT).as_posix(),
             sample_json.read_text(encoding="utf-8"),
@@ -1976,6 +2097,8 @@ def check_extra_artifacts(
             valid_damage_types=valid_dmg_names,
             valid_damage_type_ids=valid_dmg_ids,
             expected_game_schema_version=expected_arpg_schema_version,
+            valid_target_filter_tags=valid_tf_tags,
+            primary_attribute_fields=primary_attr_fields,
         )
 
     scenarios_json = scenarios_path if scenarios_path is not None else (REPO_ROOT / "conformance" / "scenarios" / "scenarios_a_to_t.json")

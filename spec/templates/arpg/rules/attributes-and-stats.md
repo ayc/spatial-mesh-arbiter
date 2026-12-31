@@ -45,17 +45,17 @@ Minor values come from three additive sources: base level-up allocation, equipme
 | :--- | :--- |
 | `momentum` | Builds on consecutive hits within a tick gap threshold; grants escalating attack speed and damage at hidden breakpoints, resetting on gap expiry. |
 | `poise` | Hidden stagger and interrupt resistance compared against incoming hidden impact force; prevents cast interruption while `poise >= impact_force`. |
-| `echo` | Bestiary mastery accumulating against repeatedly defeated monster types (bonus damage, mitigation, drop rate); decays when hunting ceases. |
-| `affinity` | Cumulative specialization per `DamageType` granting subtle matching damage and resistance bonuses. |
+| `echo_by_archetype` | Per-archetype bestiary mastery map (`max_len: 4`, `u32 -> q32_32`) accumulating against repeatedly defeated monster types (bonus damage, mitigation, drop rate); decays when hunting ceases. |
+| `affinity_by_damage_type` | Cumulative specialization array (`array<q32_32, 16>`) per `DamageType` discriminant `0..=15` granting subtle matching damage and resistance bonuses. |
 | `synchrony` | Group cohesion bonus accumulated while remaining in the same party composition; resets on roster changes. |
 
 Hidden non-attribute systems (*Karma*, *Soul Weight*, *Rhythm* ability combos, and *Adaptive Resistance*) are likewise kept out of tooltips and configured off-tick via Data Epoch assets.
 
 - **Secondary Attribute Formulas (`T1-01` Resolution):** All five hidden `SecondaryAttributes` start at `0` (`q32_32`) and update purely via fixed-point steps:
-  - `momentum`: gains `+fx_from_str("0.10")` per hit within `180` ticks (cap `"1.0"`), granting `+2%` attack speed and `+1%` damage per `"0.10"` stack; resets to `"0.0"` when hit gap exceeds `180` ticks.
+  - `momentum`: gains `+fx_from_str("0.10")` per hit within `180` ticks of `momentum_last_hit_tick` (cap `"1.0"`), granting `+2%` attack speed and `+1%` damage per `"0.10"` stack; resets to `"0.0"` when `current_tick - momentum_last_hit_tick > 180`.
   - `poise`: `base = endurance * "2.0" + armor_poise`, preventing interrupt iff `poise >= incoming_impact_force`.
-  - `echo`: gains `+fx_from_str("0.01")` per kill of a monster archetype (cap `"0.25"`), granting `echo * "0.5"` bonus damage and `echo * "0.2"` damage reduction against that archetype; decays `"0.001"` per 600 ticks without kills.
-  - `affinity`: gains `+fx_from_str("0.005")` per cast of a matching `DamageType` (cap `"0.20"`), adding matching damage multiplier and `+5 * affinity` resistance.
+  - `echo_by_archetype[archetype_id]`: gains `+fx_from_str("0.01")` per kill of that monster archetype (cap `"0.25"`, up to `4` tracked archetypes), granting `echo * "0.5"` bonus damage and `echo * "0.2"` damage reduction against that archetype; decays `"0.001"` per `600` ticks without kills.
+  - `affinity_by_damage_type[damage_type]`: gains `+fx_from_str("0.005")` per cast of a matching `DamageType` `0..=15` (cap `"0.20"`), adding matching damage multiplier and `+5 * affinity` resistance.
   - `synchrony`: gains `+fx_from_str("0.02")` per minute with the same party roster (cap `"0.20"`), granting matching healing/threat share bonus; resets to `"0.0"` on roster change.
 
 ---
@@ -66,18 +66,19 @@ The Spatial Arbiter has zero knowledge of inventory graphs, rarities, or affix t
 
 1. **Trigger:** Equipment swap, level-up, durability threshold crossing, or loot claim in Meta.
 2. **Attribute Aggregation:** Sum base allocation plus all equipped item Major/Minor affixes into `PrimaryAttributes`.
-3. **Linear + Step Derived Formulas (`T1-01`):** Evaluate exact `q32_32` coefficients (configurable in `data/attribute-formulas.json`, zero floats per `DET-01`), adding level scaling `level_mult = 1 + (level - 1) * "0.02"`:
-   - `max_hp = 100 + level * 20 + endurance * 12 + vigor * 3`
-   - `max_resource = 50 + level * 5 + intellect * 8 + spirit * 4`
+3. **Linear + Step Derived Formulas (`T1-01`):** Evaluate exact `q32_32` coefficients (configurable in `data/attribute-formulas.json`, zero floats per `DET-01`), with level scaling `level_mult = "1.0" + max(level - 1, 0) * "0.02"` applied to base vitals via `fx_mul_floor_sat`:
+   - `max_hp = fx_to_i32_floor(fx_mul_floor_sat(fx_from_i32(100 + level * 20 + endurance * 12 + vigor * 3), level_mult))`
+   - `max_resource = fx_to_i32_floor(fx_mul_floor_sat(fx_from_i32(50 + level * 5 + intellect * 8 + spirit * 4), level_mult))`
    - `physical_damage_multiplier = "1.0" + vigor * "0.015"`, `spell_damage_multiplier = "1.0" + intellect * "0.015"`, `elemental_damage_multiplier = "1.0" + attunement * "0.015"`
    - `attack_speed = "1.0" + agility * "0.008"`, `move_speed = "5.0" + min(agility, 100) * "0.02"` (diminishing step past `100` agility: `+fx_from_str("0.005")` per point)
    - `crit_chance = "0.05" + perception * "0.004"`, `crit_multiplier = "1.5" + fortune * "0.01"`, `cooldown_reduction = intellect * "0.003"`
-   - `evasion_rating = agility * "5.0"`, `block_chance = vigor * "0.002"`, `resistances[k] = attunement * "0.25" + (endurance * "0.2" if physical else 0)`
-   - `status_effect_resistance = willpower * "0.005"`, `curse_resistance = resolve * "0.005"`, `healing_received_multiplier = "1.0" + spirit * "0.005"`, `proc_chance_multiplier = "1.0" + fortune * "0.005"`
+   - `evasion_rating = agility * "5.0"`, `evasion_chance = min("0.60", max("0.0", evasion_rating / (evasion_rating + "100.0")))` (e.g., `agility = 1 -> 5/105 ≈ 4.76%`, `agility = 20 -> 100/200 = 50%`, `agility >= 30 -> capped at 60%`)
+   - `block_chance = vigor * "0.002"`, `resistances[k] = attunement * "0.25" + (endurance * "0.2" if physical else 0)`
+   - `status_effect_resistance = willpower * "0.005"`, `curse_resistance = resolve * "0.005"`, `healing_received_multiplier = "1.0" + spirit * "0.005"`, `proc_chance_multiplier = "1.0" + fortune * "0.005"`, `damage_threshold = "0.0"`, `incoming_damage_amp = "1.0"`
 4. **Stat Caps & Buff Overflow Clamping (`T1-05`):** Retain un-clamped additive/multiplicative intermediate sums during Pass 1–3, then apply final `fx_clamp` ceilings in Pass 4 so excess buffs buffer against incoming debuffs before final output clamping:
-   - Percentage ceilings: `crit_chance <= "0.75"`, `cooldown_reduction <= "0.50"`, `block_chance <= "0.75"`, `evasion <= "0.60"`, `damage_reduction_pct <= "0.50"`, `lifesteal_pct <= "0.25"`, `spell_vamp_pct <= "0.25"`.
-   - Floors: all non-resistance stats (`crit_chance`, `move_speed`, `damage_reduction_pct`, multipliers) clamp to minimum `"0.0"`; `resistances[0..15]` clamp to `["-100.0", "85.0"]`.
-5. **Atomic Meta Push (`GameMetaCommand`):** Emit `MeshInternalEvent::GameMetaCommand` carrying `ArpgMetaCommand::UpdateBaseStats` (with `game_schema_version = 2`) to the owning Arbiter (`apply_meta_command`).
+   - Ceilings & ranges: `crit_chance <= "0.75"`, `crit_multiplier` clamped to `["1.0", "5.0"]`, `cooldown_reduction <= "0.50"`, `block_chance <= "0.75"`, `block_effectiveness <= "1.0"`, `evasion_chance <= "0.60"`, `damage_reduction_pct <= "0.50"`, `lifesteal_pct <= "0.25"`, `spell_vamp_pct <= "0.25"`, `status_effect_resistance <= "1.0"`, `curse_resistance <= "1.0"`.
+   - Floors: `attack_speed >= "0.1"` (prevents zero/negative override lockups); all other non-resistance stats (`crit_chance`, `move_speed`, `damage_reduction_pct`, `damage_threshold`, `incoming_damage_amp`, `evasion_rating`, multipliers) clamp to minimum `"0.0"`; `resistances[0..15]` clamp to `["-100.0", "85.0"]`.
+5. **Atomic Meta Push (`GameMetaCommand`):** Emit `MeshInternalEvent::GameMetaCommand` carrying `ArpgMetaCommand::UpdateBaseStats` (with `game_schema_version = 3`) to the owning Arbiter (`apply_meta_command`).
 
 ---
 
@@ -87,14 +88,14 @@ The legacy contract decision `T2-02` (base offensive stats mutability) is **sett
 
 - **Base stats are immutable during Arbiter simulation.** The Arbiter MUST NOT mutate stored `ArpgEntityExt.offensive` or `ArpgEntityExt.defensive` in response to buffs, debuffs, procs, or combat math.
 - **Wholesale swap only from Meta.** Meta stat pushes atomically replace the base `OffensiveStats` / `DefensiveStats` records inside `ArpgEntityExt` (a wholesale replacement, never a field mutation merged with buff deltas).
-- **Buffs always layer non-destructively.** Temporary buffs and debuffs are stored solely as `ActiveStatusEffect` entries (`max_len: 12`) on `ArpgEntityExt` (exact worst-case serialized size including 2-byte `game_schema_version = 2` prefix, `barrier_hp`, and `active_cast` is **`3662` bytes** `<= 4096`-byte cap of `EntityRecord.game_ext`, `DownstreamPayload::EntityDelta.game_ext_delta`, and `EntityDeltaSnapshot.game_ext_delta`). When Meta swaps base gear mid-buff via `MeshInternalEvent::GameMetaCommand` (`ArpgMetaCommand::UpdateBaseStats`), active modifiers automatically layer over the new base on the next evaluation with zero stale-state bugs, and buff expiry requires only removing the `ActiveStatusEffect`.
-- **Compact third-party observer projection (`ArpgEntityDelta`):** `filter_ext_for_observer` returns full `ArpgEntityExt` (`<= 3662` bytes incl. 2-byte prefix) for `subject_id == observer_id`, and projects third-party observers (`subject_id != observer_id`) into compact [`ArpgEntityDelta`](../../../schemas/templates/arpg/stats.yaml) (exact worst-case **`68` bytes** incl. 2-byte prefix).
+- **Buffs always layer non-destructively.** Temporary buffs and debuffs are stored solely as `ActiveStatusEffect` entries (`max_len: 12`) on `ArpgEntityExt` (exact worst-case serialized size including 2-byte `game_schema_version = 3` prefix, `character_id`, `monster_type_id`, `barrier_hp`, `active_cast`, `procs_this_tick`, `procs_last_tick`, and `npc_threat` is **`3908` bytes** `<= 4096`-byte cap of `EntityRecord.game_ext`, `DownstreamPayload::EntityDelta.game_ext_delta`, and `EntityDeltaSnapshot.game_ext_delta`). When Meta swaps base gear mid-buff via `MeshInternalEvent::GameMetaCommand` (`ArpgMetaCommand::UpdateBaseStats`), active modifiers automatically layer over the new base on the next evaluation with zero stale-state bugs, and buff expiry requires only removing the `ActiveStatusEffect`.
+- **Compact third-party observer projection (`ArpgEntityDelta`):** `filter_ext_for_observer` returns full `ArpgEntityExt` (`<= 3908` bytes incl. 2-byte prefix) for `subject_id == observer_id`, and projects third-party observers (`subject_id != observer_id`) into compact [`ArpgEntityDelta`](../../../schemas/templates/arpg/stats.yaml) (exact worst-case **`68` bytes** incl. 2-byte prefix).
 
 ### 3.1 `OffensiveStats` & `DefensiveStats`
 
 - [`OffensiveStats`](../../../schemas/templates/arpg/stats.yaml) holds multipliers (`global_damage_multiplier`, `physical_damage_multiplier`, `spell_damage_multiplier`, `elemental_damage_multiplier`), crit/penetration fields, speed/CDR, leech (`lifesteal_pct`, `spell_vamp_pct`), `status_effect_duration`, `aoe_radius_multiplier`, `projectile_speed_multiplier`, `proc_chance_multiplier`, `debuff_bonus_damage`, `ambush_damage_multiplier`, `counter_attack_chance`, the 16-slot `conversion_table` indexed by `DamageType` discriminant `0..=15` (`TrueDamage = 99` and `Healing = 100` bypass conversion and MUST NOT index this array), and `conditionals` (`max_len: 8`). It is read during Phase 1 Pre-Roll and snapshotted into `CombatContext`.
-- [`DefensiveStats`](../../../schemas/templates/arpg/stats.yaml) holds the 16-slot `resistances` array indexed by `DamageType` discriminant `0..=15` (`TrueDamage = 99` and `Healing = 100` bypass resistance lookup and MUST NOT index this array), `evasion_rating`, `block_chance`, `block_effectiveness` (default `"0.5"`), `thorns_damage` (`i64`), `damage_reduction_pct`, `healing_received_multiplier`, `status_effect_resistance`, `curse_resistance`, and `poise`. It is read during Phase 2 Mitigation Resolution.
-- `ArpgEntityExt` also carries authoritative vitals (`hp`, `max_hp`, `resource`, `max_resource`), `level`, `faction_id`, lifecycle flags (`is_dead`, `is_invulnerable`, `resurrect_window_ticks` — advanced inside `tick_entity` even while `EntityCore.is_active == false`; wilderness `logout_fuse_ticks` is engine-owned on `EntityCore`), and `cooldowns` (`ordered_map<u32, u64>`, `max_len: 32`, mapping `ability_id` to absolute expiration tick).
+- [`DefensiveStats`](../../../schemas/templates/arpg/stats.yaml) holds the 16-slot `resistances` array indexed by `DamageType` discriminant `0..=15` (`TrueDamage = 99` and `Healing = 100` bypass resistance lookup and MUST NOT index this array), `evasion_rating`, `block_chance`, `block_effectiveness` (default `"0.5"`), `thorns_damage` (`i64`), `damage_reduction_pct`, `damage_threshold` (flat post-mitigation soak, default `"0.0"`), `incoming_damage_amp` (victim-side multiplier, default `"1.0"`), `healing_received_multiplier`, `status_effect_resistance`, `curse_resistance`, and `poise`. It is read during Phase 2 Mitigation Resolution.
+- `ArpgEntityExt` also carries `character_id` (zero UUID for NPCs/drops), `monster_type_id` (`0` for players), authoritative vitals (`hp`, `max_hp`, `barrier_hp`, `resource`, `max_resource`), `level`, `faction_id`, lifecycle flags (`is_dead`, `is_invulnerable`, `resurrect_window_ticks` — advanced inside `tick_entity` even while `EntityCore.is_active == false`; wilderness `logout_fuse_ticks` is engine-owned on `EntityCore`), `procs_this_tick` / `procs_last_tick` (per-tick proc budget state), `npc_threat` (`option<NpcThreatState>`), and `cooldowns` (`ordered_map<u32, u64>`, `max_len: 32`, mapping `ability_id` to absolute expiration tick).
 
 ---
 
@@ -117,7 +118,7 @@ Legacy `FlatOffense`/`FlatDefense` and `MultOffense`/`MultDefense` map directly 
 
 ## 5. `ActiveStatusEffect` Ticking Semantics
 
-Each entry in `ArpgEntityExt.active_effects` carries `effect_id`, `kind` (`StatusEffectKind`: `Buff`, `Debuff`, `DamageOverTime`, `HealOverTime`, `CrowdControl`, `Stun`, `Slow`, `Stealth`, `Aura`, `Curse`, `Trigger`), `caster_id`, `remaining_ticks`, `next_pulse_tick`, `data_epoch`, `stacks`, `modifiers`, and optional opaque `pulse_payload` (`max_len: 64`, encoding the compact 46-byte [`ArpgDotPulsePayload`](../../../schemas/templates/arpg/stats.yaml) + 2-byte `game_schema_version` prefix = `48 <= 64` bytes).
+Each entry in `ArpgEntityExt.active_effects` carries `effect_id`, `kind` (`StatusEffectKind`: `Buff`, `Debuff`, `DamageOverTime`, `HealOverTime`, `CrowdControl`, `Stun`, `Slow`, `Stealth`, `Aura`, `Curse`, `Trigger`), `caster_id`, `remaining_ticks`, `next_pulse_tick`, `data_epoch`, `stacks`, `modifiers`, and optional opaque `pulse_payload` (`max_len: 48`, encoding the compact 46-byte [`ArpgDotPulsePayload`](../../../schemas/templates/arpg/stats.yaml) + 2-byte `game_schema_version` prefix = `48` bytes exact cap).
 
 During **Step 6b (`tick_entity`)** of [`tick-loop.md`](../../../engine/spatial-arbiter/tick-loop.md) (executed once per 60Hz tick for **every owned entity** — both active and inactive, players and NPCs — in strictly ascending `EntityId` order):
 

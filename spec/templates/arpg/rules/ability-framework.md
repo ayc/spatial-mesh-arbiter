@@ -24,7 +24,7 @@ Client ability intents arrive in the ARPG range (`>= 0x0100`) defined in [`inten
 
 ### 1.1 Validation & Execution Sequence
 
-1. **Edge validation (`validate_game_intent`):** Reject unknown `intent_id`, unsupported `game_schema_version != 2` (`ADR-0004` §2.4), malformed payload lengths, or `InternalPreparedHit` from client connections before forwarding to the Arbiter.
+1. **Edge validation (`validate_game_intent`):** Reject unknown `intent_id`, unsupported `game_schema_version != 3` (`ADR-0004` §2.4), malformed payload lengths, or `InternalPreparedHit` from client connections before forwarding to the Arbiter.
 2. **Lookup & epoch pin:** Inside `resolve_game_action`, resolve `SpellData` from the active `data_epoch` bundle. Reject unknown `ability_id` with an explicit `ActionFailed` (`NET-01`).
 3. **Lifecycle & CC gates:** Reject if `actor_ext.is_dead == true` or an active `ActiveStatusEffect` of kind `Stun` (or blocking `CrowdControl`) prevents casting.
 4. **Cooldown check:** Read `actor_ext.cooldowns[ability_id]` (absolute expiration tick). Reject if `current_tick < expires_at`. Effective cooldown scales `SpellData.cooldown_ticks` by effective `cooldown_reduction` (capped at `50%` per [`attributes-and-stats.md`](./attributes-and-stats.md) §2.4).
@@ -58,7 +58,7 @@ The engine simulates [`ProjectileActor` and `ZoneActor`](../../../engine/spatial
   - **Stationary zones** (e.g., poison clouds, time bubbles): `attached_entity = None`, pulsing every `pulse_interval_ticks` for `duration_ticks` (`zone.position` Arbiter handles cross-seam overlap via Ghosts + `OpaqueRelay`).
   - **Attached auras:** `attached_entity = Some(owner_id)`. Engine updates position every tick and transfers `attached_zones` atomically inside `EntitySnapshot` across boundary handoffs ([`projectiles.md`](../../../engine/spatial-arbiter/projectiles.md) §3.2).
 - **Cross-seam Ghost hits:** When `on_projectile_hit` receives `victim_ext == None` (neighbor-owned Ghost target), ARPG packs [`ArpgCrossSeamHitPayload`](../../../schemas/templates/arpg/abilities.yaml) (`projectile_id`, `owner_id`, `impact_position`, `impact_direction`, `context`, `cascade_ability_id`, `target_filters`) into `ActionOutcome.outgoing_relays` for `resolve_internal_relay` on the owning Arbiter.
-- **Target filters (`TargetFilterTag`):** `on_projectile_hit` and `resolve_internal_relay` enforce canonical [`TargetFilterTag`](../../../schemas/templates/arpg/abilities.yaml) `u16` filters (`ALL=0`, `HOSTILE=1`, `FRIENDLY=2`, `SELF=3`, `PLAYER=4`, `NPC=5`, `STRUCTURE=6`, `UNDEAD=7`, `DEMON=8`, `BOSS=9`) against target metadata before entering Phase 2 mitigation.
+- **Target filters (`TargetFilterTag`):** `on_projectile_hit` and `resolve_internal_relay` enforce canonical [`TargetFilterTag`](../../../schemas/templates/arpg/abilities.yaml) `u16` filters (`ALL=0`, `ENEMY=1`, `ALLY=2`, `SELF=3`, `ALIVE=4`, `DEAD=5`, `STRUCTURE=6`, `PLAYER=7`, `NPC=8`, `BOSS=9`, `UNDEAD=10`, `DEMON=11`) against target metadata before entering Phase 2 mitigation.
 
 ---
 
@@ -67,7 +67,7 @@ The engine simulates [`ProjectileActor` and `ZoneActor`](../../../engine/spatial
 ### 4.1 Status Effects & Spreads
 
 - Applying `CombatContext.status_effect_id` inserts or refreshes an `ActiveStatusEffect` on the victim's `ArpgEntityExt.active_effects`, pinned to `context.data_epoch`.
-- Periodic DoTs/HoTs pack their compact [`ArpgDotPulsePayload`](../../../schemas/templates/arpg/stats.yaml) (`46` bytes + 2-byte `game_schema_version` prefix = `48` B `<= 64`-byte cap) inside `ActiveStatusEffect.pulse_payload` and tick locally inside `tick_entity` ([`attributes-and-stats.md`](./attributes-and-stats.md) §5).
+- Periodic DoTs/HoTs pack their compact [`ArpgDotPulsePayload`](../../../schemas/templates/arpg/stats.yaml) (`46` bytes + 2-byte `game_schema_version` prefix = `48` B exact cap) inside `ActiveStatusEffect.pulse_payload` and tick locally inside `tick_entity` ([`attributes-and-stats.md`](./attributes-and-stats.md) §5).
 - Spreading effects (e.g., plague/infection) check local proximity and emit `OpaqueRelay` frames for nearby Ghost entities via `ActionOutcome.outgoing_relays`.
 
 ### 4.2 Physics Overrides & Hard CC
@@ -79,7 +79,7 @@ The engine simulates [`ProjectileActor` and `ZoneActor`](../../../engine/spatial
 ### 4.3 Cascading & Reactive Procs (`T1-06` Resolution)
 
 - **On-hit secondary spawn:** When `ArpgProjectilePayload.cascade_ability_id` is `Some(id)` (or a `Trigger` status fires), `on_projectile_hit` spawns the secondary `ProjectileActor` / `ZoneActor` at the victim's coordinates on the next tick, inheriting `data_epoch` and stamping `damage_origin = ReactiveProc` and `proc_depth = context.proc_depth + 1`.
-- **Reactive taxonomy & fixed depth cap:** All reactive proc classes (`Thorns`, `OnHit`, `OnCrit`, `OnBlock`) share `MAX_PROC_DEPTH = 1` (Data Epoch config override hard-capped at `<= 2`, capped at `4` procs per entity per tick) and emit `AbilityCastPayload::InternalPreparedHit` (local or `OpaqueRelay`) ONLY when `context.damage_origin == DirectCast` and `context.proc_depth == 0`. Cross-boundary thorns-vs-thorns always terminates cleanly at depth `1` ([`combat-pipeline.md`](./combat-pipeline.md) §4).
+- **Reactive taxonomy & fixed depth cap:** All reactive proc classes (`Thorns`, `OnHit`, `OnCrit`, `OnBlock`, `CounterAttack`) share `MAX_PROC_DEPTH = 1` (Data Epoch config override hard-capped at `<= 2`, capped at `4` procs per entity per tick via `ArpgEntityExt.procs_this_tick` / `procs_last_tick`) and emit `AbilityCastPayload::InternalPreparedHit` (local or `OpaqueRelay`) ONLY when `context.damage_origin` is `DirectCast` or `PeriodicEffect` and `context.proc_depth == 0`. Cross-boundary thorns-vs-thorns always terminates cleanly at depth `1` ([`combat-pipeline.md`](./combat-pipeline.md) §4).
 
 ---
 

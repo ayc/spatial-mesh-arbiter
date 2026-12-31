@@ -239,6 +239,7 @@ CREATE TABLE transactions.recovery_inbox (
     entry_id        UUID PRIMARY KEY,
     character_id    UUID NOT NULL,
     item_id         INTEGER NOT NULL,
+    instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id >= 0), -- Preserves rolled item affixes on full-bag claims
     quantity        INTEGER NOT NULL DEFAULT 1,
     reason          TEXT NOT NULL,          -- Maps to InboxReason enum
     source_tx_id    UUID,                   -- Links back to pending transaction

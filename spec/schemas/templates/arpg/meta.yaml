@@ -237,10 +237,11 @@ types:
 
   RecoveryInboxEntry:
     kind: record
-    doc: "Single bounded recovery inbox item summary (max 100 entries per character per T3-09)."
+    doc: "Single bounded recovery inbox item summary (paginated in <= 100-entry windows per T3-09)."
     fields:
       - { name: entry_id, type: uuid }
       - { name: item_id, type: u16 }
+      - { name: instance_id, type: "option<u64>", doc: "Preserved positive 63-bit item instance ID for equipment/affixed items (None for stackables)." }
       - { name: quantity, type: u32 }
       - { name: reason, type: string, max_len: 32 }
       - { name: expires_unix_s, type: u64 }
@@ -427,6 +428,9 @@ types:
           - { name: accept, type: bool }
       - id: 38
         name: ListRecoveryInbox
+        fields:
+          - { name: cursor_entry_id, type: "option<uuid>" }
+          - { name: limit, type: u16 }
       - id: 39
         name: ClaimRecoveryInboxEntry
         fields:
@@ -554,6 +558,8 @@ types:
         name: RecoveryInboxSync
         fields:
           - { name: entries, type: "vec<RecoveryInboxEntry>", max_len: 100 }
+          - { name: next_cursor, type: "option<uuid>" }
+          - { name: total_unclaimed, type: u32 }
 
       # --- Moderation ---
       - id: 23

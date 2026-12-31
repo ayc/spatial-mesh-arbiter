@@ -572,15 +572,32 @@ def test_wire_codec_and_frame_integrity() -> None:
         except oracle.WireDecodeError as exc:
             assert exc.code == rmc["expected_error"], (rmc["name"], exc.code)
 
-    # Verify arpg_frames.json covers game_schema_version=2, 3/3 ArpgMetaCommand, 8/8 ArpgHardEvent, & v1 rejection
+    # Verify arpg_frames.json covers game_schema_version=3, 4/4 ArpgMetaCommand, 9/9 ArpgHardEvent, new seam records & v2 rejection
     af = json.loads((VECTORS_DIR / "wire_frames" / "arpg_frames.json").read_text(encoding="utf-8"))
-    assert af["game_schema_version"] == 2
+    assert af["game_schema_version"] == 3
     arpg_types = {r["type"] for r in af["valid_records"]}
-    assert "ArpgCrossSeamHitPayload" in arpg_types
+    assert {
+        "ArpgCrossSeamHitPayload",
+        "ArpgWorldLootExt",
+        "ArpgArbiterMetaRequest",
+        "ArpgClaimRelayPayload",
+        "ArpgClaimResultRelayPayload",
+        "ThreatEntry",
+        "NpcThreatState",
+    } <= arpg_types
     arpg_ext = next(r for r in af["valid_records"] if r["type"] == "ArpgEntityExt")
     assert "logout_fuse_ticks" not in arpg_ext["value"]
-    assert "barrier_hp" in arpg_ext["value"] and "active_cast" in arpg_ext["value"]
-    for aenum in ("ArpgMetaCommand", "ArpgHardEvent", "FalloffCurve"):
+    for req_field in (
+        "character_id",
+        "monster_type_id",
+        "barrier_hp",
+        "active_cast",
+        "procs_this_tick",
+        "procs_last_tick",
+        "npc_threat",
+    ):
+        assert req_field in arpg_ext["value"], req_field
+    for aenum in ("ArpgMetaCommand", "ArpgHardEvent", "ArpgArbiterMetaRequest", "FalloffCurve"):
         covered = {
             r["value"] if isinstance(r["value"], str) else r["value"]["variant"]
             for r in af["valid_records"]
@@ -590,10 +607,10 @@ def test_wire_codec_and_frame_integrity() -> None:
         assert covered == expected, f"missing {aenum} vectors: {expected - covered}"
 
     vp = af["versioned_payloads"]
-    for ok_key in ("versioned_entity_ext_v2", "versioned_meta_command_v2"):
+    for ok_key in ("versioned_entity_ext_v3", "versioned_meta_command_v3"):
         item = vp[ok_key]
         assert oracle.decode_arpg_versioned(codec, item["type"], bytes.fromhex(item["hex"])) == item["expected_value"]
-    for bad_key in ("versioned_entity_ext_v1_rejected", "versioned_meta_command_v1_rejected"):
+    for bad_key in ("versioned_entity_ext_v2_rejected", "versioned_meta_command_v2_rejected"):
         item = vp[bad_key]
         try:
             oracle.decode_arpg_versioned(codec, item["type"], bytes.fromhex(item["hex"]))
@@ -709,12 +726,29 @@ def test_rudp_window_mutants() -> None:
 
 def test_arpg_combat_math_mutants() -> None:
     acm = json.loads((VECTORS_DIR / "arpg_combat_math.json").read_text(encoding="utf-8"))
+    assert acm["game_schema_version"] == 3
+
+    # Evasion rating -> probability conversion (catches legacy direct-clamp 60%-at-1-agility bug!)
+    ev_by_ag = {c["agility"]: c for c in acm["evasion_formula_cases"]}
+    assert ev_by_ag[0]["expected_evasion_chance"] == 0
+    assert abs(ev_by_ag[1]["expected_evasion_chance"] - oracle.fx_div_trunc_sat(oracle.fx_from_i32(5), oracle.fx_from_i32(105))) == 0
+    assert ev_by_ag[1]["expected_evasion_chance"] < oracle.fx_parse_decimal("0.05")
+    assert ev_by_ag[20]["expected_evasion_chance"] == oracle.fx_parse_decimal("0.50")
+    assert ev_by_ag[30]["expected_evasion_chance"] == oracle.fx_div_trunc_sat(oracle.fx_from_i32(150), oracle.fx_from_i32(250))
+    assert abs(ev_by_ag[30]["expected_evasion_chance"] - oracle.fx_parse_decimal("0.60")) <= 1
+    assert ev_by_ag[50]["expected_evasion_chance"] == oracle.fx_parse_decimal("0.60")
+    # Legacy mutant: min(0.60, agility * 5.0) erroneously returns 0.60 at agility=1!
+    broken_direct_evade = min(oracle.fx_parse_decimal("0.60"), oracle.fx_from_i32(5))
+    assert broken_direct_evade != ev_by_ag[1]["expected_evasion_chance"]
+
     base_s = acm["stat_compilation_cases"][0]
     assert oracle.compile_arpg_stats(
         base_s["level"], base_s["vigor"], base_s["agility"], base_s["endurance"], base_s["intellect"],
         base_s["perception"], base_s["willpower"], base_s["spirit"], base_s["attunement"], base_s["fortune"],
         modifiers=[tuple(m) for m in base_s["modifiers"]],
     ) == base_s["expected"]
+    # Mutant: ignoring level_mult gives max_hp=720 instead of floor(720 * 1.18)=849!
+    assert base_s["expected"]["max_hp"] == 849 and base_s["expected"]["max_hp"] != 720
     # Mutant: linear 0.02*agility above 100 gives ~8.0 m/s instead of ~7.25 m/s!
     linear_move_mutant = oracle.fx_add_sat(oracle.fx_from_i32(5), 150 * oracle.fx_parse_decimal("0.02"))
     assert base_s["expected"]["move_speed"] < linear_move_mutant
@@ -731,6 +765,18 @@ def test_arpg_combat_math_mutants() -> None:
     assert pass4["expected"]["crit_chance"] > eager_clamp_mutant
     assert abs(pass4["expected"]["crit_chance"] - oracle.fx_parse_decimal("0.70")) < 1000
 
+    # Negative attack_speed override floored at >= 0.1 & crit_multiplier capped at <= 5.0
+    neg_case = acm["stat_compilation_cases"][2]
+    assert oracle.compile_arpg_stats(
+        neg_case["level"], neg_case["vigor"], neg_case["agility"], neg_case["endurance"], neg_case["intellect"],
+        neg_case["perception"], neg_case["willpower"], neg_case["spirit"], neg_case["attunement"], neg_case["fortune"],
+        modifiers=[tuple(m) for m in neg_case["modifiers"]],
+    ) == neg_case["expected"]
+    assert neg_case["expected"]["attack_speed"] == oracle.fx_parse_decimal("0.1")
+    assert neg_case["expected"]["crit_multiplier"] == oracle.fx_from_i32(5)
+    assert neg_case["expected"]["damage_threshold"] == 0
+    assert neg_case["expected"]["incoming_damage_amp"] == 0
+
     for fc in acm["falloff_curve_cases"]:
         assert oracle.compute_falloff_multiplier(fc["curve"], fc["dist"], fc["norm_radius"]) == fc["expected_multiplier"]
 
@@ -742,8 +788,76 @@ def test_arpg_combat_math_mutants() -> None:
     assert by_hit["barrier_full_absorption_suppresses_step11_procs_and_leech"]["expected"]["procs_fired"] == 0
     assert by_hit["barrier_partial_overflow_fires_step11_procs_on_actual_hp_loss"]["expected"]["hp_loss"] == 70
     assert by_hit["barrier_partial_overflow_fires_step11_procs_on_actual_hp_loss"]["expected"]["leech_hp"] == 7
+    assert by_hit["barrier_partial_overflow_fires_step11_procs_on_actual_hp_loss"]["expected"]["fired_procs"] == ["Thorns", "OnHit"]
+    assert by_hit["true_damage_bypasses_evasion_block_res_dr"]["expected"]["dodged"] is False
+    assert by_hit["true_damage_bypasses_evasion_block_res_dr"]["expected"]["blocked"] is False
+    assert by_hit["true_damage_bypasses_evasion_block_res_dr"]["expected"]["hp_loss"] == 80
+    # proc_depth == 1 MUST fire 0 procs and 0 leech!
     assert by_hit["reactive_proc_depth_1_prevents_recursive_thorns"]["expected"]["reactive_proc_enqueued"] is False
+    assert by_hit["reactive_proc_depth_1_prevents_recursive_thorns"]["expected"]["procs_fired"] == 0
+    assert by_hit["reactive_proc_depth_1_prevents_recursive_thorns"]["expected"]["leech_hp"] == 0
     assert by_hit["max_procs_per_entity_per_tick_4_ceiling"]["expected"]["procs_fired"] == 0
+    # Tick reset clears procs_this_tick when current_tick != procs_last_tick
+    assert by_hit["procs_last_tick_reset_on_new_tick"]["expected"]["procs_fired"] == 1
+    assert by_hit["procs_last_tick_reset_on_new_tick"]["expected"]["procs_this_tick_after"] == 1
+    # Overkill 1 HP with 25% lifesteal MUST yield hp_loss=1 and leech_hp=0 (never 25!)
+    overkill = by_hit["overkill_1hp_lifesteal_uses_actual_hp_loss"]["expected"]
+    assert overkill["hp_loss"] == 1 and overkill["leech_hp"] == 0 and overkill["killed"] is True
+    # Active deterministic SHA-256 RNG rolls for evasion, block, crit, counter-attack
+    assert by_hit["active_evasion_rng_roll_dodges"]["expected"]["dodged"] is True
+    assert by_hit["active_block_rng_roll_halves_damage"]["expected"]["blocked"] is True
+    assert by_hit["active_block_rng_roll_halves_damage"]["expected"]["hp_loss"] == 50
+    full13 = by_hit["active_crit_conditionals_falloff_amp_armor_pen_threshold_status"]["expected"]
+    assert full13["is_critical_strike"] is True
+    assert full13["fired_procs"] == ["CounterAttack"]
+    assert full13["status_applied"] is True and full13["status_duration_ticks"] == 135
+    # Verify conditional mutant: dropping conditionals changes hp_loss!
+    no_cond_params = dict(by_hit["active_crit_conditionals_falloff_amp_armor_pen_threshold_status"]["params"], conditionals=[])
+    assert oracle.resolve_arpg_hit_pipeline(**no_cond_params)["hp_loss"] != full13["hp_loss"]
+    # Verify armor pen mutant: dropping armor_pen_pct/flat changes hp_loss!
+    no_pen_params = dict(by_hit["active_crit_conditionals_falloff_amp_armor_pen_threshold_status"]["params"], armor_pen_pct=0, armor_pen_flat=0)
+    assert oracle.resolve_arpg_hit_pipeline(**no_pen_params)["hp_loss"] != full13["hp_loss"]
+    # Verify damage_threshold mutant: dropping damage_threshold changes hp_loss!
+    no_thr_params = dict(by_hit["active_crit_conditionals_falloff_amp_armor_pen_threshold_status"]["params"], damage_threshold=0)
+    assert oracle.resolve_arpg_hit_pipeline(**no_thr_params)["hp_loss"] != full13["hp_loss"]
+    # Verify falloff mutant: setting falloff_curve=None changes hp_loss!
+    no_fo_params = dict(by_hit["active_crit_conditionals_falloff_amp_armor_pen_threshold_status"]["params"], falloff_curve="None")
+    assert oracle.resolve_arpg_hit_pipeline(**no_fo_params)["hp_loss"] != full13["hp_loss"]
+
+    # Chunked 257-entity persistent global event (chunk 1 MUST be no-op, NOT instant fallback!)
+    for gc in acm["chunked_global_event_cases"]:
+        assert oracle.execute_global_event_chunk(**gc["input"]) == gc["expected"], gc["name"]
+    ge_by_name = {g["name"]: g for g in acm["chunked_global_event_cases"]}
+    assert ge_by_name["persistent_257_chunk0_spawns_zone"]["expected"]["spawned_zones"] == 1
+    assert ge_by_name["persistent_257_chunk1_is_noop"]["expected"] == {
+        "mode": "persistent_zone", "spawned_zones": 0, "hit_entity_ids": [], "noop": True
+    }
+    assert ge_by_name["instant_257_chunk1_hits_entity"]["expected"]["hit_entity_ids"] == [257]
+
+    # Cross-seam claim arbitration: lowest claimant_entity_id wins across pooled local + remote claims
+    cc = acm["claim_arbitration_cases"][0]
+    assert oracle.resolve_claim_contention(**cc["input"]) == cc["expected"]
+    assert cc["expected"]["winner"]["claimant_entity_id"] == 10
+    assert cc["expected"]["winner"]["source"] == "remote"
+    assert [r["claimant_entity_id"] for r in cc["expected"]["local_rejections"]] == [20, 30]
+    assert [r["won"] for r in cc["expected"]["remote_relay_results"]] == [True, False]
+    # Mutant: picking local before remote would pick claimant 20 instead of remote claimant 10!
+    assert cc["input"]["local_claims"][0]["claimant_entity_id"] != cc["expected"]["winner"]["claimant_entity_id"]
+
+    # Recovery inbox pagination (101 entries -> 100 + 1, instance_id preserved)
+    ip = acm["recovery_inbox_pagination_case"]
+    assert ip["total_input_entries"] == 101
+    assert ip["page_1_count"] == 100 and ip["page_1_next_cursor"] is not None
+    assert ip["page_1_total_unclaimed"] == 101
+    assert ip["page_1_first_instance_id"] is None and ip["page_1_second_instance_id"] == 90002
+    assert ip["page_2_count"] == 1 and ip["page_2_next_cursor"] is None
+    assert ip["page_2_total_unclaimed"] == 101
+
+    # ArpgEntityExt exact worst-case byte size proof
+    sz = acm["arpg_entity_ext_byte_size_proof"]
+    assert sz["raw_payload_max_bytes"] == 3906
+    assert sz["total_versioned_max_bytes"] == 3908
+    assert sz["total_versioned_max_bytes"] <= sz["container_cap_bytes"]
 
     # Verify oracle.verify_all rejects unexpected stray vector files on disk!
     with tempfile.TemporaryDirectory() as td:
@@ -828,7 +942,7 @@ def test_spec_check_catches_injected_violations() -> None:
     real_errs: list[str] = []
     idx, arpg_ver = spec_check.check_schemas(real_errs)
     assert not real_errs, real_errs
-    assert arpg_ver == 2
+    assert arpg_ver == 3
 
     # 1d. Pass 5.5a CI false-negative injection suite (all 6 rules!)
     # FN-1: Snapshot ledger_buckets.max_len < 80 rejected
@@ -859,7 +973,7 @@ def test_spec_check_catches_injected_violations() -> None:
 
     # FN-4: missing scenarios_a_to_t.json fails + timeout_ms < 1000 fails
     miss_errs: list[str] = []
-    spec_check.check_extra_artifacts(idx, miss_errs, expected_arpg_schema_version=2, scenarios_path=pathlib.Path("/tmp/nonexistent_scenarios_xyz.json"))
+    spec_check.check_extra_artifacts(idx, miss_errs, expected_arpg_schema_version=3, scenarios_path=pathlib.Path("/tmp/nonexistent_scenarios_xyz.json"))
     assert any("missing" in e for e in miss_errs), miss_errs
     low_to_errs: list[str] = []
     spec_check.validate_scenarios_text(
@@ -910,16 +1024,33 @@ def test_spec_check_catches_injected_violations() -> None:
         assert any("KiDi table for count=301" in e for e in k_errs), k_errs
         assert any("missing canonical `max_len: 8`" in e for e in k_errs), k_errs
 
-    # FN-6: sample_abilities.json game_schema_version mismatch against spec/VERSION
+    # FN-6: sample_abilities.json game_schema_version mismatch against spec/VERSION (v2 != v3)
     gsv_errs: list[str] = []
     spec_check.validate_sample_abilities_text(
         "sample_abilities.json",
-        json.dumps({"game_schema_version": 1, "abilities": [{"ability_id": 1, "geometry": {"type": "Circle"}}], "status_effects": [{"effect_id": 1}]}),
+        json.dumps({"game_schema_version": 2, "abilities": [{"ability_id": 1, "geometry": {"type": "Circle"}}], "status_effects": [{"effect_id": 1}]}),
         {"T0CombatCritical"},
         gsv_errs,
-        expected_game_schema_version=2,
+        expected_game_schema_version=3,
     )
-    assert any("game_schema_version 1 != spec/VERSION ARPG game_schema_version 2" in e for e in gsv_errs), gsv_errs
+    assert any("game_schema_version 2 != spec/VERSION ARPG game_schema_version 3" in e for e in gsv_errs), gsv_errs
+
+    # FN-7: ArpgEntityExt byte size doc mismatch, stale ArpgMetaRequest count, stale 11-step ref
+    with tempfile.TemporaryDirectory() as td:
+        droot = pathlib.Path(td)
+        (droot / "spec" / "schemas" / "templates" / "arpg").mkdir(parents=True)
+        (droot / "spec" / "templates" / "arpg" / "rules").mkdir(parents=True)
+        (droot / "spec" / "templates" / "arpg" / "meta").mkdir(parents=True)
+        (droot / "spec" / "schemas" / "templates" / "arpg" / "stats.yaml").write_text("doc: 1234 bytes\n", encoding="utf-8")
+        (droot / "spec" / "templates" / "arpg" / "rules" / "attributes-and-stats.md").write_text("size is `3662` bytes\n", encoding="utf-8")
+        (droot / "spec" / "templates" / "arpg" / "meta" / "character-and-progression.md").write_text("from the 37 in-world\n", encoding="utf-8")
+        (droot / "spec" / "templates" / "arpg" / "rules" / "global-events.md").write_text("uses the 11-step pipeline\n", encoding="utf-8")
+        ad_errs: list[str] = []
+        spec_check.validate_arpg_doc_consistency(idx, ad_errs, root=droot)
+        assert any("stats.yaml" in e and "3908 bytes" in e for e in ad_errs), ad_errs
+        assert any("stale ArpgEntityExt size '3662'" in e for e in ad_errs), ad_errs
+        assert any("ArpgMetaRequest count 37 != schema count 40" in e for e in ad_errs), ad_errs
+        assert any("stale '11-step'" in e for e in ad_errs), ad_errs
 
     def _mutate_idx_check(fn, expected_substr: str) -> None:
         import copy
@@ -1020,10 +1151,13 @@ def test_spec_check_catches_injected_violations() -> None:
     )
     assert any("non-finite JSON constant" in e for e in nan_errs), nan_errs
 
+    tf_tdef = idx.types["TargetFilterTag"]
+    valid_tf = {e["name"]: e["value"] for e in tf_tdef["values"]}
     ref_errs: list[str] = []
     spec_check.validate_sample_abilities_text(
         "sample.json",
         json.dumps({
+            "target_filter_registry": {"ALL": 0, "BOGUS": 99},
             "abilities": [{
                 "ability_id": 1001,
                 "targeting_mode": "DirectionalProjectile",
@@ -1034,17 +1168,29 @@ def test_spec_check_catches_injected_violations() -> None:
                 "status_effect_id": 999,
                 "cascade_ability_id": 8888,
                 "reactive_cascades": [{"cascade_ability_id": 9999}],
-                "target_filters": ["TAG_RAW_STRING"],
+                "target_filters": ["UnknownTag", 99, {"kind": "EntityTag", "value": "Structure"}, 6, "STRUCTURE"],
             }, {
                 "ability_id": 1001,
                 "geometry": {"type": "Circle"},
             }],
             "status_effects": [{"effect_id": 1}],
+            "npc_archetypes": [{
+                "archetype_id": 0,
+                "npc_tier": "T0CombatCritical",
+                "base_attributes": {"vigor": 1},
+                "max_hp": -1,
+                "move_speed_q32_32": -5,
+                "aggro_radius_q32_32": 0,
+                "leash_radius_q32_32": 0,
+                "ability_ids": [99999],
+                "orphan_ttl_ticks": 0,
+            }],
         }),
         {"T0CombatCritical"},
         ref_errs,
         valid_targeting_modes={"DirectionalProjectile"},
         valid_damage_types={"Fire", "Slashing"},
+        valid_target_filter_tags=valid_tf,
     )
     assert any("duplicate ability_id 1001" in e for e in ref_errs), ref_errs
     assert any("unknown damage_type 'BogusElement'" in e for e in ref_errs), ref_errs
@@ -1052,7 +1198,15 @@ def test_spec_check_catches_injected_violations() -> None:
     assert any("undefined status_effect_id 999" in e for e in ref_errs), ref_errs
     assert any("undefined cascade_ability_id 8888" in e for e in ref_errs), ref_errs
     assert any("undefined cascade_ability_id 9999" in e for e in ref_errs), ref_errs
-    assert any("structured object" in e for e in ref_errs), ref_errs
+    assert any("target_filter_registry" in e for e in ref_errs), ref_errs
+    assert any("UnknownTag" in e for e in ref_errs), ref_errs
+    assert any("ID 99" in e for e in ref_errs), ref_errs
+    assert any("must be a canonical TargetFilterTag u16 ID or enum name" in e for e in ref_errs), ref_errs
+    assert not any("target_filters ID 6 " in e or "target_filters name 'STRUCTURE'" in e for e in ref_errs), ref_errs
+    assert any("archetype_id 0" in e for e in ref_errs), ref_errs
+    assert any("base_attributes" in e for e in ref_errs), ref_errs
+    assert any("max_hp must be a positive integer" in e for e in ref_errs), ref_errs
+    assert any("undefined ability_id 99999" in e for e in ref_errs), ref_errs
 
     # 5. Prose <-> Schema symbol drift: unknown variant, unknown type, unknown dot/brace fields!
     sym_errs: list[str] = []

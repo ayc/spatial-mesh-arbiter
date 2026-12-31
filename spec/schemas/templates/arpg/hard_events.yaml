@@ -82,3 +82,11 @@ types:
           - { name: character_id, type: uuid }
           - { name: status, type: TransactionOutcomeStatus }
           - { name: reason, type: string, max_len: 128 }
+      - id: 8
+        name: InstanceTransferRetired
+        fields:
+          - { name: transfer_id, type: uuid }
+          - { name: entity_id, type: EntityId }
+          - { name: character_id, type: uuid }
+          - { name: source_arbiter_id, type: u32 }
+          - { name: destination_instance_id, type: u32 }

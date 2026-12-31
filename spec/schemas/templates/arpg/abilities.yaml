@@ -18,7 +18,7 @@ types:
   TargetFilterTag:
     kind: const_group
     type: u16
-    doc: "Canonical u16 target filter tag registry shared by SpellData, ArpgProjectilePayload, ArpgCrossSeamHitPayload, ArpgZonePayload, and ArpgGlobalEventPayload."
+    doc: "Canonical u16 target filter tag registry shared by SpellData, ArpgProjectilePayload, ArpgCrossSeamHitPayload, ArpgZonePayload, ArpgGlobalEventPayload, and sample_abilities.json."
     values:
       - { name: ALL, value: 0 }
       - { name: ENEMY, value: 1 }
@@ -30,6 +30,8 @@ types:
       - { name: PLAYER, value: 7 }
       - { name: NPC, value: 8 }
       - { name: BOSS, value: 9 }
+      - { name: UNDEAD, value: 10 }
+      - { name: DEMON, value: 11 }
 
   DamageType:
     kind: enum
@@ -95,6 +97,8 @@ types:
       - { name: homing, type: bool }
       - { name: pulse_interval_ticks, type: "option<u32>" }
       - { name: duration_ticks, type: "option<u32>" }
+      - { name: falloff_curve, type: FalloffCurve }
+      - { name: falloff_radius, type: q32_32 }
       - { name: target_filters, type: "vec<u16>", max_len: 16 }
 
   CombatContext:
@@ -115,7 +119,10 @@ types:
       - { name: status_effect_id, type: "option<u16>" }
       - { name: damage_origin, type: DamageOrigin }
       - { name: proc_depth, type: u8 }
-      - { name: conditionals, type: "vec<OffensiveCondition>", max_len: 4 }
+      - { name: falloff_curve, type: FalloffCurve }
+      - { name: falloff_radius, type: q32_32 }
+      - { name: impact_distance, type: q32_32 }
+      - { name: conditionals, type: "vec<OffensiveCondition>", max_len: 8, doc: "Up to 8 attacker conditionals evaluated in ascending array index order." }
 
   AbilityCastPayload:
     kind: enum
