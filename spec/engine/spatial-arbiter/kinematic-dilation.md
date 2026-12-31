@@ -125,7 +125,7 @@ Sample blend vectors (`source = 1.0`, `dest = 0.2`, `blend_width = 4.0`) from [`
 
 ## 5. Dilated vs. Non-Dilated Systems
 
-**Key rule:** Continuous kinematic motion (velocity, knockback, projectile travel, Ghost dead-reckoning) and continuous Q32.32 subjective-time accumulators scale by `effective_time` (or `effective` across seams). Discrete integer safety ceilings (`ttl_ticks`, `fuse_remaining_ticks`, `remaining_duration_ticks`, `ActiveStatusEffect.remaining_ticks`, `logout_fuse_ticks`, `MAX_EVENT_AGE_TICKS`), instantaneous resolution, queue processing, and clock discipline always advance at fixed 60Hz (`1` per tick).
+**Key rule:** Continuous kinematic motion (velocity, knockback, projectile travel, Ghost dead-reckoning) and continuous Q32.32 subjective-time accumulators scale by `effective_time` (or `effective` across seams). Discrete integer safety ceilings (`ttl_ticks`, `fuse_remaining_ticks`, `remaining_duration_ticks`, `logout_fuse_ticks`, `MAX_EVENT_AGE_TICKS`, and game-plugin discrete `u32` tick counters), instantaneous resolution, queue processing, and clock discipline always advance at fixed 60Hz (`1` per tick).
 
 ### 5.1 Dilated Systems
 
@@ -143,7 +143,7 @@ Sample blend vectors (`source = 1.0`, `dest = 0.2`, `blend_width = 4.0`) from [`
 | System | Why Unscaled |
 | :--- | :--- |
 | **`current_tick` increment** | Global clock strictly advances at 60Hz (`DET-04`). |
-| **Discrete integer safety/TTL ceilings** | `ProjectileActor.ttl_ticks`, `fuse_remaining_ticks`, `ZoneActor.remaining_duration_ticks`, `ActiveStatusEffect.remaining_ticks`, `logout_fuse_ticks`, and `MAX_EVENT_AGE_TICKS` decrement by `1` per 60Hz tick so actors, buffs, and ledger horizons have deterministic upper-bound memory lifetimes (`MEM-01`). |
+| **Discrete integer safety/TTL ceilings** | `ProjectileActor.ttl_ticks`, `fuse_remaining_ticks`, `ZoneActor.remaining_duration_ticks`, `EntityCore.logout_fuse_ticks`, `MAX_EVENT_AGE_TICKS`, and game-plugin discrete `u32` tick counters decrement by `1` per 60Hz tick so actors, effects, and ledger horizons have deterministic upper-bound memory lifetimes (`MEM-01`). |
 | **Action & impact magnitude resolution** | Discrete plugin outcomes resolve immediately at full magnitude when triggered; dilation alters *speed of motion*, not *magnitude of discrete impacts*. |
 | **Inbox & relay processing** | All queued external, internal, and controller messages drain every tick up to bounded limits. |
 | **Interest management broadcasts** | Snapshot cadence remains fixed even when entities move smaller distances per tick. |

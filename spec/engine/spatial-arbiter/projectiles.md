@@ -15,8 +15,8 @@ Every projectile and zone obeys the **Single-Simulator Invariant (`NET-02`)**: o
 
 ### 1.1 Deterministic Transient ID & `impact_id` Allocation (`DET-03`)
 
-- **Transient actor IDs:** Arbiters allocate `projectile_id` and `zone_id` locally using `(1u64 << 63) | ((u64(arbiter_id) & 0x7FFF_FFFF) << 32) | u64(local_seq)` (`local_seq: u32` monotonic per Arbiter, starting at `1`). Because Meta-minted persistent `EntityId`s leave bit `63 == 0`, transient actor IDs are globally unique across splits, merges, and handoffs without coordinating with Meta.
-- **Deterministic `impact_id` (`uuid`):** Whenever a projectile or zone emits a cross-boundary `OpaqueRelay` or `HardEventRecord`, its `impact_id` is derived deterministically as `SHA-256("SMA-IMPACT-V1" || u64_le(actor_id) || u32_le(impact_sequence) || u64_le(current_tick))[0..16]` (setting RFC 4122 version/variant bits if formatted as UUIDv5-style bytes). Identical replay tuples produce bit-identical `impact_id` values (`DET-03`).
+- **Transient actor IDs:** Arbiters allocate `projectile_id` and `zone_id` locally using `(1u64 << 63) | (u64(arbiter_id) << 32) | u64(local_seq)` (`local_seq: u32` monotonic per Arbiter, starting at `1`; the Mesh Controller strictly allocates `arbiter_id < 2^31`, guaranteeing zero transient ID collisions across all Arbiters). Because Meta-minted persistent `EntityId`s leave bit `63 == 0`, transient actor IDs are globally unique across splits, merges, and handoffs without coordinating with Meta.
+- **Deterministic `impact_id` (`uuid`):** Whenever a projectile or zone emits a cross-boundary `OpaqueRelay` or `HardEventRecord`, its `impact_id` is derived deterministically as `digest = SHA-256("SMA-IMPACT-V1" || u64_le(actor_id) || u32_le(impact_sequence) || u64_le(current_tick))[0..16]` with RFC 4122 version-5 / variant bits **unconditionally** set: `digest[6] = (digest[6] & 0x0F) | 0x50`, `digest[8] = (digest[8] & 0x3F) | 0x80`. Identical replay tuples produce bit-identical `impact_id` values (`DET-03`).
 
 ---
 
@@ -51,17 +51,17 @@ After motion integration:
 - Decrement `ttl_ticks` using saturating subtraction by `1`.
 - If a projectile transitions from `fuse_remaining_ticks > 0` to `fuse_remaining_ticks == 0`, it arms immediately and may trigger collision or fuse detonation on the current tick.
 
-### 2.3 Collision Evaluation, Pierce & Detonation Triggers
+### 2.3 Swept Collision Evaluation, Pierce & Detonation Triggers
 
-For each armed projectile, collect candidate targets whose positions satisfy `CollisionGeometry` overlap ([`kinematics-collision.md`](kinematics-collision.md) §5) with `tolerance = live_config.ghost_anomaly_margin`:
+For each armed projectile moving along segment `[prev_pos, projectile.position]`, collect candidate targets using **swept segment-to-target evaluation**: compute the closest point `c_pos` on segment `[prev_pos, projectile.position]` to `target.position` (using exact Q32.32 clamped projection `t = clamp(dot(target - prev_pos, seg) / dot(seg, seg), 0, 1)`) and test `CollisionGeometry` overlap ([`kinematics-collision.md`](kinematics-collision.md) §5) centered at `c_pos` with `effective_tol = fx_add_sat(live_config.ghost_anomaly_margin, target.radius)` (for stationary `prev_pos == projectile.position`, `c_pos == projectile.position`). This eliminates high-speed projectile tunneling past thin targets while keeping `Circle`, `Cone`, and `Box` semantics uniform.
 
 1. **Authoritative local targets:** Iterate owned entities in **strictly ascending `EntityId` order** (`DET-02`). Skip `entity_id == projectile.owner_id`, any entity with `core.is_active == false`, and any `entity_id` already recorded in `projectile.hit_entities` (`max_len: 64`, preventing a piercing projectile from hitting the same entity on consecutive ticks while traversing its bounding radius).
-   - For each overlapping victim, append `entity_id` to `projectile.hit_entities`, increment `projectile.impact_sequence += 1`, invoke `on_projectile_hit(ctx, projectile, victim.core, victim.game_ext, world, recorded_rng)` ([`../game-plugin/interface.md`](../game-plugin/interface.md)), and apply the returned `ActionOutcome` in ascending `EntityId` order.
+   - For each overlapping victim, append `entity_id` to `projectile.hit_entities`, increment `projectile.impact_sequence += 1`, invoke `on_projectile_hit(ctx, projectile, victim.core, Some(victim.game_ext), world, recorded_rng)` ([`../game-plugin/interface.md`](../game-plugin/interface.md)), and apply the returned `ActionOutcome` in ascending `EntityId` order.
    - Decrement `pierce_remaining` **after** registering the hit (`pierce_remaining = u16_sub_sat(pierce_remaining, 1)`). `pierce_remaining` counts **remaining hits allowed before despawn** (`pierce_remaining == 1` means single-hit: first hit decrements `1 -> 0` and immediately removes the projectile; `pierce_remaining == 0` is treated identically as single-hit and removes on first hit). Stop evaluating further victims once `pierce_remaining == 0` or `len(projectile.hit_entities) == 64`.
-2. **Ghost targets (cross-boundary):** Check overlapping Ghost entities (excluding `owner_id` and `projectile.hit_entities`). On hit, append `ghost.entity_id` to `projectile.hit_entities`, increment `projectile.impact_sequence += 1`, derive deterministic `impact_id` per §1.1, and reserve `(impact_id, ghost.entity_id)` in the [Event Idempotency Ledger](idempotency-ledger.md).
-   - On `Inserted`: emit a directed `OpaqueRelay(target_arbiter_id = ghost.source_arbiter_id, event_id = impact_id, target_id = ghost.entity_id, impact_tick = current_tick, payload = projectile.game_payload)` over `RudpChannel::ReliableUnordered` (`NET-03`), decrement `pierce_remaining`, and stop if `pierce_remaining == 0`.
+2. **Ghost targets (cross-boundary):** Check overlapping Ghost entities in ascending `EntityId` order (excluding `owner_id` and `projectile.hit_entities`). On hit, append `ghost.entity_id` to `projectile.hit_entities`, increment `projectile.impact_sequence += 1`, derive deterministic `impact_id` per §1.1, and reserve `(impact_id, ghost.entity_id)` in the [Event Idempotency Ledger](idempotency-ledger.md).
+   - On `Inserted`: invoke `on_projectile_hit(ctx, projectile, ghost_core_view, None, world, recorded_rng)` so the game plugin builds its canonical game-specific `OpaqueRelay` payload inside `ActionOutcome.outgoing_relays` (for example, Boids' 22-byte `[version, dir_x, dir_y, force]` steering impulse or ARPG's `ArpgCrossSeamHitPayload`); the engine stamps `event_id = impact_id`, `target_arbiter_id = ghost.source_arbiter_id`, `target_id = ghost.entity_id`, and `impact_tick = current_tick` on each emitted relay, transmits over `RudpChannel::ReliableUnordered` (`NET-03`), decrements `pierce_remaining`, and stops if `pierce_remaining == 0`.
    - On `Duplicate`: suppress silently.
-   - On `Overflow`: fail closed (do not relay; increment `overflow_drop_count`).
+   - On `Overflow`: fail closed (do not invoke callback or relay; increment `overflow_drop_count`).
 3. **Detonation / removal triggers:** Remove the `ProjectileActor` from the active map when **any** of the following holds:
    - Static obstacle collision occurred.
    - Collision exhaustion: a hit was registered and `pierce_remaining == 0` after decrement.
@@ -105,7 +105,15 @@ function tick_zone(zone, entities_asc, current_tick):
             victims.push(entity_id)
 
     for victim_id in victims:   // Already ascending EntityId
-        apply_outcome(on_projectile_hit(ctx, zone_as_projectile_view(zone), entities[victim_id].core, entities[victim_id].game_ext, world, recorded_rng))
+        zone.impact_sequence += 1
+        // Canonical zone_as_projectile_view(zone) projection:
+        //   ProjectileActor { projectile_id: zone.zone_id, owner_id: zone.owner_id,
+        //     position: zone.position, velocity: Vec2F(0, 0), collision: zone.collision,
+        //     homing_target: None, pierce_remaining: 0, hit_entities: [],
+        //     fuse_remaining_ticks: 0, ttl_ticks: zone.remaining_duration_ticks,
+        //     origin_arbiter_id: self.arbiter_id, impact_sequence: zone.impact_sequence,
+        //     data_epoch: zone.data_epoch, game_payload: zone.game_payload }
+        apply_outcome(on_projectile_hit(ctx, zone_as_projectile_view(zone), entities[victim_id].core, Some(entities[victim_id].game_ext), world, recorded_rng))
 
     // Reset to (pulse_interval_ticks - 1) so a zone with interval P fires every exact P ticks (not P + 1).
     zone.ticks_until_next_pulse = if zone.pulse_interval_ticks > 0: zone.pulse_interval_ticks - 1 else: 0

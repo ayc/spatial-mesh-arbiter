@@ -4,7 +4,7 @@ types:
   EntityId:
     kind: newtype
     inner: u64
-    doc: "Generational ID: persistent entities (bit 63 == 0) use [0 | 31-bit index | 32-bit generation] minted by Meta; transient Arbiter actors (ProjectileActor/ZoneActor, bit 63 == 1) use (1 << 63) | ((arbiter_id & 0x7FFF_FFFF) << 32) | local_seq."
+    doc: "Generational ID: persistent entities (bit 63 == 0) use [0 | 31-bit index | 32-bit generation] minted by Meta; transient Arbiter actors (ProjectileActor/ZoneActor, bit 63 == 1) use (1 << 63) | (arbiter_id << 32) | local_seq where arbiter_id < 2^31 is enforced by the Mesh Controller."
 
   NetCoord:
     kind: newtype
@@ -102,7 +102,7 @@ types:
 
   GhostUpdate:
     kind: record
-    doc: "Unreliable/reliable intra-mesh Ghost kinematic projection."
+    doc: "Unreliable/reliable intra-mesh Ghost kinematic projection. When is_keyframe is true (periodic keyframe or RequestGhostKeyframe reply), receiver snaps position/velocity unconditionally to repair Degraded Ghosts."
     fields:
       - { name: entity_id, type: EntityId }
       - { name: source_arbiter_id, type: u32 }
@@ -110,6 +110,7 @@ types:
       - { name: position, type: Vec2F }
       - { name: velocity, type: Vec2F }
       - { name: movement_class, type: GhostMovementClass }
+      - { name: group_tag, type: u32, doc: "Game-blind entity group tag mirrored from EntityCore.group_tag (e.g., Boids flock_id)." }
       - { name: is_keyframe, type: bool }
 
   LedgerInsertResult:

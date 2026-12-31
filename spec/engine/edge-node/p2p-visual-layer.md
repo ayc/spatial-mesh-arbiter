@@ -18,7 +18,7 @@ The P2P Visual Layer provides an optional, low-latency visual fast path between 
 
 ## 2. Wire Contract (`P2pVisualHint`)
 
-Peer visual hints use `P2pVisualHint` (`../../schemas/engine/client_wire.yaml`) framed per `ADR-0004`:
+Peer visual hints use `P2pVisualHint` (`../../schemas/engine/client_wire.yaml`) framed per `ADR-0004` with `WireMessageType::P2P_VISUAL_HINT` (`42`):
 
 | Field | Type | Semantics |
 | :--- | :--- | :--- |
@@ -42,7 +42,7 @@ Edge Nodes forward accepted peer hints to interested local clients wrapped in `E
 ## 3. Pre-Validation & Relay Mechanics
 
 1. **Sender Pre-Validation:** Before an Edge Proxy Actor emits `P2pVisualHint` for a local client's action, the action MUST have passed local Edge schema, rate-limit, and `validate_game_intent` checks (`proxy-actor.md` §3.1) and MUST also be submitted as an `ActionProposal` to the owning Arbiter.
-2. **Arbiter-Managed Peer Discovery:** Edge Nodes obtain peer `(entity_id, edge_node_id / udp_endpoint, distance_tier)` sets solely from their owning Arbiter's interest-management metadata (`../spatial-arbiter/interest-management.md`); Edge Nodes never discover peers arbitrarily.
+2. **Arbiter-Managed Peer Discovery:** Edge Nodes obtain peer `(entity_id, edge_node_id, udp_endpoint, distance_tier)` sets solely from their owning Arbiter via `DownstreamPayload::P2pPeerList` (`../../schemas/engine/envelopes.yaml`, `../spatial-arbiter/interest-management.md`); Edge Nodes never discover peers arbitrarily.
 3. **Unreliable Datacenter UDP & Cadence Gating:**
    - Hints travel over best-effort intra-datacenter UDP (no retransmission; stale frames are obsolete within 16ms).
    - **Close-range peers:** Up to 60Hz movement hints plus immediate discrete cue hints.

@@ -72,6 +72,13 @@ function validate_ghost_update(ghost, update, live_config, static_grid, current_
         fx_hypot_floor(ghost.velocity.x, ghost.velocity.y),
     )   // meters/second (canonical velocity unit)
     base_margin = live_config.ghost_anomaly_margin   // Default "0.75" meters
+    // Authoritative keyframe bypass (periodic keyframe or RequestGhostKeyframe reply):
+    // unconditionally snap position/velocity/group_tag and restore Healthy so displaced
+    // Degraded Ghosts repair cleanly instead of looping in drift rejection.
+    if update.is_keyframe:
+        accept_ghost_state(ghost, update, quality = Healthy)
+        return
+
     margin = if update.movement_class == HighSpeed:
         fx_mul_floor_sat(base_margin, fx_from_i32(2))
     else:
@@ -111,8 +118,8 @@ function validate_ghost_update(ghost, update, live_config, static_grid, current_
 
 - **Gap clamping:** `dt_ticks = min(source_tick - last_tick, 15)` prevents long UDP packet loss gaps from inflating `expected_max` so far that genuine teleports slip through unflagged, while allowing normal jitter bursts up to 250ms to reconcile cleanly.
 - **`HighSpeed` margin:** Allows `2 * live_config.ghost_anomaly_margin` (default `"1.5"` meters) and still triggers the broadphase `query_segment_aabb` anti-tunneling sweep.
-- **`Teleport` snap:** Bypasses drift rejection and snaps directly to `update.position`, restoring `GhostQuality::Healthy`.
-- **Degraded repair:** Any rejected tunnel or anomaly marks the Ghost `GhostQuality::Degraded` for `live_config.ghost_degraded_ttl_ticks` (default `30` ticks = 500ms) and sends `MeshInternalEvent::RequestGhostKeyframe` over `RudpChannel::ReliableUnordered` to `source_arbiter_id`.
+- **`Teleport` & `is_keyframe` snap:** Both `GhostMovementClass::Teleport` and authoritative keyframes (`update.is_keyframe == true`, emitted periodically every `keyframe_interval_ticks` or immediately upon `MeshInternalEvent::RequestGhostKeyframe`) bypass drift rejection, mirror `update.group_tag`, snap directly to `update.position`/`velocity`, and restore `GhostQuality::Healthy`.
+- **Degraded repair:** Any rejected non-keyframe tunnel or anomaly marks the Ghost `GhostQuality::Degraded` for `live_config.ghost_degraded_ttl_ticks` (default `30` ticks = 500ms) and sends `MeshInternalEvent::RequestGhostKeyframe` over `RudpChannel::ReliableUnordered` to `source_arbiter_id`; the authoritative sender immediately replies with `GhostUpdate { is_keyframe: true, ... }` over `RudpChannel::ReliableUnordered` to repair the displaced Ghost on arrival.
 
 ---
 

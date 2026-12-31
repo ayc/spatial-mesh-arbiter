@@ -507,7 +507,7 @@
         "direction_y_q32_32": 0
       },
       "status_effect_id": null,
-      "projectile_speed_q32_32": 77309411328,
+      "projectile_speed_q32_32": 0,
       "lifetime_ticks": 60,
       "fuse_ticks": 60,
       "pierce": 0,

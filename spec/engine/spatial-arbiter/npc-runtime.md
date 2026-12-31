@@ -30,7 +30,7 @@ Every Arbiter-local autonomous entity stores its static `NpcTier` in `EntityCore
 
 Per-client NPC replication classifies visible NPCs into three distance rings with anti-flap hysteresis (`>= 250 ms` inward promote, `>= 500 ms` outward demote):
 
-- **Near (`0–35 m`)**, **Mid (`35–80 m`)**, **Far (`80–140 m`)**; beyond `140 m` not replicated unless scripted.
+- **Near (`0–35 m`)**, **Mid (`35–80 m`)**, **Far (`80–visible_radius`, default `120 m`)**; beyond `visible_radius` not replicated unless scripted.
 - **Hard per-client budget:** `32 KiB/s` and `max 64` NPC delta records per batch. Under pressure, preserve (1) lifecycle events, (2) combat-critical (`T0CombatCritical`) deltas maintaining the **`8 Hz` minimum near-field guarantee**, (3) interaction transitions, and degrade/drop `T2Ambient` first.
 
 ### 2.2 Deterministic Staggering

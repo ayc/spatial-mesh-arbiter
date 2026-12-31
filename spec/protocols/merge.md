@@ -27,27 +27,29 @@ Until `cutover_tick`, both Arbiters remain live over their respective pre-merge 
    - `zones: vec<ZoneActor>` (`max_len: 512`)
    - `pending_global_events: vec<GlobalEventEnvelope>` (`max_len: 64`)
    - `ledger_buckets: vec<LedgerBucketSnapshot>` (`max_len: 64`) with absolute `tick_bucket: u64`, sorted `entries`, and `saturated_fail_closed: bool`.
+   - `entity_saturation_latches: vec<EntitySaturationLatch>` (`max_len: 4096`) preserving active per-entity fail-closed latches.
 2. Retiring Arbiter sends `MergeHandoffMessage::Prepare { snapshot: MergeSnapshot }` over `absorbing_tcp_endpoint` (or fragments the canonical binary snapshot into UDP-safe `MergeHandoffMessage::SnapshotChunk` frames with `chunk_bytes` `max_len: 32768` over RUDP).
 
 ### Phase 3: Continuous Lossless WAL Catch-Up (`MergeWalDelta` / `WalDeltaChunk`)
-1. For each tick `T > snapshot_tick` prior to cutover, retiring Arbiter streams `MergeHandoffMessage::WalDelta(MergeWalDelta)` over `absorbing_tcp_endpoint` (or fragments large deltas over RUDP via UDP-safe `MergeHandoffMessage::WalDeltaChunk(SnapshotChunk)` with `chunk_bytes <= 32768` bytes) carrying the complete authoritative per-tick state delta:
-   - `{ merge_id, topology_epoch, tick: T, tick_seed, entity_updates, removed_entities, projectile_updates, removed_projectiles, zone_updates, removed_zones, pending_global_events, ledger_entries, saturated_ledger_ticks }`
-2. Absorbing Arbiter stages and applies WAL deltas in strict ascending `tick` order (`DET-03`), then emits `MergeHandoffMessage::Ack { merge_id, last_applied_tick }` to the retiring Arbiter and `ArbiterControlMessage::MergeReady { merge_id, arbiter_id, last_applied_tick }` to the Mesh Controller.
+1. For each tick `T > snapshot_tick` up to and including `cutover_tick - 1`, retiring Arbiter streams one or more ordered `MergeHandoffMessage::WalDelta(MergeWalDelta)` parts over `absorbing_tcp_endpoint` (or fragments large parts over RUDP via UDP-safe `MergeHandoffMessage::WalDeltaChunk(SnapshotChunk)` with `chunk_bytes <= 32768` bytes):
+   - `{ merge_id, topology_epoch, tick: T, seq_in_tick, is_tick_final, tick_seed, entity_updates, removed_entities, projectile_updates, removed_projectiles, zone_updates, removed_zones, pending_global_events, ledger_entries, saturated_ledger_ticks, entity_saturation_latches }`
+   - Any tick exceeding per-part vector caps (`1024/1024/128/1024`) emits contiguous ascending parts (`seq_in_tick = 0, 1, ...`) ending with `is_tick_final = true`.
+2. Absorbing Arbiter stages and applies WAL parts in strict ascending `(tick, seq_in_tick)` order (`DET-03`), advancing `last_applied_tick = T` ONLY when `is_tick_final == true` arrives with zero missing parts, then emits `MergeHandoffMessage::Ack { merge_id, last_applied_tick }` to the retiring Arbiter and `ArbiterControlMessage::MergeReady { merge_id, arbiter_id, last_applied_tick }` to the Mesh Controller.
 
-### Phase 4: Atomic `Commit` at `cutover_tick`
+### Phase 4: Atomic Fenced `Commit` at `cutover_tick`
 Upon receiving `ArbiterControlMessage::MergeReady`, the Mesh Controller schedules `cutover_tick`, advances `topology_epoch`, emits `ControllerCommand::CommitMerge`, `MergeHandoffMessage::Commit { merge_id, topology_epoch, cutover_tick }`, and broadcasts `ControllerCommand::UpdateNeighbors` to adjacent cells.
 
-At `current_tick == cutover_tick`:
+**Mandatory Final-Delta Cutover Fence:** Retiring Arbiter completes tick `cutover_tick - 1` and emits all WAL parts through `(tick = cutover_tick - 1, is_tick_final = true)` before ceasing authoritative simulation at `cutover_tick`. Absorbing Arbiter promotes staged state ONLY when **both** `current_tick >= cutover_tick` **and** `last_applied_tick == cutover_tick - 1` (if the final WAL part is still in flight at `cutover_tick`, absorbing Arbiter buffers arriving proposals for retiring bounds in `next_tick_stale_buffer` for up to `MAX_EVENT_AGE_TICKS`, else triggers `MergeHandoffMessage::Abort`):
 
 1. **Entity Collision Check:** Absorbing Arbiter verifies no `EntityId` in the staged snapshot already exists in its authoritative `entities` map. Any duplicate `EntityId` is a protocol fault that MUST trigger `MergeHandoffMessage::Abort` (`NET-02`).
-2. **Atomic Ghost → Authoritative Promotion (`DET-02`):** For every imported `EntityRecord`, absorbing Arbiter removes any matching local `GhostState2D` and inserts the authoritative `EntityRecord` in the **same frame**—never holding both simultaneously.
+2. **Atomic Ghost → Authoritative Promotion (`DET-02`):** For every imported `EntityRecord`, absorbing Arbiter removes any matching local `GhostState2D` and inserts the authoritative `EntityRecord` (preserving engine-owned `EntityCore` fields including `edge_node_id`, `session_id`, `last_acked_client_seq`, `handoff_seq`, and `logout_fuse_ticks`) in the **same frame**—never holding both simultaneously.
 3. **Projectile Deduplication:** Imported `ProjectileActor` instances deduplicate by `projectile_id`; no duplicate simulation occurs.
-4. **Deterministic Idempotency Ledger Union (`MEM-02`):** Absorbing Arbiter merges each `LedgerBucketSnapshot` and WAL `ledger_entries` / `saturated_ledger_ticks` per [`../engine/spatial-arbiter/idempotency-ledger.md`](../engine/spatial-arbiter/idempotency-ledger.md) §4:
-   - Apply the `MAX_FUTURE_SKEW_TICKS` (`15`) future-tick guard: defer buckets/entries with `0 < tick_bucket - current_tick <= 15` until `current_tick >= tick_bucket` (applied immediately after `on_tick_start` clears the slot so imported keys are never wiped), and discard snapshots where `current_tick - bucket.tick_bucket >= MAX_EVENT_AGE_TICKS`.
+4. **Deterministic Idempotency Ledger Union (`MEM-02`):** Absorbing Arbiter merges each `LedgerBucketSnapshot`, WAL `ledger_entries` / `saturated_ledger_ticks`, and `entity_saturation_latches` per [`../engine/spatial-arbiter/idempotency-ledger.md`](../engine/spatial-arbiter/idempotency-ledger.md) §4:
+   - Apply the bounded `MAX_FUTURE_SKEW_TICKS` (`15`) future-tick guard: defer buckets/entries with `0 < tick_bucket - current_tick <= 15` in per-tick bounded `deferred_buckets` (preserving `saturated_fail_closed`) until `current_tick >= tick_bucket`, and discard snapshots where `current_tick - bucket.tick_bucket >= MAX_EVENT_AGE_TICKS`.
    - Map to local slot `idx = bucket.tick_bucket % MAX_EVENT_AGE_TICKS` (immune to array phase drift).
    - Insert each key in ascending order (`DET-02`): check duplicate **before** capacity (`Duplicate` never trips overflow).
-   - **Fail-Closed Overflow Latch:** If inserting an unseen key exceeds `idempotency_bucket_capacity`, OR if `bucket.saturated_fail_closed == true`, the absorbing Arbiter MUST latch **`saturated_fail_closed = true`** on its target bucket and increment `merge_overflow_drop_count`. Any late RUDP replay of a dropped key within `MAX_EVENT_AGE_TICKS` fails closed (`Overflow`).
-5. **Retiring Arbiter Redirect & Drain:** Retiring Arbiter broadcasts a final `DownstreamPayload::TopologyUpdate` (`redirect_arbiter_id = absorbing_arbiter_id`, `topology_epoch`) to all connected Edge Proxy Actors (`../engine/edge-node/proxy-actor.md`), then enters forwarding-only drain for `MAX_EVENT_AGE_TICKS`.
+   - **Fail-Closed Overflow Latch:** If inserting an unseen key exceeds `idempotency_bucket_capacity`, OR if `bucket.saturated_fail_closed == true`, the absorbing Arbiter MUST latch **`saturated_fail_closed = true`** on its target bucket and increment `merge_overflow_drop_count`. Imported `entity_saturation_latches` merge by taking `max(existing_expiry, imported.expires_at_tick)`.
+5. **Retiring Arbiter Redirect & Drain:** Retiring Arbiter broadcasts a final cell-wide `DownstreamPayload::TopologyUpdate { target_entity_id: None, redirect_arbiter_id: Some(absorbing_arbiter_id), topology_epoch, ... }` to all connected Edge Proxy Actors (`../engine/edge-node/proxy-actor.md`), then enters forwarding-only drain for `MAX_EVENT_AGE_TICKS`.
 
 ---
 

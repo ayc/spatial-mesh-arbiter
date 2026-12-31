@@ -28,7 +28,7 @@ Each registered Arbiter ID resides in exactly one Controller-tracked state:
 
 1. An idle Arbiter process boots, loads the active baseline assets (matching `current_data_epoch` and current `auth_epoch`), and binds its UDP and TCP endpoints.
 2. It opens a framed TCP control connection to the Mesh Controller ([`ADR-0006`](../../decisions/0006-transport-and-spec-versioning.md)) and sends `ArbiterControlMessage::RegisterArbiter { arbiter_id, udp_endpoint, tcp_endpoint, data_epoch }` (`WireMessageType::ARBITER_CONTROL_MESSAGE`) advertising its routable endpoints.
-3. The Controller validates/assigns a unique `arbiter_id: u32` (never reused while any prior session or Ghost reference may exist) and appends it to the **`Ready`** Warm Pool.
+3. The Controller validates/assigns a unique `arbiter_id: u32` strictly satisfying **`1 <= arbiter_id < (1 << 31)`** (never reused while any prior session or Ghost reference may exist, guaranteeing zero transient `EntityId` collisions per [`primitives.yaml`](../../schemas/engine/primitives.yaml)) and appends it to the **`Ready`** Warm Pool.
 
 ---
 

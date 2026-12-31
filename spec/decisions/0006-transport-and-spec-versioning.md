@@ -32,7 +32,7 @@ Every UDP datagram on **Edge ↔ Arbiter** and **Arbiter ↔ Arbiter** links MUS
 | :--- | :--- | :--- | :--- | :--- |
 | `0` | `wire_version` | `u16` LE | 2 | Must match supported `wire_protocol_version`. |
 | `2` | `channel` | `u8` | 1 | `0` = `Unreliable` (Ghosts, movement); `1` = `ReliableUnordered` (proposals, impacts, handoffs). Other values rejected. |
-| `3` | `auth_epoch` | `u32` LE | 4 | Key-rotation epoch; stale epochs MUST be rejected. |
+| `3` | `auth_epoch` | `u32` LE | 4 | Key-rotation epoch; accepts `current_auth_epoch` and `current_auth_epoch - 1` during the 2-epoch grace window (`RotateAuthKey`), rejecting all older or unknown epochs. |
 | `7` | `sender_id` | `u32` LE | 4 | Authenticated sender node identifier. |
 | `11` | `seq` | `u64` LE | 8 | Monotonic **per-`(sender_id, dest_id, channel)`** packet sequence / nonce (independent sequence spaces for channel `0` and channel `1` per peer link, starting at `1`). |
 | `19` | `ack_seq` | `u64` LE | 8 | Highest received **`ReliableUnordered` (`channel = 1`)** sequence number from peer (`0` if none received yet). |
@@ -45,7 +45,7 @@ Followed immediately at offset `63` by `payload_bytes` (canonical envelope per `
 - **Verification Gate:** Receivers MUST verify `wire_version`, `auth_epoch`, constant-time `hmac_tag`, and per-`(sender_id, dest_id, channel)` replay/sequence rules **before** passing the payload to any inbound queue or reliable-channel retransmission buffer.
 - **Channel & Retransmission Semantics:**
   - `Unreliable` (`0`) uses its own monotonic sequence space per peer link (drop stale/replayed sequences, zero retransmission) and NEVER advances or evicts `ReliableUnordered` acknowledgements.
-  - `ReliableUnordered` (`1`) uses its own independent monotonic sequence space per peer link, a bounded in-flight window of **`RUDP_RELIABLE_WINDOW = 32`** unacknowledged sequences (`MEM-01`), and deduplicates by `(sender_id, reliable_seq)` without enforcing head-of-line ordering.
+  - `ReliableUnordered` (`1`) uses its own independent monotonic sequence space per peer link, bounded by a **strict sequence-span sliding window of `RUDP_RELIABLE_WINDOW = 32`** (`MEM-01`): the sender MUST NOT transmit a new reliable packet with `seq >= oldest_unacked_seq + RUDP_RELIABLE_WINDOW` (guaranteeing every unacknowledged packet stays representable within the 32-bit `(ack_seq, ack_bits)` bitmap, with zero bitmap eviction), and receivers deduplicate by `(sender_id, reliable_seq)` without enforcing head-of-line ordering.
   - **ACK Cadence & Standalone ACK:** Receivers piggyback `(ack_seq, ack_bits)` on every outbound datagram to that peer; if a peer has received an unacknowledged reliable packet and sends no data packet within **`1` tick (`16 ms`)**, it MUST emit a standalone ACK-only datagram carrying `WireMessageType::RUDP_ACK_ONLY` (`0`, empty payload) on `channel = 0`.
   - **RTO & Backoff:** Unacknowledged `ReliableUnordered` packets retransmit after **`RUDP_INITIAL_RTO_TICKS = 3` ticks (`50 ms`)**, doubling per retry up to **`RUDP_MAX_RTO_TICKS = 30` ticks (`500 ms`)**, and fail/abort after the link liveness window (`180` ticks / `3 s`).
   - Because `Unreliable` ghost bursts never consume `ReliableUnordered` sequence numbers, high ghost volume cannot starve reliable handoff or relay acknowledgements.

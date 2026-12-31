@@ -63,6 +63,19 @@ types:
           - { name: handoff_id, type: uuid }
           - { name: handoff_seq, type: u64 }
           - { name: reason, type: u8 }
+      - id: 4
+        name: CommitAck
+        doc: "Receiver confirmation after promoting final_snapshot; sender retains rollback recovery until CommitAck arrives."
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: handoff_seq, type: u64 }
+
+  EntitySaturationLatch:
+    kind: record
+    doc: "Per-entity fail-closed idempotency saturation latch carried across handoff, split, and merge without contaminating unrelated Arbiter buckets."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: expires_at_tick, type: u64 }
 
   EntityLedgerKey:
     kind: record
@@ -74,7 +87,7 @@ types:
 
   EntitySnapshot:
     kind: record
-    doc: "Authoritative entity state and recent dedupe keys for boundary handoff (sets recent_ledger_saturated=true if entity exceeded 64 impacts within 60 ticks)."
+    doc: "Authoritative entity state and recent dedupe keys for boundary handoff. When recent_ledger_saturated is true, receiver installs a per-entity EntitySaturationLatch expiring after MAX_EVENT_AGE_TICKS without latching global buckets."
     fields:
       - { name: record, type: EntityRecord }
       - { name: source_arbiter_id, type: u32 }
@@ -87,7 +100,7 @@ types:
   EntityHandoffMessage:
     kind: enum
     tag_type: u8
-    doc: "Three-phase boundary handoff protocol messages for EntityRecord ownership with fencing and final-state commit."
+    doc: "Four-step boundary handoff protocol messages for EntityRecord ownership with fencing, final-state commit, and CommitAck."
     variants:
       - id: 0
         name: Prepare
@@ -119,6 +132,12 @@ types:
           - { name: handoff_id, type: uuid }
           - { name: handoff_seq, type: u64 }
           - { name: reason, type: u8 }
+      - id: 4
+        name: CommitAck
+        doc: "Receiver confirmation after promoting final_snapshot; sender retains rollback state until CommitAck arrives."
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: handoff_seq, type: u64 }
 
   SnapshotChunk:
     kind: record
@@ -146,14 +165,17 @@ types:
       - { name: zones, type: "vec<ZoneActor>", max_len: 512 }
       - { name: pending_global_events, type: "vec<GlobalEventEnvelope>", max_len: 64 }
       - { name: ledger_buckets, type: "vec<LedgerBucketSnapshot>", max_len: 64 }
+      - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 4096 }
 
   SplitWalDelta:
     kind: record
-    doc: "Lossless per-tick authoritative state delta emitted during split catch-up (streamed over TCP or fragmented via WalDeltaChunk over RUDP)."
+    doc: "Lossless per-tick authoritative state delta part emitted during split catch-up. Large ticks emit multiple ordered parts (seq_in_tick = 0, 1, ...) ending with is_tick_final = true so full 4096/4096/512/8192 ticks transfer losslessly."
     fields:
       - { name: split_id, type: uuid }
       - { name: topology_epoch, type: u32 }
       - { name: tick, type: u64 }
+      - { name: seq_in_tick, type: u16, doc: "0-based strictly ascending fragment ordinal within tick." }
+      - { name: is_tick_final, type: bool, doc: "True on the final WAL delta part for this tick; cutover fences on tick == cutover_tick - 1 && is_tick_final." }
       - { name: tick_seed, type: u64, doc: "Recorded deterministic RNG seed for this tick (DET-03)." }
       - { name: entity_updates, type: "vec<EntityRecord>", max_len: 1024 }
       - { name: removed_entities, type: "vec<EntityId>", max_len: 1024 }
@@ -164,6 +186,7 @@ types:
       - { name: pending_global_events, type: "vec<GlobalEventEnvelope>", max_len: 32 }
       - { name: ledger_entries, type: "vec<EntityLedgerKey>", max_len: 1024 }
       - { name: saturated_ledger_ticks, type: "vec<u64>", max_len: 64 }
+      - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 1024 }
 
   SplitHandoffMessage:
     kind: enum
@@ -219,14 +242,17 @@ types:
       - { name: zones, type: "vec<ZoneActor>", max_len: 512 }
       - { name: pending_global_events, type: "vec<GlobalEventEnvelope>", max_len: 64 }
       - { name: ledger_buckets, type: "vec<LedgerBucketSnapshot>", max_len: 64 }
+      - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 4096 }
 
   MergeWalDelta:
     kind: record
-    doc: "Lossless per-tick authoritative state delta emitted during merge catch-up (streamed over TCP or fragmented via WalDeltaChunk over RUDP)."
+    doc: "Lossless per-tick authoritative state delta part emitted during merge catch-up. Large ticks emit multiple ordered parts (seq_in_tick = 0, 1, ...) ending with is_tick_final = true so full 4096/4096/512/8192 ticks transfer losslessly."
     fields:
       - { name: merge_id, type: uuid }
       - { name: topology_epoch, type: u32 }
       - { name: tick, type: u64 }
+      - { name: seq_in_tick, type: u16, doc: "0-based strictly ascending fragment ordinal within tick." }
+      - { name: is_tick_final, type: bool, doc: "True on the final WAL delta part for this tick; cutover fences on tick == cutover_tick - 1 && is_tick_final." }
       - { name: tick_seed, type: u64, doc: "Recorded deterministic RNG seed for this tick (DET-03)." }
       - { name: entity_updates, type: "vec<EntityRecord>", max_len: 1024 }
       - { name: removed_entities, type: "vec<EntityId>", max_len: 1024 }
@@ -237,6 +263,7 @@ types:
       - { name: pending_global_events, type: "vec<GlobalEventEnvelope>", max_len: 32 }
       - { name: ledger_entries, type: "vec<EntityLedgerKey>", max_len: 1024 }
       - { name: saturated_ledger_ticks, type: "vec<u64>", max_len: 64 }
+      - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 1024 }
 
   MergeHandoffMessage:
     kind: enum

@@ -18,7 +18,7 @@ This specification resolves both `T2-03` (operator/CD trigger, transport URIs, c
 ## 2. Authenticated Trigger & `DataEpochManifest` (`T2-03`)
 
 1. **Authorized operator / CD trigger:** Only an authenticated operator CLI or CI/CD control-plane client presenting valid operator credentials (mTLS / signed admin token) may initiate a new Data Epoch on the Mesh Controller.
-2. **Monotonic epoch rule:** The Controller MUST reject any requested `new_epoch <= current_data_epoch` (duplicate/rollback triggers require publishing a new strictly higher `new_epoch` pointing at the desired prior artifact).
+2. **Monotonic & sequential rollout rule:** The Controller MUST reject any requested `new_epoch <= current_data_epoch` (duplicate/rollback triggers require publishing a new strictly higher `new_epoch` pointing at the desired prior artifact) and MUST allow **at most one active Data Epoch rollout in flight at a time** (rejecting overlapping `PrepareDataEpoch` triggers until the active rollout converges or aborts, ensuring `previous_active_epoch` always covers all in-flight pinned actors).
 3. **Manifest record (`envelopes.yaml`):** The Controller broadcasts `ControllerCommand::PrepareDataEpoch { manifest }` over TCP to every `Allocated` and `Ready` Arbiter:
 
 | Field | Type | Constraint |
@@ -80,4 +80,4 @@ At **Step 1** of every 60Hz tick ([`tick-loop.md`](../spatial-arbiter/tick-loop.
 
 ## 5. Mandatory Graceful Old-Epoch Retention
 
-After swapping to `new_epoch`, an Arbiter **MUST** retain the read-only previous epoch handle (`new_epoch - 1`) until all in-flight pinned `ProjectileActor`, `ZoneActor`, `ActiveStatusEffect`, and `pending_global_events` entries referencing `new_epoch - 1` complete or expire (bounded by the deployment's maximum actor/event horizon), then release the old handle off-tick (no heavy deallocation spikes inside `tick()`). This guarantees that a global event or projectile scheduled immediately before an epoch swap executes cleanly under its pinned epoch without stalling or wedging.
+After swapping from `previous_active_epoch` to `new_epoch` (even across non-consecutive numeric jumps such as `5 -> 7`), an Arbiter **MUST** retain the read-only handle for **`previous_active_epoch`** until all in-flight pinned `ProjectileActor`, `ZoneActor`, and `pending_global_events` entries (plus any game-plugin epoch-pinned timers within the bounded actor/event horizon) referencing `previous_active_epoch` complete or expire, then release the old handle off-tick (no heavy deallocation spikes inside `tick()`). This guarantees that any global event or projectile scheduled immediately before an epoch swap executes cleanly under its pinned epoch without stalling, wedging, or leaking game-specific types into the engine (`BOUND-01`).

@@ -77,9 +77,10 @@
 
 ---
 
-## Intentional v2 Architectural Simplifications
+## Intentional v2 Architectural Refinements
 
-The following two legacy v1 draft mechanisms were deliberately simplified during v2 migration (all other legacy defaults and wire contracts were preserved verbatim):
+The following three legacy v1 draft mechanisms were deliberately refined during v2 migration (all legacy `BootConfig` / `LiveConfig` defaults, NPC tier priorities, and combat/meta contracts remain preserved):
 
 1. **Binary Parent-Retains-Half Split (`spec/protocols/split.md`, `spec/engine/mesh-controller/split-merge.md`):** Legacy drafts described spawning two fresh child Arbiters per split (`child_a`, `child_b`) and retiring the parent. v2 locks a **single-child binary split** where the parent retains `parent_bounds` and allocates one warm-pool `child_arbiter_id` for `child_bounds`, cutting warm-pool consumption and state-copy bandwidth in half while preserving zero-downtime surrogate catch-up (`SplitWalDelta`).
 2. **Retirement of `ApplyCrossServerAura` (`spec/engine/spatial-arbiter/projectiles.md`, `spec/engine/mesh-controller/global-events.md`):** Legacy `ApplyCrossServerAura` was an ARPG-specific internal message violating `BOUND-01`. In v2, persistent area effects use game-blind `ZoneActor` + `OpaqueRelay` (for border strips) and `GlobalEventRequest` / `GlobalEventEnvelope` (for wide-area multi-cell effects).
+3. **Metronome Closed-Loop Convergence Tuning (`spec/engine/spatial-arbiter/metronome.md`):** Legacy drafts paired `1 Hz` sync heartbeats with a `50 us/tick` gain, which failed to close a `±10`-tick lag inside the 5-second SLA (`Scenario P`). v2 locks `SYNC_HEARTBEAT_INTERVAL_TICKS = 6` (`10 Hz`) and `200 us/tick` gain (clamped to `±1000 us/frame`), mathematically proving 2.6–3.7s convergence under latency and clock drift.

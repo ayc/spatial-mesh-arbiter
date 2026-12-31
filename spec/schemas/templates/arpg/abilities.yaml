@@ -135,6 +135,17 @@ types:
       - { name: cascade_ability_id, type: "option<u32>" }
       - { name: target_filters, type: "vec<u16>", max_len: 16 }
 
+  ArpgCrossSeamHitPayload:
+    kind: record
+    doc: "Canonical ARPG OpaqueRelay payload emitted by on_projectile_hit when striking a neighbor-owned Ghost (<= 4096 B cap)."
+    fields:
+      - { name: projectile_id, type: EntityId }
+      - { name: owner_id, type: EntityId }
+      - { name: impact_position, type: Vec2F }
+      - { name: impact_direction, type: Vec2F }
+      - { name: context, type: CombatContext }
+      - { name: cascade_ability_id, type: "option<u32>" }
+
   ArpgZonePayload:
     kind: record
     doc: "Opaque game_payload packed inside engine ZoneActor.game_payload."

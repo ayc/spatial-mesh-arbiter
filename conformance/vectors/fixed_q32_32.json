@@ -271,6 +271,26 @@
       "theta_rad": 3373259426,
       "expected_cos": 3036985183,
       "expected_sin": 3036999162
+    },
+    {
+      "theta_rad": 8995358470,
+      "expected_cos": -2147331458,
+      "expected_sin": 3719533039
+    },
+    {
+      "theta_rad": 16866297131,
+      "expected_cos": -3036985183,
+      "expected_sin": -3036999162
+    },
+    {
+      "theta_rad": 23612815983,
+      "expected_cos": 3036985183,
+      "expected_sin": -3036999162
+    },
+    {
+      "theta_rad": 189598542,
+      "expected_cos": 4290783123,
+      "expected_sin": 189536968
     }
   ]
 }

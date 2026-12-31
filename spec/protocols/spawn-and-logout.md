@@ -22,7 +22,7 @@ The Spawn Handshake bootstraps a client session onto a Spatial Arbiter without p
    - Meta queries the Mesh Controller R-Tree (`../engine/mesh-controller/rtree-topology.md`) for the target `arbiter_id` owning `EntityCore.position`.
 4. **Epoch Alignment & `SpawnEntity`:**
    - Meta aligns `data_epoch` with the target Arbiter (`RetryableEpochLag` retry if the Arbiter lags by 1 epoch during an active rollout; `data-epoch-rollout.md`).
-   - Meta dispatches `MeshInternalEvent::SpawnEntity(SoftStateSnapshot)` (`entity_id`, `core`, `game_ext`, `snapshot_tick`, `data_epoch`) to `arbiter_id`.
+   - Meta dispatches `MeshInternalEvent::SpawnEntity { event_id, snapshot: SoftStateSnapshot }` (`entity_id`, `core` initialized with `edge_node_id`, `session_id`, `last_acked_client_seq = 0`, `handoff_seq = 0`, `logout_fuse_ticks = None`, `game_ext`, `snapshot_tick`, `data_epoch`) to `arbiter_id`. The Arbiter deduplicates `SpawnEntity` by `event_id` (`ADR-0002`) so redelivery can never resurrect an already-despawned entity.
 5. **Arbiter Insertion & Session Commit:**
    - Target Arbiter inserts `EntityRecord` into its ascending `EntityId` map at the start of its next 60Hz tick (`DET-02`).
    - Meta writes `SessionMapping { session_id, account_id, entity_id, edge_node_id, arbiter_id, data_epoch, status: SessionStatus::Active, created_tick }`.
@@ -41,13 +41,13 @@ Logout is an engine-owned session lifecycle protocol (`ADR-0003` §6.5):
 2. Edge Proxy verifies active session state, determines `is_safe_zone: bool` from authoritative zone geometry (never trusting client claims), and sends `ActionProposal` carrying `EngineAction::InitiateLogout { is_safe_zone }` over `RudpChannel::ReliableUnordered` (`MeshAuthHeader`, `NET-03`) to the owning Arbiter.
 
 ### 2.2 Path A — Safe-Zone Instant Logout (`is_safe_zone == true`)
-1. At the next 60Hz tick, the Arbiter validates ownership of `entity_id`, removes `EntityRecord` immediately (emitting any template-triggered persistence via `HardEventRecord` off-tick), and sends `DownstreamPayload::EntityDespawn { entity_id }` to the Edge Proxy.
+1. At the next 60Hz tick, the Arbiter validates ownership of `entity_id`, removes `EntityRecord` immediately (emitting any template-triggered persistence via `HardEventRecord` off-tick), and sends `DownstreamPayload::EntityDespawn { observer_entity_id: entity_id, entity_id }` to the owning Edge Proxy (plus per-observer `EntityDespawn { observer_entity_id, entity_id }` to every observing entity whose interest set included `entity_id`).
 2. Edge Proxy notifies Meta Session Manager to delete `SessionMapping`, sends `EdgeEnvelope::LogoutComplete { reason }` to the client, and closes the WebSocket cleanly.
 
 ### 2.3 Path B — Wilderness 60-Second Fuse (`is_safe_zone == false`)
-1. Arbiter arms a **`60`-second (`3600`-tick)** logout fuse on the entity while keeping it simulated in-world (`EntityCore.is_active == true`).
-2. Edge Proxy informs the client of the pending countdown (client may disconnect or wait; if the client reconnects or resumes before fuse expiry via `AuthRequest { resume_session_id }`, the Arbiter cancels the fuse and retains the entity).
-3. On fuse expiry without reconnect/cancellation:
-   - Arbiter despawns `entity_id` and emits `DownstreamPayload::EntityDespawn { entity_id }`.
+1. Arbiter arms the engine-owned **`60`-second (`3600`-tick)** logout fuse (`EntityCore.logout_fuse_ticks = Some(3600)`, decremented once per fixed 60Hz tick and preserved across handoff, split, and merge) while keeping the entity simulated in-world (`EntityCore.is_active == true`).
+2. Edge Proxy informs the client of the pending countdown (client may disconnect or wait; if the client reconnects or resumes before fuse expiry via `AuthRequest { resume_session_id }`, the Arbiter clears `EntityCore.logout_fuse_ticks = None` and retains the entity).
+3. On fuse expiry (`logout_fuse_ticks == Some(0)`) without reconnect/cancellation:
+   - Arbiter despawns `entity_id` and emits `DownstreamPayload::EntityDespawn { observer_entity_id: entity_id, entity_id }` (plus per-observer `EntityDespawn` to nearby observers).
    - Meta Session Manager cleans up `SessionMapping`.
    - If the client WebSocket remained open, Edge sends `EdgeEnvelope::LogoutComplete { reason }` and closes the socket.

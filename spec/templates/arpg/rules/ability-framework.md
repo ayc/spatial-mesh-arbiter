@@ -57,6 +57,7 @@ The engine simulates [`ProjectileActor` and `ZoneActor`](../../../engine/spatial
 - **`ArpgZonePayload` (`abilities.yaml`):** Carries `context: CombatContext`, `apply_on_enter: bool`, `refresh_effect: bool`, and `target_filters: vec<u16>` (`max_len: 16`).
   - **Stationary zones** (e.g., poison clouds, time bubbles): `attached_entity = None`, pulsing every `pulse_interval_ticks` for `duration_ticks`. Every pulse fires with a fresh deterministic `impact_id` so targets standing inside are hit once per pulse and never double-hit on borders.
   - **Attached auras:** `attached_entity = Some(owner_id)`. Engine updates position every tick before pulse overlap checks (`GAP(T3-03)` governs cross-boundary zone handoff).
+- **Cross-seam Ghost hits:** When `on_projectile_hit` receives `victim_ext == None` (neighbor-owned Ghost target), ARPG packs [`ArpgCrossSeamHitPayload`](../../../schemas/templates/arpg/abilities.yaml) (`projectile_id`, `owner_id`, `impact_position`, `impact_direction`, `context`, `cascade_ability_id`) into `ActionOutcome.outgoing_relays` for `resolve_internal_relay` on the owning Arbiter.
 - **Target filters:** `on_projectile_hit` skips entities whose tags/faction do not match `target_filters` (when non-empty).
 
 ---
@@ -66,7 +67,7 @@ The engine simulates [`ProjectileActor` and `ZoneActor`](../../../engine/spatial
 ### 4.1 Status Effects & Spreads
 
 - Applying `CombatContext.status_effect_id` inserts or refreshes an `ActiveStatusEffect` on the victim's `ArpgEntityExt.active_effects`, pinned to `context.data_epoch`.
-- Periodic DoTs/HoTs pack their pre-rolled `CombatContext` inside `pulse_payload` and tick locally inside the owning Arbiter ([`attributes-and-stats.md`](./attributes-and-stats.md) §5).
+- Periodic DoTs/HoTs pack their compact [`ArpgDotPulsePayload`](../../../schemas/templates/arpg/stats.yaml) (`46` bytes + 2-byte `game_schema_version` prefix = `48` B `<= 64`-byte cap) inside `ActiveStatusEffect.pulse_payload` and tick locally inside `tick_entity` ([`attributes-and-stats.md`](./attributes-and-stats.md) §5).
 - Spreading effects (e.g., plague/infection) check local proximity and emit `OpaqueRelay` frames for nearby Ghost entities via `ActionOutcome.outgoing_relays`.
 
 ### 4.2 Physics Overrides & Hard CC

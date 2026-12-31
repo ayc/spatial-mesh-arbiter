@@ -70,11 +70,13 @@ The Proxy Actor consumes `DownstreamPayload` variants from its owning Arbiter an
 | `DownstreamPayload` | Edge Proxy Action | Outbound `EdgeEnvelope` |
 | :--- | :--- | :--- |
 | `EntityDelta` | Route by `observer_entity_id` to the target Proxy Actor, de-duplicate by monotonic `server_tick`, reconcile prediction (`prediction-rollback.md`), quantize `EntityCore` position/velocity to `NetVec2` (`WireQuantization.NET_COORD_SCALE = 100`) and `facing` to `i32` (`WireQuantization.FACING_QUANTIZED_SCALE = 10000`), carry `game_ext_delta` verbatim (`max_len: 4096`). | `WorldSnapshot` (`EntityDeltaSnapshot`) |
-| `EntityDespawn` | Remove entity from local interpolation buffer and append to snapshot `despawned` list. | `WorldSnapshot.despawned` |
+| `EntityDespawn` | Route by `observer_entity_id` to the target Proxy Actor (distinguishing interest-set exit from self-logout), remove `entity_id` from that observer's interpolation buffer, and append `entity_id` to snapshot `despawned` list. | `WorldSnapshot.despawned` |
 | `ActionAck` | Clear pending `event_id` entry; commit client-visible confirmation if needed. | `Ack` (or state delta) |
 | `ActionFailed` | Clear pending `event_id` entry; roll back optimistic client prediction and map `reason_code` to `RejectReason`. | `Reject(EdgeReject)` |
 | `GameNotification` | Forward opaque `NotificationFrame.payload` targeting `entity_id` without inspection (`BOUND-01`). | `MetaResponse` / game notification frame |
 | `DilationTelemetry` | Update cached `dilation_factor` and `entity_count`; forward inside `WorldSnapshot.dilation_factor`. | `WorldSnapshot.dilation_factor` |
+| `TopologyUpdate` | If `target_entity_id == Some(id)`, update/redirect only that entity's Proxy Actor; if `None`, apply cell-wide to all Proxy Actors routed to the sending Arbiter. | Cache update / upstream redirect |
+| `P2pPeerList` | Route by `observer_entity_id` to update that Proxy Actor's bounded P2P visual hint peer table (`p2p-visual-layer.md`). | Internal P2P peer table |
 
 ### 4.1 Snapshot Ordering & Bounds (`DET-02`, `MEM-01`)
 

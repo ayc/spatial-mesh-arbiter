@@ -53,6 +53,7 @@
       "new_vy": 0,
       "source_tick": 101,
       "movement_class": "Normal",
+      "is_keyframe": false,
       "obstacles": [],
       "expected_result": "AcceptHealthy"
     },
@@ -68,6 +69,7 @@
       "new_vy": 0,
       "source_tick": 110,
       "movement_class": "Normal",
+      "is_keyframe": false,
       "obstacles": [],
       "expected_result": "AcceptHealthy"
     },
@@ -83,6 +85,7 @@
       "new_vy": 0,
       "source_tick": 101,
       "movement_class": "Normal",
+      "is_keyframe": false,
       "obstacles": [],
       "expected_result": "DegradeGhost"
     },
@@ -98,6 +101,7 @@
       "new_vy": 0,
       "source_tick": 101,
       "movement_class": "HighSpeed",
+      "is_keyframe": false,
       "obstacles": [],
       "expected_result": "AcceptHealthy"
     },
@@ -113,6 +117,7 @@
       "new_vy": 0,
       "source_tick": 101,
       "movement_class": "HighSpeed",
+      "is_keyframe": false,
       "obstacles": [
         [
           4294967296,
@@ -135,6 +140,46 @@
       "new_vy": 0,
       "source_tick": 101,
       "movement_class": "Teleport",
+      "is_keyframe": false,
+      "obstacles": [
+        [
+          4294967296,
+          -8589934592,
+          8589934592,
+          8589934592
+        ]
+      ],
+      "expected_result": "AcceptSnap"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 51539607552,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 17179869184,
+      "new_y": 0,
+      "new_vx": 51539607552,
+      "new_vy": 0,
+      "source_tick": 125,
+      "movement_class": "Normal",
+      "is_keyframe": false,
+      "obstacles": [],
+      "expected_result": "DegradeGhost"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 25769803776,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 10737418240,
+      "new_y": 0,
+      "new_vx": 25769803776,
+      "new_vy": 0,
+      "source_tick": 101,
+      "movement_class": "Normal",
+      "is_keyframe": true,
       "obstacles": [
         [
           4294967296,

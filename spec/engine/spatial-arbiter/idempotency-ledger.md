@@ -22,6 +22,8 @@ Because the engine is game-blind (`BOUND-01`), the ledger stores only deduplicat
 | `MAX_EVENT_AGE_TICKS` | `LedgerLimits` in [`primitives.yaml`](../../schemas/engine/primitives.yaml) | `60` | Fixed ring horizon (1 second at 60Hz). |
 | `idempotency_bucket_capacity` | `BootConfig` in [`config.yaml`](../../schemas/engine/config.yaml) | `8192` | Maximum distinct keys stored in any single tick bucket. |
 | `buckets[0..60]` | Runtime ring | Empty | Fixed array of `MAX_EVENT_AGE_TICKS` buckets; each holds `entries` (ordered unique set of `(impact_id, target_id)`) and `saturated_fail_closed: bool`. |
+| `deferred_buckets` | Bounded map (`<= 15` future ticks) | Empty | Future-tick import staging map `tick -> BoundedBucket` (each capped at `idempotency_bucket_capacity` entries + `saturated_fail_closed: bool`, `MEM-01`). |
+| `entity_saturation_latches` | Ordered map (`EntityId -> u64`) | Empty | Per-entity fail-closed expiry tick (`expires_at_tick`) installed on saturated single-entity handoff without latching global Arbiter buckets. |
 | `overflow_drop_count` | Telemetry counter (`u64`) | `0` | Incremented on each live `try_record` returning `Overflow`. |
 | `merge_overflow_drop_count` | Telemetry counter (`u64`) | `0` | Incremented on each merge-imported key returning `Overflow`. |
 
@@ -70,9 +72,15 @@ function on_tick_start(ledger, current_tick: u64):
     idx = current_tick % MAX_EVENT_AGE_TICKS
     ledger.buckets[idx].entries.clear()
     ledger.buckets[idx].saturated_fail_closed = false
+    // Prune expired per-entity handoff saturation latches
+    remove all (eid, expires_at) from ledger.entity_saturation_latches where expires_at <= current_tick
+    // Drain any bounded deferred future-tick imports that are now due (never wiped by clear above)
+    for tick in ascending(keys(ledger.deferred_buckets)) where tick <= current_tick:
+        staged = ledger.deferred_buckets.pop(tick)
+        merge_bucket_snapshot(ledger, current_tick, tick, staged.entries, staged.saturated_fail_closed)
 ```
 
-Clearing `saturated_fail_closed` on slot rotation ensures that a transient overload burst at tick `T` recovers automatically at tick `T + MAX_EVENT_AGE_TICKS` without operator intervention.
+Clearing `saturated_fail_closed` on slot rotation and expiring `entity_saturation_latches` after `MAX_EVENT_AGE_TICKS` ensures that a transient overload burst at tick `T` recovers automatically at tick `T + MAX_EVENT_AGE_TICKS` without operator intervention and never spreads across unrelated Arbiters.
 
 ### 3.3 Bucket Insertion Rule (`try_insert`)
 
@@ -97,7 +105,7 @@ function try_insert(bucket, key: (uuid, EntityId), capacity: u32) -> LedgerInser
 ### 3.4 Live Event Recording (`try_record`)
 
 ```text
-function try_record(ledger, current_tick: u64, impact_tick: u64, key) -> LedgerInsertResult | Expired | DeferUntilTick:
+function try_record(ledger, current_tick: u64, impact_tick: u64, key: (uuid, EntityId)) -> LedgerInsertResult | Expired | DeferUntilTick:
     if impact_tick > current_tick:
         if impact_tick - current_tick > MAX_FUTURE_SKEW_TICKS:
             return Expired
@@ -107,7 +115,20 @@ function try_record(ledger, current_tick: u64, impact_tick: u64, key) -> LedgerI
         return Expired
 
     idx = impact_tick % MAX_EVENT_AGE_TICKS
-    result = try_insert(ledger.buckets[idx], key, ledger.capacity)
+    bucket = ledger.buckets[idx]
+    (_, target_id) = key
+
+    // 1. Duplicate always beats Overflow (even under global or per-entity saturation)
+    if key in bucket.entries:
+        return Duplicate
+
+    // 2. Per-entity handoff saturation latch (isolated strictly to target_id)
+    if target_id in ledger.entity_saturation_latches and current_tick < ledger.entity_saturation_latches[target_id]:
+        ledger.overflow_drop_count += 1
+        return Overflow
+
+    // 3. Bucket capacity / global bucket saturation
+    result = try_insert(bucket, key, ledger.capacity)
     if result == Overflow:
         ledger.overflow_drop_count += 1
     return result
@@ -135,13 +156,26 @@ function merge_bucket_snapshot(
     entries: ordered_list<(uuid, EntityId)>,
     source_saturated: bool,
 ) -> MergeReport:
-    // Future-tick guard (identical to try_record): never insert into a future slot
-    // before on_tick_start(bucket_tick) clears that slot.
+    // Bounded future-tick guard (MEM-01): stage into per-tick bounded deferred bucket
+    // (<= MAX_FUTURE_SKEW_TICKS ticks, each capped at ledger.capacity keys + saturated flag)
+    // so on_tick_start(bucket_tick) never wipes imported keys or saturation state.
     if bucket_tick > current_tick:
         if bucket_tick - current_tick > MAX_FUTURE_SKEW_TICKS:
             return MergeReport(imported=0, duplicates=0, overflows=0, saturated=false)
-        ledger.deferred_imports.push((bucket_tick, sort_ascending(entries), source_saturated))
-        return MergeReport(imported=0, duplicates=0, overflows=0, saturated=source_saturated)
+        staged = ledger.deferred_buckets.get_or_create(bucket_tick)
+        imported = 0; duplicates = 0; overflows = 0
+        for key in sort_ascending(entries):   // DET-02
+            result = try_insert(staged, key, ledger.capacity)
+            if result == Inserted:
+                imported += 1
+            else if result == Duplicate:
+                duplicates += 1
+            else:
+                overflows += 1
+                ledger.merge_overflow_drop_count += 1
+        if source_saturated:
+            staged.saturated_fail_closed = true
+        return MergeReport(imported, duplicates, overflows, staged.saturated_fail_closed)
 
     if current_tick - bucket_tick >= MAX_EVENT_AGE_TICKS:
         return MergeReport(imported=0, duplicates=0, overflows=0, saturated=false)
@@ -166,8 +200,14 @@ function merge_bucket_snapshot(
     return MergeReport(imported, duplicates, overflows, bucket.saturated_fail_closed)
 ```
 
-- **Deferred future-import drain:** Immediately **after** `on_tick_start(ledger, current_tick)` clears `buckets[current_tick % 60]` in Step 0, drain any `deferred_imports` entries with `bucket_tick <= current_tick` through `merge_bucket_snapshot`. This prevents a slightly lagging receiver from having imported future keys wiped when `current_tick` reaches `bucket_tick`.
-- **Single-entity handoff import:** Importing `EntitySnapshot.recent_ledger_keys` ([`entity-handoff.md`](../../protocols/entity-handoff.md)) MUST pass every `(event_id, target_id, impact_tick)` through the exact same `MAX_FUTURE_SKEW_TICKS` deferral and age-horizon rules. If `EntitySnapshot.recent_ledger_saturated == true`, the receiver MUST latch `saturated_fail_closed = true` on all currently active buckets within `[current_tick - (MAX_EVENT_AGE_TICKS - 1), current_tick]` so overflowed keys (> 64 impacts/sec on one entity) fail closed rather than double-applying.
+- **Bounded deferred future-import drain (`MEM-01`):** `deferred_buckets` holds at most `MAX_FUTURE_SKEW_TICKS` (`15`) tick slots, each capped at `ledger.capacity` keys via `try_insert`. Immediately **after** `on_tick_start(ledger, current_tick)` clears `buckets[current_tick % 60]` in Step 0, due deferred slots (`tick <= current_tick`) merge into the active ring preserving both entries and `saturated_fail_closed`.
+- **Single-entity handoff import (`import_entity_snapshot_keys`):** Importing `EntitySnapshot.recent_ledger_keys` ([`entity-handoff.md`](../../protocols/entity-handoff.md)) routes every `(event_id, target_id, impact_tick)` through `merge_bucket_snapshot` (including bounded future-tick deferral). If `EntitySnapshot.recent_ledger_saturated == true` OR any imported key overflows, the receiver MUST NOT latch global Arbiter buckets; instead it installs a **per-entity** `EntitySaturationLatch` in `ledger.entity_saturation_latches`:
+  ```text
+  max_tick = max(current_tick, max(impact_tick for valid keys in recent_ledger_keys))
+  latch_expiry = max_tick + MAX_EVENT_AGE_TICKS
+  ledger.entity_saturation_latches[entity_id] = max(existing_or_0, latch_expiry)
+  ```
+  This protects **both active and deferred future ticks** for `entity_id` against double-application of omitted keys (> 64 impacts/sec) while guaranteeing zero cross-Arbiter bucket-saturation contagion under high handoff rates.
 
 ### 4.1 Why Latching on Merge Overflow Is Mandatory
 

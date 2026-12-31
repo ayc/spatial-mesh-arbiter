@@ -66,14 +66,14 @@ Every legacy boundary leak between `docs/1-architecture/` and `docs/2-contracts-
 
 | Component | Owner | Exact Fields | Notes / Removed Leaks |
 | :--- | :--- | :--- | :--- |
-| `EntityCore` | **Engine** (`engine.entity_core`) | `entity_id`, `position`, `velocity`, `facing`, `knockback_vel`, `move_speed`, `weight`, `time_scale`, `radius`, `last_movement_tick`, `is_active` (`bool`), `movement_class` | Strictly spatial, kinematic (`m` and `m/s`), and neutral lifecycle. Engine homing, collision, and simulation checks inspect `is_active` instead of `is_dead`. |
-| `EntityExt` (`game_ext`) | **Game Template** (`templates.arpg`, opaque `bytes` to engine) | `hp`, `max_hp`, `resource`, `max_resource`, `is_dead`, `is_invulnerable`, `defense` (`DefensiveStats`), `active_status_effects`, `resurrect_window_ticks`, `logout_fuse_ticks`, `offense` (`OffensiveStats`), `secondary` (`SecondaryAttributes`) | Never read by engine physics, Ghosts, or handoff serialization; carried opaquely across splits, merges, and boundary handoffs. |
+| `EntityCore` | **Engine** (`engine.entity_core`) | `entity_id`, `position`, `velocity`, `facing`, `knockback_vel`, `move_speed`, `weight`, `time_scale`, `radius`, `last_movement_tick`, `is_active` (`bool`), `movement_class`, `group_tag`, `npc_tier`, `edge_node_id`, `session_id`, `last_acked_client_seq`, `handoff_seq`, `logout_fuse_ticks` | Strictly spatial, kinematic (`m` and `m/s`), routing, and neutral lifecycle. Engine homing, collision, and simulation checks inspect `is_active` instead of `is_dead`; engine owns the wilderness/crash `logout_fuse_ticks`. |
+| `EntityExt` (`game_ext`) | **Game Template** (`templates.arpg`, opaque `bytes` to engine) | `hp`, `max_hp`, `resource`, `max_resource`, `level`, `faction_id`, `is_dead`, `offensive` (`OffensiveStats`), `defensive` (`DefensiveStats`), `active_effects`, `cooldowns`, `secondary` (`SecondaryAttributes`), `is_invulnerable`, `resurrect_window_ticks` | Never read by engine physics, Ghosts, or handoff serialization; carried opaquely across splits, merges, and boundary handoffs. |
 
 ### 6.2 `ProjectileActor`
 
 | Owner | Exact Fields | Notes / Removed Leaks |
 | :--- | :--- | :--- |
-| **Engine** (`engine.entity_core`) | `projectile_id`, `owner_id`, `position`, `velocity`, `collision` (`CollisionGeometry`), `homing_target`, `pierce_remaining`, `fuse_remaining_ticks`, `ttl_ticks`, `origin_arbiter_id`, `impact_sequence`, `data_epoch`, `game_payload` (`bytes`) | Engine runs steering (targeting `EntityCore.is_active`), swept collision, boundary handoffs, and fuse/lifetime expiry. Legacy embedded `spell_data: SpellData`, `damage_origin`, and `proc_depth` are **removed** from engine; ARPG packs `CombatContext` / ability metadata inside `game_payload` (never a full `SpellData` dictionary). |
+| **Engine** (`engine.entity_core`) | `projectile_id`, `owner_id`, `position`, `velocity`, `collision` (`CollisionGeometry`), `homing_target`, `pierce_remaining`, `hit_entities`, `fuse_remaining_ticks`, `ttl_ticks`, `origin_arbiter_id`, `impact_sequence`, `data_epoch`, `game_payload` (`bytes`) | Engine runs steering (targeting `EntityCore.is_active`), swept collision, boundary handoffs, and fuse/lifetime expiry. Legacy embedded `spell_data: SpellData`, `damage_origin`, and `proc_depth` are **removed** from engine; ARPG packs `CombatContext` / ability metadata inside `game_payload` (never a full `SpellData` dictionary). |
 
 ### 6.3 `ControllerCommand::ExecuteGlobalEvent`
 

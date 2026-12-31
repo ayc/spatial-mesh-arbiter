@@ -148,6 +148,7 @@ types:
       - { id: 8, name: Unauthenticated }
       - { id: 9, name: PayloadTooLarge }
       - { id: 10, name: TopologyMismatch }
+      - { id: 11, name: GameRuleRejected }
 
   EdgeAck:
     kind: record

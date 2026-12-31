@@ -235,7 +235,7 @@ types:
 
   ArpgEntityExt:
     kind: record
-    doc: "Opaque ARPG game extension carried inside engine EntityRecord.game_ext (ADR-0003 §6.1). Exact worst-case encoded size with 2-byte game_schema_version prefix is 3622 bytes <= 4096 bytes."
+    doc: "Opaque ARPG game extension carried inside engine EntityRecord.game_ext (ADR-0003 §6.1). Exact worst-case encoded size with 2-byte game_schema_version prefix is 3617 bytes <= 4096 bytes."
     fields:
       - { name: hp, type: i64 }
       - { name: max_hp, type: i64 }
@@ -251,7 +251,6 @@ types:
       - { name: secondary, type: SecondaryAttributes }
       - { name: is_invulnerable, type: bool, default: false }
       - { name: resurrect_window_ticks, type: "option<u32>" }
-      - { name: logout_fuse_ticks, type: "option<u32>" }
 
   ArpgEntityDelta:
     kind: record

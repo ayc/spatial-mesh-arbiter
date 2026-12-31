@@ -9,10 +9,13 @@ Enforces:
      no unresolved type refs, no engine -> templates imports, and BOUND-01 game-blind
      engine schema identifiers.
   2. Worst-case canonical LE encoded wire-size invariants (ADR-0004 + MEM-01):
-     - ArpgEntityExt + 2B version prefix <= EntityRecord.game_ext.max_len (4096)
-     - ArpgEntityDelta + 2B version prefix <= EntityDeltaSnapshot.game_ext_delta.max_len (2048)
-     - HardEventRecord <= DeadLetterRecord.original_payload.max_len (24576)
-     - SnapshotChunk <= 65000 (fits 65507-byte UDP datagram with RUDP + envelope headers)
+     - ArpgEntityExt + 2B prefix <= EntityRecord.game_ext / EntityDelta.game_ext_delta / EntityDeltaSnapshot.game_ext_delta (4096)
+     - ArpgEntityDelta + 2B prefix <= EntityDeltaSnapshot.game_ext_delta (4096)
+     - ArpgDotPulsePayload + 2B prefix <= ActiveStatusEffect.pulse_payload (64)
+     - ArpgProjectilePayload/ArpgZonePayload + 2B <= ProjectileActor/ZoneActor.game_payload (2048)
+     - ArpgGlobalEventPayload/ArpgCrossSeamHitPayload/AbilityCastPayload + 2B <= 4096
+     - ArpgHardEvent + 2B <= HardEventRecord.payload (16384); HardEventRecord/ArbiterCrashedEvent <= DeadLetterRecord.original_payload (40960)
+     - ClientEnvelope / EdgeEnvelope::MetaResponse + 8B <= 65536 (WS cap); UDP-bound frames + 71B <= 65507 (UDP MTU)
   3. Markdown size budgets (AGENTS.md <=100, spec/README.md <=200, engine/templates <=250,
      protocols <=400).
   4. Zero Rust/C-style struct/enum/trait declarations inside spec/**/*.md (BOUND-02).
@@ -244,25 +247,25 @@ def parse_type_expr(type_str: str) -> tuple[str, list[str], bool]:
 
     m = re.fullmatch(r"vec<(.+)>", t)
     if m:
-        inner_kind, refs, _ = parse_type_expr(m.group(1))
-        if inner_kind == "FORBIDDEN":
-            return ("FORBIDDEN", refs, False)
+        inner_kind, refs, inner_var = parse_type_expr(m.group(1))
+        if inner_kind in ("FORBIDDEN", "INVALID") or inner_var:
+            return ("FORBIDDEN" if inner_kind == "FORBIDDEN" else "INVALID", refs or [t], False)
         return ("vec", refs, True)
 
     m = re.fullmatch(r"array<([^,]+),\s*(\d+)>", t)
     if m:
-        inner_kind, refs, _ = parse_type_expr(m.group(1))
+        inner_kind, refs, inner_var = parse_type_expr(m.group(1))
         n = int(m.group(2))
-        if inner_kind == "FORBIDDEN" or n <= 0:
-            return ("FORBIDDEN", refs or [t], False)
+        if inner_kind in ("FORBIDDEN", "INVALID") or inner_var or n <= 0:
+            return ("FORBIDDEN" if inner_kind == "FORBIDDEN" else "INVALID", refs or [t], False)
         return ("array", refs, False)
 
     m = re.fullmatch(r"ordered_map<([^,]+),\s*(.+)>", t)
     if m:
-        k_kind, k_refs, _ = parse_type_expr(m.group(1))
-        v_kind, v_refs, _ = parse_type_expr(m.group(2))
-        if k_kind == "FORBIDDEN" or v_kind == "FORBIDDEN":
-            return ("FORBIDDEN", k_refs + v_refs, False)
+        k_kind, k_refs, k_var = parse_type_expr(m.group(1))
+        v_kind, v_refs, v_var = parse_type_expr(m.group(2))
+        if k_kind in ("FORBIDDEN", "INVALID") or v_kind in ("FORBIDDEN", "INVALID") or k_var or v_var:
+            return ("FORBIDDEN" if "FORBIDDEN" in (k_kind, v_kind) else "INVALID", k_refs + v_refs or [t], False)
         return ("ordered_map", k_refs + v_refs, True)
 
     if re.fullmatch(r"[A-Z][A-Za-z0-9_]*", t):
@@ -376,6 +379,11 @@ def validate_schema_dir(
             continue
         parsed[sf] = doc
 
+        allowed_doc_keys = {"schema_version", "namespace", "imports", "types"}
+        unknown_doc_keys = set(doc.keys()) - allowed_doc_keys
+        if unknown_doc_keys:
+            errors.append(f"{rel}: unknown top-level schema key(s): {sorted(unknown_doc_keys)}.")
+
         if doc.get("schema_version") != expected_grammar_version:
             errors.append(
                 f"{rel}: schema_version={doc.get('schema_version')} != expected {expected_grammar_version}"
@@ -434,6 +442,16 @@ def validate_schema_dir(
         if not isinstance(types_map, dict):
             continue
 
+        allowed_field_keys = {"name", "type", "doc", "max_len", "default"}
+        allowed_variant_keys = {"id", "name", "doc", "fields"}
+        allowed_const_keys = {"name", "value", "doc"}
+        allowed_type_keys = {
+            "newtype": {"kind", "inner", "doc"},
+            "record": {"kind", "fields", "doc"},
+            "enum": {"kind", "tag_type", "variants", "doc"},
+            "const_group": {"kind", "type", "values", "doc"},
+        }
+
         def validate_fields(owner: str, fields: Any) -> dict[str, dict[str, Any]]:
             field_map: dict[str, dict[str, Any]] = {}
             if not isinstance(fields, list):
@@ -443,6 +461,11 @@ def validate_schema_dir(
                 if not isinstance(f, dict) or "name" not in f or "type" not in f:
                     errors.append(f"{rel}: {owner}.fields[{idx}] must have 'name' and 'type'.")
                     continue
+                unknown_fkeys = set(f.keys()) - allowed_field_keys
+                if unknown_fkeys:
+                    errors.append(
+                        f"{rel}: {owner}.fields[{idx}] ('{f['name']}') has unknown attribute(s): {sorted(unknown_fkeys)}."
+                    )
                 fname = str(f["name"])
                 if fname in field_map:
                     errors.append(f"{rel}: {owner} has duplicate field '{fname}'.")
@@ -502,6 +525,12 @@ def validate_schema_dir(
                 errors.append(f"{rel}: type '{tname}' must be a mapping with 'kind'.")
                 continue
             kind = tdef["kind"]
+            if kind in allowed_type_keys:
+                unknown_tkeys = set(tdef.keys()) - allowed_type_keys[kind]
+                if unknown_tkeys:
+                    errors.append(
+                        f"{rel}: type '{tname}' ({kind}) has unknown attribute(s): {sorted(unknown_tkeys)}."
+                    )
             if kind == "newtype":
                 inner = str(tdef.get("inner", ""))
                 k, refs, _ = parse_type_expr(inner)
@@ -527,6 +556,11 @@ def validate_schema_dir(
                     if not isinstance(v, dict) or "id" not in v or "name" not in v:
                         errors.append(f"{rel}: enum '{tname}' variant must have 'id' and 'name'.")
                         continue
+                    unknown_vkeys = set(v.keys()) - allowed_variant_keys
+                    if unknown_vkeys:
+                        errors.append(
+                            f"{rel}: enum '{tname}.{v['name']}' has unknown attribute(s): {sorted(unknown_vkeys)}."
+                        )
                     vid = v["id"]
                     vname = str(v["name"])
                     if is_engine_ns and vname.lower() in ENGINE_FORBIDDEN_IDENTIFIERS:
@@ -558,6 +592,11 @@ def validate_schema_dir(
                     if not isinstance(entry, dict) or "name" not in entry or "value" not in entry:
                         errors.append(f"{rel}: const_group '{tname}' entry must have 'name' and 'value'.")
                         continue
+                    unknown_ckeys = set(entry.keys()) - allowed_const_keys
+                    if unknown_ckeys:
+                        errors.append(
+                            f"{rel}: const_group '{tname}.{entry['name']}' has unknown attribute(s): {sorted(unknown_ckeys)}."
+                        )
                     cname = str(entry["name"])
                     cval = entry["value"]
                     if cname in seen_cnames:
@@ -585,8 +624,83 @@ def validate_schema_dir(
 
     if check_size_budgets and not errors:
         _check_wire_size_budgets(index, errors)
+        _check_canonical_constants_and_defaults(index, errors, root=root)
 
     return index
+
+
+def _check_canonical_constants_and_defaults(
+    index: SchemaIndex, errors: list[str], root: pathlib.Path = REPO_ROOT
+) -> None:
+    def get_const(group: str, name: str) -> Any:
+        tdef = index.types.get(group)
+        if not isinstance(tdef, dict) or tdef.get("kind") != "const_group":
+            return None
+        for entry in tdef.get("values") or []:
+            if entry.get("name") == name:
+                return entry.get("value")
+        return None
+
+    expected_consts = [
+        ("WireMessageType", "RUDP_ACK_ONLY", 0),
+        ("WireMessageType", "P2P_VISUAL_HINT", 42),
+        ("WireQuantization", "NET_COORD_SCALE", 100),
+        ("WireQuantization", "FACING_QUANTIZED_SCALE", 10000),
+        ("LedgerLimits", "MAX_EVENT_AGE_TICKS", 60),
+        ("LedgerLimits", "MAX_CLIENT_WS_FRAME_BYTES", 65536),
+    ]
+    for grp, cname, expected in expected_consts:
+        if grp in index.types:
+            actual = get_const(grp, cname)
+            if actual != expected:
+                errors.append(
+                    f"Canonical constant drift: {grp}::{cname} = {actual!r}, expected {expected!r}."
+                )
+
+    expected_boot_defaults = {
+        "proposal_bucket_capacity": 24,
+        "proposal_bucket_refill_per_tick": 2,
+        "movement_action_token_cost": 1,
+        "discrete_action_token_cost": 3,
+        "max_event_age_ticks": 60,
+        "idempotency_bucket_capacity": 8192,
+        "external_inbox_capacity": 5000,
+        "internal_inbox_capacity": 2000,
+        "controller_inbox_capacity": 256,
+        "stale_proposals_capacity": 1000,
+    }
+    if "BootConfig" in index.record_fields:
+        for fname, expected in expected_boot_defaults.items():
+            fdef = index.record_fields["BootConfig"].get(fname)
+            if not fdef or fdef.get("default") != expected:
+                errors.append(
+                    f"Canonical BootConfig default drift: BootConfig.{fname} = "
+                    f"{fdef.get('default') if fdef else None!r}, expected {expected!r}."
+                )
+
+    # Cross-check spec/ops/configuration-registry.md table defaults against config.yaml
+    cfg_reg = root / "spec" / "ops" / "configuration-registry.md"
+    if cfg_reg.exists() and "BootConfig" in index.record_fields and "LiveConfig" in index.record_fields:
+        all_cfg_fields: dict[str, Any] = {}
+        for rec in ("BootConfig", "LiveConfig", "DilationConfig"):
+            for fname, fdef in index.record_fields.get(rec, {}).items():
+                if "default" in fdef:
+                    all_cfg_fields[fname] = fdef["default"]
+        row_re = re.compile(r"^\|\s*`([a-z0-9_]+)`\s*\|\s*`[^`]+`\s*\|\s*`([^`]+)`\s*\|")
+        for lineno, line in enumerate(cfg_reg.read_text(encoding="utf-8").splitlines(), 1):
+            m = row_re.match(line)
+            if not m:
+                continue
+            key, raw_default = m.group(1), m.group(2).strip()
+            if key not in all_cfg_fields:
+                continue
+            schema_default = all_cfg_fields[key]
+            expected_str = f'"{schema_default}"' if isinstance(schema_default, str) else str(schema_default)
+            if raw_default != expected_str and raw_default.strip('"') != str(schema_default):
+                errors.append(
+                    f"spec/ops/configuration-registry.md:{lineno}: default for '{key}' is `{raw_default}` "
+                    f"but config.yaml declares `{expected_str}`."
+                )
 
 
 def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
@@ -629,6 +743,28 @@ def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
                 f"{worst}B exceeds {enum_type}::{variant_name}.{field_name}.max_len ({cap}B)."
             )
 
+    def check_udp_mtu(type_name: str, variant_name: str | None = None) -> None:
+        # 63B MeshAuthHeader + 8B ADR-0004 envelope header = 71B overhead; IPv4 UDP max = 65507B
+        UDP_MAX_PAYLOAD = 65507 - 71
+        if type_name not in index.types:
+            return
+        if variant_name is None:
+            size = compute_max_wire_bytes(type_name, index)
+            label = type_name
+        else:
+            if type_name not in index.enum_variants or variant_name not in index.enum_variants[type_name]:
+                return
+            tag_bytes = 1 if index.types[type_name].get("tag_type") == "u8" else 2
+            size = tag_bytes + sum(
+                compute_max_wire_bytes(str(f["type"]), index, max_len=f.get("max_len"))
+                for f in index.enum_variants[type_name][variant_name].values()
+            )
+            label = f"{type_name}::{variant_name}"
+        if size > UDP_MAX_PAYLOAD:
+            errors.append(
+                f"MEM-01 UDP MTU overflow: worst-case '{label}' = {size}B (+71B RUDP/env = {size + 71}B > 65507B)."
+            )
+
     # Entity extension caps (storage + downstream + client self-view)
     check_record_field("ArpgEntityExt", "EntityRecord", "game_ext", extra_prefix_bytes=2)
     check_variant_field("ArpgEntityExt", "DownstreamPayload", "EntityDelta", "game_ext_delta", extra_prefix_bytes=2)
@@ -636,9 +772,24 @@ def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
     check_record_field("ArpgEntityDelta", "EntityDeltaSnapshot", "game_ext_delta", extra_prefix_bytes=2)
     # Compact DoT pulse payload inside ActiveStatusEffect.pulse_payload (64B)
     check_record_field("ArpgDotPulsePayload", "ActiveStatusEffect", "pulse_payload", extra_prefix_bytes=2)
+    # Projectile, Zone, GlobalEvent, Cross-Seam Relay, Cast, HardEvent payload caps
+    check_record_field("ArpgProjectilePayload", "ProjectileActor", "game_payload", extra_prefix_bytes=2)
+    check_record_field("ArpgZonePayload", "ZoneActor", "game_payload", extra_prefix_bytes=2)
+    check_record_field("ArpgGlobalEventPayload", "GlobalEventRequest", "payload", extra_prefix_bytes=2)
+    check_record_field("ArpgGlobalEventPayload", "GlobalEventEnvelope", "payload", extra_prefix_bytes=2)
+    check_record_field("ArpgCrossSeamHitPayload", "OpaqueRelay", "payload", extra_prefix_bytes=2)
+    check_variant_field("AbilityCastPayload", "EngineAction", "GameIntent", "payload", extra_prefix_bytes=2)
+    check_record_field("ArpgHardEvent", "HardEventRecord", "payload", extra_prefix_bytes=2)
     # Every ArpgMetaResponse variant (+2B prefix) fits EdgeEnvelope::MetaResponse.payload (65000B)
     check_variant_field("ArpgMetaResponse", "EdgeEnvelope", "MetaResponse", "payload", extra_prefix_bytes=2)
-    # EdgeEnvelope::MetaResponse + 8B ADR-0004 header fits 65536B Client WS frame cap
+    # Client WS frames (+8B ADR-0004 header) fit 65536B MAX_CLIENT_WS_FRAME_BYTES
+    check_record_field("ClientControlPayload", "ClientEnvelope", "payload", extra_prefix_bytes=0)
+    if "ClientEnvelope" in index.types:
+        ce_wire = compute_max_wire_bytes("ClientEnvelope", index)
+        if ce_wire + 8 > 65536:
+            errors.append(
+                f"MEM-01 WS frame overflow: ClientEnvelope (+8B header) = {ce_wire + 8}B > 65536B."
+            )
     if "EdgeEnvelope" in index.enum_variants and "MetaResponse" in index.enum_variants["EdgeEnvelope"]:
         meta_vfields = index.enum_variants["EdgeEnvelope"]["MetaResponse"]
         meta_resp_wire = 1 + sum(
@@ -652,12 +803,20 @@ def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
     # DLQ holds worst-case HardEventRecord AND ArbiterCrashedEvent
     check_record_field("HardEventRecord", "DeadLetterRecord", "original_payload", extra_prefix_bytes=0)
     check_record_field("ArbiterCrashedEvent", "DeadLetterRecord", "original_payload", extra_prefix_bytes=0)
-    if "SnapshotChunk" in index.types:
-        chunk_max = compute_max_wire_bytes("SnapshotChunk", index)
-        if chunk_max > 65000:
-            errors.append(
-                f"MEM-01 UDP MTU overflow: worst-case 'SnapshotChunk' = {chunk_max}B exceeds 65000B UDP-safe budget."
-            )
+    # All single-datagram UDP-bound engine messages fit 65507B IPv4 UDP MTU
+    for udp_type in (
+        "SnapshotChunk",
+        "GhostUpdate",
+        "EntityHandoffMessage",
+        "ProjectileHandoffMessage",
+        "ActionProposal",
+        "OpaqueRelay",
+        "EdgeControlMessage",
+        "P2pVisualHint",
+    ):
+        check_udp_mtu(udp_type)
+    for ds_var in ("EntityDelta", "EntityDespawn", "ActionAck", "ActionFailed", "GameNotification", "DilationTelemetry", "TopologyUpdate", "P2pPeerList"):
+        check_udp_mtu("DownstreamPayload", ds_var)
 
 
 def check_schemas(errors: list[str]) -> SchemaIndex:
@@ -689,6 +848,10 @@ def validate_prose_symbols(
             for m in TYPE_COLON_REF_RE.finditer(snippet):
                 tname, member = m.group(1), m.group(2)
                 if tname not in index.types:
+                    if member[:1].isupper() and tname not in {"Option", "Result", "Ok", "Err", "Some", "None"}:
+                        errors.append(
+                            f"{rel_str}:{lineno}: prose references unknown schema type '{tname}::{member}'."
+                        )
                     continue
                 kind = index.types[tname].get("kind")
                 if kind == "enum" and member not in index.enum_variants.get(tname, {}):
@@ -949,6 +1112,13 @@ def validate_sql_text(rel_str: str, text: str, errors: list[str]) -> None:
                 errors.append(
                     f"{rel_str}:{lineno}: u16 column '{col}' MUST NOT use signed SMALLINT (max 32767 < 65535); use INTEGER."
                 )
+            elif col in ("durability", "max_durability") and re.search(rf"(?:^|[,\(\s]){col}\s+INTEGER\b", no_str, re.IGNORECASE):
+                has_lo = bool(re.search(rf"{col}\s*>=\s*0\b", no_str, re.IGNORECASE))
+                has_hi = bool(re.search(rf"{col}\s*<=\s*65535\b", no_str, re.IGNORECASE))
+                if not (has_lo and has_hi):
+                    errors.append(
+                        f"{rel_str}:{lineno}: u16 column '{col}' INTEGER must declare CHECK ({col} >= 0 AND {col} <= 65535)."
+                    )
         if re.search(r"\bSMALLINT\b", no_str, re.IGNORECASE):
             for cm in re.finditer(r"(<=\s*|BETWEEN\s+\d+\s+AND\s+)(\d+)", no_str, re.IGNORECASE):
                 if int(cm.group(2)) > 32767:
@@ -971,6 +1141,17 @@ def validate_sql_text(rel_str: str, text: str, errors: list[str]) -> None:
     joined = "\n".join(cleaned_lines)
     if re.search(r",\s*\)", joined):
         errors.append(f"{rel_str}: trailing comma before ')' is invalid PostgreSQL DDL.")
+    valid_stmt_re = re.compile(
+        r"^(CREATE|ALTER|DROP|COMMENT|SET|DO|INSERT|BEGIN|COMMIT|GRANT|REVOKE|TRUNCATE|ANALYZE)\b",
+        re.IGNORECASE,
+    )
+    for stmt in joined.split(";"):
+        s = stmt.strip()
+        if not s:
+            continue
+        if not valid_stmt_re.match(s):
+            preview = s.splitlines()[0][:60]
+            errors.append(f"{rel_str}: invalid PostgreSQL DDL statement starting with '{preview}'.")
 
 
 def validate_sample_abilities_text(
@@ -1025,21 +1206,32 @@ def validate_sample_abilities_text(
                 )
         if tmode == "DirectionalProjectile":
             spd = ab.get("projectile_speed_q32_32")
-            if not _is_strict_int(spd) or spd <= 0:
+            fuse = ab.get("fuse_ticks", 0)
+            if not _is_strict_int(spd) or spd < 0 or (fuse == 0 and spd == 0):
                 errors.append(
-                    f"{rel_str}: DirectionalProjectile ability {aid} must have positive projectile_speed_q32_32."
-                )
-        for cascade in ab.get("reactive_cascades") or []:
-            cid = cascade.get("cascade_ability_id")
-            if cid is not None and cid not in defined_ability_ids:
-                errors.append(
-                    f"{rel_str}: ability {aid} reactive_cascades references undefined cascade_ability_id {cid}."
+                    f"{rel_str}: DirectionalProjectile ability {aid} must have positive projectile_speed_q32_32 (or fuse_ticks > 0 for stationary telegraphed AoE)."
                 )
         for tf in ab.get("target_filters") or []:
             if not isinstance(tf, dict) or "kind" not in tf or "value" not in tf:
                 errors.append(
                     f"{rel_str}: ability {aid} target_filters entry {tf!r} must be a structured object with 'kind' and 'value'."
                 )
+
+    def _walk_cascades(node: Any, ctx: str) -> None:
+        if isinstance(node, dict):
+            if "cascade_ability_id" in node:
+                cid = node["cascade_ability_id"]
+                if cid is not None and (not _is_strict_int(cid) or cid not in defined_ability_ids):
+                    errors.append(
+                        f"{rel_str}: {ctx} references undefined cascade_ability_id {cid!r}."
+                    )
+            for k, v in node.items():
+                _walk_cascades(v, f"{ctx}.{k}")
+        elif isinstance(node, list):
+            for i, item in enumerate(node):
+                _walk_cascades(item, f"{ctx}[{i}]")
+
+    _walk_cascades(data, "root")
 
     for idx, ge in enumerate(global_events):
         gid = ge.get("ability_id", idx)
@@ -1076,13 +1268,25 @@ def validate_scenarios_text(rel_str: str, text: str, index: SchemaIndex, errors:
         errors.append(f"{rel_str}: scenario IDs {ids} != canonical A..T.")
     for s in scenarios:
         sid = s.get("id")
-        blob = " ".join([str(s.get("setup", "")), *[str(a) for a in (s.get("assertions") or [])]])
+        for req_str in ("name", "profile", "requires_game", "setup"):
+            val = s.get(req_str)
+            if not isinstance(val, str) or not val.strip():
+                errors.append(f"{rel_str}: Scenario {sid} missing non-empty '{req_str}'.")
+        tms = s.get("timeout_ms")
+        if not _is_strict_int(tms) or tms <= 0:
+            errors.append(f"{rel_str}: Scenario {sid} must have positive integer 'timeout_ms'.")
+        assertions = s.get("assertions")
+        if not isinstance(assertions, list) or not assertions or any(not isinstance(a, str) or not a.strip() for a in assertions):
+            errors.append(f"{rel_str}: Scenario {sid} must declare at least one non-empty assertion.")
+        blob = " ".join([str(s.get("setup", "")), *[str(a) for a in (assertions or [])]])
         for retired in RETIRED_NPC_TIERS:
             if retired in blob:
                 errors.append(f"{rel_str}: Scenario {sid} uses retired NPC tier name '{retired}'.")
         for m in TYPE_COLON_REF_RE.finditer(blob):
             tname, member = m.group(1), m.group(2)
             if tname not in index.types:
+                if member[:1].isupper() and tname not in {"Option", "Result", "Ok", "Err", "Some", "None"}:
+                    errors.append(f"{rel_str}: Scenario {sid} references unknown schema type '{tname}::{member}'.")
                 continue
             kind = index.types[tname].get("kind")
             if kind == "enum" and member not in index.enum_variants.get(tname, {}):

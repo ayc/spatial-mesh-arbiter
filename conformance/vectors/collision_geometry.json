@@ -72,6 +72,17 @@
       "px": 0,
       "py": 0,
       "expected": true
+    },
+    {
+      "ox": 0,
+      "oy": 0,
+      "radius": 21474836480,
+      "angle_degrees": 257698037760,
+      "dir_x": 4294967296,
+      "dir_y": 0,
+      "px": 25769803776,
+      "py": 0,
+      "expected": false
     }
   ],
   "rotated_box_point_cases": [

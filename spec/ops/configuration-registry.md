@@ -63,8 +63,8 @@ All deterministic engine tuning knobs and memory guardrails are centralized in s
 Deployment parameters outside `BootConfig`/`LiveConfig` are owned by their respective subsystems:
 
 - **Controller Topology & Warm Pool ([`split-merge.md`](../engine/mesh-controller/split-merge.md), [`warm-pool.md`](../engine/mesh-controller/warm-pool.md)):** `split_entity_threshold` (`400`), `merge_entity_threshold` (`150`), `min_cell_size` (`"40.0"` m), `warm_pool_target_size` (`25`), `warm_pool_low_watermark` (`10`), `warm_pool_critical_watermark` (`3`), and conservation multiplier (`"1.5"`).
-- **Auth & Handoff Windows ([`ADR-0006`](../decisions/0006-transport-and-spec-versioning.md), [`entity-handoff.md`](../protocols/entity-handoff.md)):** `auth_epoch_window` (`2` prior epochs) and `handover_buffer_ticks` (`2` ticks).
-- **Game-Template Timers (`BOUND-01`):** Gameplay timers (such as resurrection windows or wilderness logout fuses) live strictly in game-template configuration, never in `engine.config`.
+- **Auth & Handoff Windows ([`ADR-0006`](../decisions/0006-transport-and-spec-versioning.md), [`entity-handoff.md`](../protocols/entity-handoff.md)):** `auth_epoch_window` (`2` active epochs: `current_auth_epoch` and `current_auth_epoch - 1` accepted during rotation; older epochs rejected), `handover_buffer_ticks` (`2` ticks), `PREPARE_SHADOW_TTL_TICKS` (`240` ticks), and engine-owned `logout_fuse_ticks` (`3600` ticks = 60s wilderness/crash fuse on `EntityCore`).
+- **Game-Template Timers (`BOUND-01`):** Game-specific gameplay timers (such as ARPG `resurrect_window_ticks` or ability cooldowns) live strictly in game-template configuration, never in `engine.config`.
 
 ---
 

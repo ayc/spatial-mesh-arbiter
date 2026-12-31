@@ -111,7 +111,7 @@ For segment `P(t) = a + t * d` (`d = b - a`, `0 <= t <= 1`) and half-open obstac
   - If `d_k == 0`: reject immediately if `a_k < min_k` or `a_k >= max_k` (strictly max-exclusive).
   - If `d_k > 0`: `ax_enter = (min_k - a_k, d_k, excl = false)`, `ax_exit = (max_k - a_k, d_k, excl = true)`.
   - If `d_k < 0`: `ax_enter = (a_k - max_k, -d_k, excl = true)`, `ax_exit = (a_k - min_k, -d_k, excl = false)`.
-  - Compare rationals `(n1, d1)` vs `(n2, d2)` via exact integer cross-multiplication `n1 * d2` vs `n2 * d1` (`i128` for standard world bounds, widening if coordinates exceed `2^31` m).
+  - Compare rationals `(n1, d1)` vs `(n2, d2)` via exact integer cross-multiplication `n1 * d2` vs `n2 * d1` (`i128` for standard world bounds, widening to big-integer arithmetic if coordinates exceed `2^30` m).
   - Narrow `t_enter = max(t_enter, ax_enter)` (on exact tie, `enter_excl = enter_excl or ax_enter.excl`).
   - Narrow `t_exit = min(t_exit, ax_exit)` (on exact tie, `exit_excl = exit_excl or ax_exit.excl`).
 - After both axes, compute `cmp = t_enter.num * t_exit.den - t_exit.num * t_enter.den`:
@@ -198,9 +198,16 @@ function apply_soft_separation(entities_asc, static_grid, live_config, dilation_
 
 Canonical Q32.32 trigonometry (`fx_cos_rad`, `fx_sin_rad`) uses range reduction of `theta` into `[0, TWO_PI_Q32)` (`PI_Q32 = 13493037705`, `HALF_PI_Q32 = 6746518852`, `TWO_PI_Q32 = 26986075409`) and dedicated 4-term fixed-point Taylor polynomials on `u ∈ [0, HALF_PI_Q32]` evaluated with `fx_mul_floor_sat` and exact `fx_div_trunc_sat`:
 
-- `cos_q1(u) = 1 - u^2/2 + u^4/24 - u^6/720`, clamped to `[-1.0, 1.0]` (`fx_cos_rad(0) == 1.0` bit-exact).
+- Exact Q32.32 power multiplication schedule (MUST be evaluated in this exact grouping to guarantee bit-identical ULP rounding across all languages, `DET-01`):
+  - `u2 = fx_mul_floor_sat(u, u)`
+  - `u3 = fx_mul_floor_sat(u2, u)`
+  - `u4 = fx_mul_floor_sat(u2, u2)`
+  - `u5 = fx_mul_floor_sat(u4, u)`
+  - `u6 = fx_mul_floor_sat(u4, u2)`
+  - `u7 = fx_mul_floor_sat(u4, u3)`
+- `cos_q1(u) = clamp(1 - fx_div_trunc_sat(u2, fx_from_i32(2)) + fx_div_trunc_sat(u4, fx_from_i32(24)) - fx_div_trunc_sat(u6, fx_from_i32(720)), -1.0, 1.0)` (using `fx_sub_sat`/`fx_add_sat` left-to-right; `fx_cos_rad(0) == 1.0` bit-exact).
   - Quadrant map on `r = theta mod TWO_PI_Q32`: `[0, pi/2] -> +cos_q1(r)`, `(pi/2, pi] -> -cos_q1(pi - r)`, `(pi, 3pi/2] -> -cos_q1(r - pi)`, `(3pi/2, 2pi) -> +cos_q1(2pi - r)`.
-- `sin_q1(u) = u - u^3/6 + u^5/120 - u^7/5040`, clamped to `[-1.0, 1.0]` (`fx_sin_rad(0) == 0` and `fx_sin_rad(pi) == 0` bit-exact).
+- `sin_q1(u) = clamp(u - fx_div_trunc_sat(u3, fx_from_i32(6)) + fx_div_trunc_sat(u5, fx_from_i32(120)) - fx_div_trunc_sat(u7, fx_from_i32(5040)), -1.0, 1.0)` (using `fx_sub_sat`/`fx_add_sat` left-to-right; `fx_sin_rad(0) == 0` and `fx_sin_rad(pi) == 0` bit-exact).
   - Quadrant map on `r = theta mod TWO_PI_Q32`: `[0, pi/2] -> +sin_q1(r)`, `(pi/2, pi] -> +sin_q1(pi - r)`, `(pi, 3pi/2] -> -sin_q1(r - pi)`, `(3pi/2, 2pi) -> -sin_q1(2pi - r)`.
 - `deg_to_rad(deg) = fx_div_trunc_sat(fx_mul_floor_sat(deg, PI_Q32), fx_from_i32(180))`.
 

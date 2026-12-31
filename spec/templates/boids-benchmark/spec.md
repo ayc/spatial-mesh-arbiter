@@ -54,7 +54,7 @@ All flocking weights, radii, and speeds use `q32_32` raw values parsed from quot
 
 ### 3.1 Exact Deterministic Q32.32 Steering Rule
 
-Inside `tick_local_npc`, each boid `a` evaluates visible neighbors `b` (locally owned entities plus local Ghosts, excluding `a`) in **strictly ascending `EntityId` order** (`DET-02`) using exact `ADR-0001` operators (`fx_add_sat`, `fx_sub_sat`, `fx_mul_floor_sat`, `fx_div_trunc_sat`, `fx_hypot_floor`):
+Inside `tick_local_npc`, each boid `a` evaluates visible neighbors `b` (locally owned entities plus local Ghosts, excluding `a`; both carry `flock_id` in engine-mirrored `EntityCore.group_tag` / `GhostUpdate.group_tag`) in **strictly ascending `EntityId` order** (`DET-02`) using exact `ADR-0001` operators (`fx_add_sat`, `fx_sub_sat`, `fx_mul_floor_sat`, `fx_div_trunc_sat`, `fx_hypot_floor`):
 
 ```text
 sep = Vec2F(0, 0); align_sum = Vec2F(0, 0); align_cnt = 0; coh_sum = Vec2F(0, 0); coh_cnt = 0
@@ -69,10 +69,10 @@ for b in neighbors_asc:
             prox = fx_div_trunc_sat(fx_sub_sat(separation_radius, dist), separation_radius)
         sep.x = fx_add_sat(sep.x, fx_mul_floor_sat(nx, prox))
         sep.y = fx_add_sat(sep.y, fx_mul_floor_sat(ny, prox))
-    if b.flock_id == a.flock_id and dist < alignment_radius:
+    if b.group_tag == a.group_tag and dist < alignment_radius:
         align_sum = Vec2F(fx_add_sat(align_sum.x, b.vel.x), fx_add_sat(align_sum.y, b.vel.y))
         align_cnt += 1
-    if b.flock_id == a.flock_id and dist < cohesion_radius:
+    if b.group_tag == a.group_tag and dist < cohesion_radius:
         coh_sum = Vec2F(fx_add_sat(coh_sum.x, b.pos.x), fx_add_sat(coh_sum.y, b.pos.y))
         coh_cnt += 1
 
@@ -90,13 +90,14 @@ if mag > max_speed:
 
 ---
 
-## 4. Game Intent: `"0x0100"` (`boids.pulse`)
+## 4. Game Intents: `"0x0100"` (`boids.pulse`) & `"0x0101"` (`boids.shockwave`)
 
-`boids-benchmark` defines a single game-owned intent in the template range `"0x0100"–"0xFFFF"` (`ADR-0003` §4):
+`boids-benchmark` defines two game-owned intents in the template range `"0x0100"–"0xFFFF"` (`ADR-0003` §4):
 
 | Intent ID | Name | Payload Length | Effect |
 | :--- | :--- | ---: | :--- |
 | `"0x0100"` | `boids.pulse` | `22` bytes (LE) | Spawns a kinetic pushback projectile along aim vector `(dir_x, dir_y)` with force scalar `force`. |
+| `"0x0101"` | `boids.shockwave` | `14` bytes (LE) | Escalates a wide-area radial kinetic push via `ActionOutcome.global_event_requests` (`[game_schema_version: u16 = 1][radius: q32_32][force: i32]`, driving Scenario F). |
 
 Exact byte layout of the `"0x0100"` request payload (little-endian):
 
@@ -107,9 +108,11 @@ Exact byte layout of the `"0x0100"` request payload (little-endian):
 | `10` | `8` | `dir_y` | `q32_32` | Aim vector Y component; `fx_hypot_floor(dir_x, dir_y) > 0`. |
 | `18` | `4` | `force` | `i32` | Pushback magnitude (m/s); MUST satisfy `1 <= force <= 100`. |
 
-### 4.1 Spawned Projectile Payload (`6` bytes)
+### 4.1 Spawned Projectile Payload (`6` bytes) & Cooldown Rejection
 
-When `resolve_game_action` accepts `"0x0100"` (and `pulse_cooldown_ticks == 0`), it sets `pulse_cooldown_ticks = pulse_cooldown_base` and emits one entry in `ActionOutcome.spawn_projectiles`:
+When `resolve_game_action` evaluates `"0x0100"`:
+- If `pulse_cooldown_ticks > 0`: return `ActionOutcome { rejection: Some(ActionRejection { reason_code: RejectReason::GameRuleRejected, detail: "pulse_on_cooldown" }), ... }` so the engine emits `DownstreamPayload::ActionFailed` (`NET-01`).
+- If `pulse_cooldown_ticks == 0`: set `pulse_cooldown_ticks = pulse_cooldown_base` and emit one entry in `ActionOutcome.spawn_projectiles`:
 
 - **`velocity`:** `pulse_speed` (`16.0` m/s), directed along normalized `(dir_x, dir_y)`.
 - **`collision`:** `CollisionGeometry::Circle` with `radius = pulse_radius` (`1.5`).
@@ -119,7 +122,7 @@ When `resolve_game_action` accepts `"0x0100"` (and `pulse_cooldown_ticks == 0`),
 
 ### 4.2 Impact & Relay Resolution
 
-- On `on_projectile_hit`, the projectile owner reads `force` (validating `game_schema_version == 1`), normalizes `projectile.velocity` to unit direction `(dir_x, dir_y)` via `fx_hypot_floor` / `fx_div_trunc_sat`, and either mutates `victim_core.knockback_vel` by `fx_mul_floor_sat(dir, fx_from_i32(force))` (if local) or emits an entry in `ActionOutcome.outgoing_relays` (`OpaqueRelay`) carrying the **22-byte** little-endian payload `[game_schema_version: u16 = 1][dir_x: q32_32][dir_y: q32_32][force: i32]` plus `target_id`, `event_id`, and `impact_tick`.
+- On `on_projectile_hit(ctx, projectile, victim_core, victim_ext, world, recorded_rng)`, the projectile owner reads `force` from `projectile.game_payload` (validating `game_schema_version == 1`), normalizes `projectile.velocity` to unit direction `(dir_x, dir_y)` via `fx_hypot_floor` / `fx_div_trunc_sat`, and either mutates `victim_core.knockback_vel` by `fx_mul_floor_sat(dir, fx_from_i32(force))` when `victim_ext == Some(...)` (local target) OR—when `victim_ext == None` (cross-boundary Ghost target)—emits an entry in `ActionOutcome.outgoing_relays` (`OpaqueRelay`) carrying the **22-byte** little-endian payload `[game_schema_version: u16 = 1][dir_x: q32_32][dir_y: q32_32][force: i32]` (the engine stamps `event_id = impact_id`, `target_arbiter_id`, `target_id`, and `impact_tick` per [`projectiles.md`](../../engine/spatial-arbiter/projectiles.md) §2.3).
 - On `resolve_internal_relay`, the receiving Arbiter runs idempotency verification ([`idempotency-ledger.md`](../../engine/spatial-arbiter/idempotency-ledger.md)) on `(event_id, target_id)` in bucket `impact_tick % 60` before decoding the 22-byte `[game_schema_version, dir_x, dir_y, force]` payload and adding the exact projectile-trajectory impulse `(dir_x * force, dir_y * force)` to `target_core.knockback_vel` via `fx_add_sat` — producing bit-identical knockback whether the impact occurs locally or across a cell seam.
 - Knockback decays and integrates purely through engine physics—no hit-point subtraction or combat math occurs.
 
@@ -129,15 +132,15 @@ When `resolve_game_action` accepts `"0x0100"` (and `pulse_cooldown_ticks == 0`),
 
 | Callback | `boids-benchmark` Behavior |
 | :--- | :--- |
-| `validate_game_intent` | Accepts only `intent_id == "0x0100"` with exact 22-byte payload (`game_schema_version == 1`), non-zero aim vector, and `1 <= force <= 100`; rejects all others. |
-| `resolve_game_action` | Checks `pulse_cooldown_ticks == 0`, updates cooldown in `actor_ext`, and spawns the 6-byte `[game_schema_version = 1, force: i32]` pulse projectile. |
+| `validate_game_intent` | Accepts `"0x0100"` (22 B, `game_schema_version == 1`, non-zero aim, `1 <= force <= 100`) and `"0x0101"` (14 B, `game_schema_version == 1`, `radius > 0`, `1 <= force <= 100`); rejects all others. |
+| `resolve_game_action` | For `"0x0100"`: rejects via `ActionOutcome.rejection` if `pulse_cooldown_ticks > 0`, else updates cooldown and spawns the 6-byte pulse projectile. For `"0x0101"`: emits a `GlobalEventRequest` with `[game_schema_version = 1, force: i32]` and `event_id = ctx.derive_event_id("BOIDS-GE", 0)`. |
 | `resolve_internal_relay` | Decodes 22-byte `[game_schema_version = 1, dir_x, dir_y, force]` and adds the projectile-direction kinetic impulse to `target_core.knockback_vel`. |
-| `on_projectile_hit` | Decodes 6-byte `[game_schema_version = 1, force: i32]` and emits local knockback mutation or 22-byte cross-boundary `ActionOutcome.outgoing_relays` impulse. |
+| `on_projectile_hit` | Decodes 6-byte `[game_schema_version = 1, force: i32]` and emits local knockback mutation (`victim_ext == Some`) or 22-byte cross-boundary `ActionOutcome.outgoing_relays` impulse (`victim_ext == None`). |
 | `on_global_event` | Applies a radial kinetic push from `event.payload` (`[game_schema_version = 1, force: i32]`) to `affected_entities` in ascending `EntityId` order. |
 | `tick_entity` | Decrements `pulse_cooldown_ticks` by `1` (saturating at `0`) in `game_ext` for every active boid (player and NPC) once per 60Hz tick. |
-| `tick_local_npc` | Runs the deterministic separation/alignment/cohesion step (§3.1) over `neighbors` and returns `desired_velocity` in `NpcDecision`. |
+| `tick_local_npc` | Runs the deterministic separation/alignment/cohesion step (§3.1) over `neighbors` (using `EntityCore.group_tag` / `GhostUpdate.group_tag` as `flock_id`) and returns `desired_velocity` in `NpcDecision`. |
 | `filter_ext_for_observer` | Returns the full 6-byte `subject_ext` unchanged (no hidden private fields). |
-| `build_initial_entity` | Initializes `EntityCore` at requested spawn coordinate with `move_speed = max_speed` (6.0 m/s), `is_active = true`, and 6-byte `game_ext`. |
+| `build_initial_entity` | Initializes `EntityCore` at requested spawn coordinate with `move_speed = max_speed` (6.0 m/s), `is_active = true`, `group_tag = flock_id`, and 6-byte `game_ext`. |
 | `handle_hard_event` | No-op returning `Ok(())` (template stores no durable gameplay tables). |
 
 ---

@@ -122,6 +122,18 @@
     },
     "replay_dropped_key_at_tick_162_expected": "Overflow"
   },
+  "merge_preserves_source_saturation_latch": {
+    "current_tick": 170,
+    "bucket_tick": 170,
+    "expected_merge_result": {
+      "imported": 0,
+      "duplicates": 0,
+      "overflows": 0,
+      "saturated": true,
+      "deferred": false
+    },
+    "unseen_key_expected": "Overflow"
+  },
   "future_tick_merge_deferral": {
     "import_at_tick": 100,
     "bucket_tick": 103,
@@ -130,7 +142,7 @@
       77
     ],
     "expected_import_result": {
-      "imported": 0,
+      "imported": 1,
       "duplicates": 0,
       "overflows": 0,
       "saturated": false,
@@ -140,7 +152,44 @@
   },
   "entity_handoff_recent_ledger_saturated": {
     "current_tick": 200,
+    "entity_id": 55,
+    "unrelated_entity_id": 56,
+    "expected_import_report": {
+      "entity_id": 55,
+      "latch_expires_at_tick": 260,
+      "had_overflow": false
+    },
     "known_key_expected": "Duplicate",
-    "unknown_key_expected": "Overflow"
+    "unknown_key_expected": "Overflow",
+    "unrelated_entity_expected": "Inserted"
+  },
+  "future_saturated_entity_handoff_isolation": {
+    "import_at_tick": 100,
+    "entity_id": 77,
+    "unrelated_entity_id": 88,
+    "future_impact_tick": 101,
+    "expected_import_report": {
+      "entity_id": 77,
+      "latch_expires_at_tick": 161,
+      "had_overflow": false
+    },
+    "retained_key_at_101_expected": "Duplicate",
+    "omitted_key_at_101_expected": "Overflow",
+    "unrelated_entity_at_101_expected": "Inserted",
+    "after_expiry_at_161_expected": "Inserted"
+  },
+  "bounded_deferred_bucket_cap": {
+    "import_at_tick": 100,
+    "bucket_tick": 104,
+    "submitted_keys": 5,
+    "bucket_capacity": 3,
+    "expected_merge_result": {
+      "imported": 3,
+      "duplicates": 0,
+      "overflows": 2,
+      "saturated": true,
+      "deferred": true
+    },
+    "expected_stored_deferred_keys": 3
   }
 }

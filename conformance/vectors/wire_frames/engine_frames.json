@@ -2,11 +2,12 @@
   "schema_version": 1,
   "profile": "wire",
   "generated_by": "tools/spec-oracle/oracle.py",
+  "wire_protocol_version": 3,
   "valid_records": [
     {
       "type": "ClientEnvelope",
       "value": {
-        "wire_version": 2,
+        "wire_version": 3,
         "lane": "Action",
         "client_seq": 42,
         "client_tick": 600,
@@ -14,7 +15,7 @@
         "event_id": "11111111-2222-4333-8444-555555555555",
         "payload": "2a000000000000000100000000000000000000000000000001000000000000000000000001000000"
       },
-      "hex": "0200012a0000005802000000000000010011111111222243338444555555555555280000002a000000000000000100000000000000000000000000000001000000000000000000000001000000"
+      "hex": "0300012a0000005802000000000000010011111111222243338444555555555555280000002a000000000000000100000000000000000000000000000001000000000000000000000001000000"
     },
     {
       "type": "ClientMovementInput",
@@ -27,6 +28,80 @@
         "flags": 1
       },
       "hex": "2a000000000000000100000000000000000000000000000001000000000000000000000001000000"
+    },
+    {
+      "type": "EngineMovementProposal",
+      "value": {
+        "entity_id": 10,
+        "client_seq": 42,
+        "client_tick": 600,
+        "position": {
+          "x": 45097156608,
+          "y": 8589934592
+        },
+        "velocity": {
+          "x": 25769803776,
+          "y": 0
+        },
+        "facing": 0,
+        "aim_x": 4294967296,
+        "aim_y": 0,
+        "flags": 1
+      },
+      "hex": "0a000000000000002a0000005802000000000000000000800a00000000000000020000000000000006000000000000000000000000000000000000000000000001000000000000000000000001000000"
+    },
+    {
+      "type": "ClientControlPayload",
+      "value": {
+        "variant": "ClientHello",
+        "auth": {
+          "account_token": "tok_abc123",
+          "client_build": "0.1.0-alpha.3",
+          "protocol_version": 3,
+          "resume_session_id": null
+        }
+      },
+      "hex": "000a000000746f6b5f6162633132330d000000302e312e302d616c7068612e33030000"
+    },
+    {
+      "type": "ClientControlPayload",
+      "value": {
+        "variant": "AuthRefresh",
+        "refresh_token": "ref_xyz789"
+      },
+      "hex": "010a0000007265665f78797a373839"
+    },
+    {
+      "type": "ClientControlPayload",
+      "value": {
+        "variant": "Ping",
+        "client_time_us": 1700000000100000,
+        "seq": 7
+      },
+      "hex": "02a0c61f18240a060007000000"
+    },
+    {
+      "type": "ClientControlPayload",
+      "value": {
+        "variant": "Telemetry",
+        "report": {
+          "client_seq": 42,
+          "rtt_ms": 28,
+          "jitter_ms": 4,
+          "fps": 60,
+          "packet_loss_permille": 5,
+          "platform_tag": "macos-arm64"
+        }
+      },
+      "hex": "032a0000001c000000040000003c0005000b0000006d61636f732d61726d3634"
+    },
+    {
+      "type": "ClientControlPayload",
+      "value": {
+        "variant": "RequestLogout",
+        "client_seq": 43
+      },
+      "hex": "042b000000"
     },
     {
       "type": "ActionProposal",
@@ -58,6 +133,7 @@
     {
       "type": "ActionOutcome",
       "value": {
+        "rejection": null,
         "entity_mutations": [
           [
             10,
@@ -84,7 +160,13 @@
                 "last_movement_tick": 600,
                 "is_active": true,
                 "movement_class": "Normal",
-                "npc_tier": null
+                "group_tag": 1,
+                "npc_tier": null,
+                "edge_node_id": 3,
+                "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
+                "last_acked_client_seq": 42,
+                "handoff_seq": 2,
+                "logout_fuse_ticks": null
               },
               "game_ext": "0100aabb"
             }
@@ -114,12 +196,55 @@
                 "last_movement_tick": 600,
                 "is_active": true,
                 "movement_class": "Normal",
-                "npc_tier": "T1LaneCreep"
+                "group_tag": 2,
+                "npc_tier": "T1LaneCreep",
+                "edge_node_id": null,
+                "session_id": null,
+                "last_acked_client_seq": 0,
+                "handoff_seq": 0,
+                "logout_fuse_ticks": null
               },
               "game_ext": "0100ccdd"
             }
           ]
         ],
+        "spawn_projectiles": [],
+        "spawn_zones": [
+          {
+            "zone_id": 9223372041149743113,
+            "owner_id": 10,
+            "attached_entity": null,
+            "position": {
+              "x": 128849018880,
+              "y": 85899345920
+            },
+            "collision": {
+              "variant": "Circle",
+              "radius": 21474836480
+            },
+            "pulse_interval_ticks": 30,
+            "ticks_until_next_pulse": 15,
+            "remaining_duration_ticks": 180,
+            "impact_sequence": 2,
+            "data_epoch": 2,
+            "game_payload": "0100beef"
+          }
+        ],
+        "outgoing_relays": [],
+        "hard_events": [],
+        "downstream_notifications": [],
+        "global_event_requests": []
+      },
+      "hex": "00020000000a000000000000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010001000000000103000000018888888899994aaa8bbbcccccccccccc2a000000020000000000000000040000000100aabb140000000000000014000000000000000000000001000000000000000200000000000000060000000000000000000000000000000000000000000000000000000000000000000000000000000600000000000000010000000000000001000000000000800000000058020000000000000100020000000101000000000000000000000000000000040000000100ccdd000000000100000009000000010000800a0000000000000000000000001e00000000000000140000000000000000050000001e0000000f000000b40000000200000002000000040000000100beef00000000000000000000000000000000"
+    },
+    {
+      "type": "ActionOutcome",
+      "value": {
+        "rejection": {
+          "reason_code": 11,
+          "detail": "pulse_on_cooldown"
+        },
+        "entity_mutations": [],
         "spawn_projectiles": [],
         "spawn_zones": [],
         "outgoing_relays": [],
@@ -127,7 +252,7 @@
         "downstream_notifications": [],
         "global_event_requests": []
       },
-      "hex": "020000000a000000000000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010000040000000100aabb1400000000000000140000000000000000000000010000000000000002000000000000000600000000000000000000000000000000000000000000000000000000000000000000000000000006000000000000000100000000000000010000000000008000000000580200000000000001000101040000000100ccdd000000000000000000000000000000000000000000000000"
+      "hex": "010b001100000070756c73655f6f6e5f636f6f6c646f776e00000000000000000000000000000000000000000000000000000000"
     },
     {
       "type": "DownstreamPayload",
@@ -159,16 +284,71 @@
           "last_movement_tick": 600,
           "is_active": true,
           "movement_class": "Normal",
-          "npc_tier": null
+          "group_tag": 1,
+          "npc_tier": null,
+          "edge_node_id": 3,
+          "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
+          "last_acked_client_seq": 42,
+          "handoff_seq": 2,
+          "logout_fuse_ticks": null
         },
         "game_ext_delta": "010002"
       },
-      "hex": "000a000000000000000a0000000000000059020000000000002a0000000a0000000000000000000000010000000000000002000000000000000600000000000000000000000000000000000000000000000000000000000000000000000000000006000000000000000100000000000000010000000000008000000000580200000000000001000003000000010002"
+      "hex": "000a000000000000000a0000000000000059020000000000002a0000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010001000000000103000000018888888899994aaa8bbbcccccccccccc2a00000002000000000000000003000000010002"
+    },
+    {
+      "type": "DownstreamPayload",
+      "value": {
+        "variant": "EntityDespawn",
+        "observer_entity_id": 10,
+        "entity_id": 99
+      },
+      "hex": "010a000000000000006300000000000000"
+    },
+    {
+      "type": "DownstreamPayload",
+      "value": {
+        "variant": "ActionAck",
+        "event_id": "11111111-2222-4333-8444-555555555555",
+        "accepted_tick": 601
+      },
+      "hex": "02111111112222433384445555555555555902000000000000"
+    },
+    {
+      "type": "DownstreamPayload",
+      "value": {
+        "variant": "ActionFailed",
+        "event_id": "11111111-2222-4333-8444-555555555555",
+        "reason_code": 11,
+        "detail": "pulse_on_cooldown"
+      },
+      "hex": "03111111112222433384445555555555550b001100000070756c73655f6f6e5f636f6f6c646f776e"
+    },
+    {
+      "type": "DownstreamPayload",
+      "value": {
+        "variant": "GameNotification",
+        "notification": {
+          "target_entity": 10,
+          "payload": "0100cafe"
+        }
+      },
+      "hex": "040a00000000000000040000000100cafe"
+    },
+    {
+      "type": "DownstreamPayload",
+      "value": {
+        "variant": "DilationTelemetry",
+        "dilation_factor": 3435973837,
+        "entity_count": 450
+      },
+      "hex": "05cdcccccc00000000c2010000"
     },
     {
       "type": "DownstreamPayload",
       "value": {
         "variant": "TopologyUpdate",
+        "target_entity_id": 10,
         "topology_epoch": 5,
         "data_epoch": 2,
         "bounds": {
@@ -203,7 +383,82 @@
         ],
         "redirect_arbiter_id": 2
       },
-      "hex": "0605000000020000000000000000000000000000000000000000000000640000000000000064000000cdcccccc0000000001000000020000000200000000320000000000000000000000000000006400000000000000640000000d00000031302e302e302e323a373030300d00000031302e302e302e323a37303031cdcccccc000000000102000000"
+      "hex": "06010a0000000000000005000000020000000000000000000000000000000000000000000000640000000000000064000000cdcccccc0000000001000000020000000200000000320000000000000000000000000000006400000000000000640000000d00000031302e302e302e323a373030300d00000031302e302e302e323a37303031cdcccccc000000000102000000"
+    },
+    {
+      "type": "DownstreamPayload",
+      "value": {
+        "variant": "P2pPeerList",
+        "observer_entity_id": 10,
+        "peers": [
+          {
+            "entity_id": 20,
+            "edge_node_id": 4,
+            "udp_endpoint": "10.0.1.4:7200",
+            "distance_tier": 0
+          }
+        ]
+      },
+      "hex": "070a00000000000000010000001400000000000000040000000d00000031302e302e312e343a3732303000"
+    },
+    {
+      "type": "EdgeEnvelope",
+      "value": {
+        "variant": "AuthResponse",
+        "result": {
+          "status": "Ok",
+          "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
+          "entity_id": 10,
+          "data_epoch": 2,
+          "server_tick": 600,
+          "heartbeat_interval_ms": 5000
+        }
+      },
+      "hex": "0000018888888899994aaa8bbbcccccccccccc010a0000000000000002000000580200000000000088130000"
+    },
+    {
+      "type": "EdgeEnvelope",
+      "value": {
+        "variant": "AuthRefreshRequired",
+        "expires_in_ms": 30000
+      },
+      "hex": "0130750000"
+    },
+    {
+      "type": "EdgeEnvelope",
+      "value": {
+        "variant": "Pong",
+        "client_time_us": 1700000000100000,
+        "server_time_us": 1700000000112000,
+        "server_tick": 601,
+        "seq": 7
+      },
+      "hex": "02a0c61f18240a060080f51f18240a0600590200000000000007000000"
+    },
+    {
+      "type": "EdgeEnvelope",
+      "value": {
+        "variant": "Ack",
+        "ack": {
+          "event_id": "11111111-2222-4333-8444-555555555555",
+          "client_seq": 42,
+          "server_tick": 601
+        }
+      },
+      "hex": "03111111112222433384445555555555552a0000005902000000000000"
+    },
+    {
+      "type": "EdgeEnvelope",
+      "value": {
+        "variant": "Reject",
+        "reject": {
+          "event_id": "11111111-2222-4333-8444-555555555555",
+          "client_seq": 42,
+          "reason": "GameRuleRejected",
+          "detail": "pulse_on_cooldown"
+        }
+      },
+      "hex": "04111111112222433384445555555555552a0000000b001100000070756c73655f6f6e5f636f6f6c646f776e"
     },
     {
       "type": "EdgeEnvelope",
@@ -234,6 +489,66 @@
         ]
       },
       "hex": "055902000000000000020000000000008000000000010000000a000000000000002a0000006400000038ffffff5802000000000000000000000103000000010002010000006300000000000000"
+    },
+    {
+      "type": "EdgeEnvelope",
+      "value": {
+        "variant": "MetaResponse",
+        "correlation_id": "22222222-3333-4444-8555-666666666666",
+        "payload": "0100deadbeef"
+      },
+      "hex": "0622222222333344448555666666666666060000000100deadbeef"
+    },
+    {
+      "type": "EdgeEnvelope",
+      "value": {
+        "variant": "VisualHint",
+        "hint": {
+          "source_edge_id": 3,
+          "entity_id": 10,
+          "hint_seq": 15,
+          "server_tick": 601,
+          "intent_id": 256,
+          "position": {
+            "x": 100,
+            "y": -200
+          },
+          "direction": {
+            "x": 100,
+            "y": 0
+          },
+          "visual_payload": "0100abcd"
+        }
+      },
+      "hex": "07030000000a000000000000000f000000590200000000000000016400000038ffffff6400000000000000040000000100abcd"
+    },
+    {
+      "type": "EdgeEnvelope",
+      "value": {
+        "variant": "LogoutComplete",
+        "reason": 0
+      },
+      "hex": "0800"
+    },
+    {
+      "type": "P2pVisualHint",
+      "value": {
+        "source_edge_id": 3,
+        "entity_id": 10,
+        "hint_seq": 15,
+        "server_tick": 601,
+        "intent_id": 256,
+        "position": {
+          "x": 100,
+          "y": -200
+        },
+        "direction": {
+          "x": 100,
+          "y": 0
+        },
+        "visual_payload": "0100abcd"
+      },
+      "hex": "030000000a000000000000000f000000590200000000000000016400000038ffffff6400000000000000040000000100abcd"
     },
     {
       "type": "ControllerCommand",
@@ -493,13 +808,14 @@
       "type": "ControllerCommand",
       "value": {
         "variant": "EdgeNodeDead",
+        "event_id": "10000000-0000-4000-8000-000000000015",
         "edge_node_id": 3,
         "affected_entities": [
           10,
           20
         ]
       },
-      "hex": "0f03000000020000000a000000000000001400000000000000"
+      "hex": "0f1000000000004000800000000000001503000000020000000a000000000000001400000000000000"
     },
     {
       "type": "ArbiterControlMessage",
@@ -515,12 +831,71 @@
     {
       "type": "ArbiterControlMessage",
       "value": {
+        "variant": "Heartbeat",
+        "heartbeat": {
+          "arbiter_id": 2,
+          "topology_epoch": 5,
+          "current_tick": 608,
+          "entity_count": 42,
+          "projectile_count": 5,
+          "dilation_factor": 4294967296,
+          "tick_duration_us": 4200,
+          "data_epoch": 2,
+          "bounds": {
+            "min": {
+              "x": 214748364800,
+              "y": 0
+            },
+            "max": {
+              "x": 429496729600,
+              "y": 429496729600
+            }
+          }
+        }
+      },
+      "hex": "01020000000500000060020000000000002a00000005000000000000000100000068100000020000000000000032000000000000000000000000000000640000000000000064000000"
+    },
+    {
+      "type": "ArbiterControlMessage",
+      "value": {
         "variant": "SplitReady",
         "split_id": "10000000-0000-4000-8000-000000000001",
         "arbiter_id": 2,
         "last_applied_tick": 609
       },
       "hex": "0210000000000040008000000000000001020000006102000000000000"
+    },
+    {
+      "type": "ArbiterControlMessage",
+      "value": {
+        "variant": "MergeReady",
+        "merge_id": "10000000-0000-4000-8000-000000000002",
+        "arbiter_id": 1,
+        "last_applied_tick": 629
+      },
+      "hex": "0310000000000040008000000000000002010000007502000000000000"
+    },
+    {
+      "type": "ArbiterControlMessage",
+      "value": {
+        "variant": "GlobalEventRequest",
+        "request": {
+          "event_id": "10000000-0000-4000-8000-000000000003",
+          "caster_id": 10,
+          "center": {
+            "x": 0,
+            "y": 0
+          },
+          "collision": {
+            "variant": "Circle",
+            "radius": 343597383680
+          },
+          "lead_time_ticks": 15,
+          "data_epoch": 2,
+          "payload": "0100cafe"
+        }
+      },
+      "hex": "04100000000000400080000000000000030a00000000000000000000000000000000000000000000000000000000500000000f00000002000000040000000100cafe"
     },
     {
       "type": "EdgeControlMessage",
@@ -534,11 +909,212 @@
       "hex": "000a000000000000008888888899994aaa8bbbcccccccccccc0400000005000000"
     },
     {
+      "type": "EdgeControlMessage",
+      "value": {
+        "variant": "ReleaseSessionRoute",
+        "entity_id": 10,
+        "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
+        "edge_node_id": 3
+      },
+      "hex": "010a000000000000008888888899994aaa8bbbcccccccccccc03000000"
+    },
+    {
+      "type": "ArbiterHeartbeat",
+      "value": {
+        "arbiter_id": 2,
+        "topology_epoch": 5,
+        "current_tick": 608,
+        "entity_count": 42,
+        "projectile_count": 5,
+        "dilation_factor": 4294967296,
+        "tick_duration_us": 4200,
+        "data_epoch": 2,
+        "bounds": {
+          "min": {
+            "x": 214748364800,
+            "y": 0
+          },
+          "max": {
+            "x": 429496729600,
+            "y": 429496729600
+          }
+        }
+      },
+      "hex": "020000000500000060020000000000002a00000005000000000000000100000068100000020000000000000032000000000000000000000000000000640000000000000064000000"
+    },
+    {
+      "type": "ZoneActor",
+      "value": {
+        "zone_id": 9223372041149743113,
+        "owner_id": 10,
+        "attached_entity": null,
+        "position": {
+          "x": 128849018880,
+          "y": 85899345920
+        },
+        "collision": {
+          "variant": "Circle",
+          "radius": 21474836480
+        },
+        "pulse_interval_ticks": 30,
+        "ticks_until_next_pulse": 15,
+        "remaining_duration_ticks": 180,
+        "impact_sequence": 2,
+        "data_epoch": 2,
+        "game_payload": "0100beef"
+      },
+      "hex": "09000000010000800a0000000000000000000000001e00000000000000140000000000000000050000001e0000000f000000b40000000200000002000000040000000100beef"
+    },
+    {
+      "type": "EntitySaturationLatch",
+      "value": {
+        "entity_id": 10,
+        "expires_at_tick": 668
+      },
+      "hex": "0a000000000000009c02000000000000"
+    },
+    {
+      "type": "SplitSnapshot",
+      "value": {
+        "split_id": "10000000-0000-4000-8000-000000000001",
+        "parent_arbiter_id": 1,
+        "child_arbiter_id": 2,
+        "topology_epoch": 5,
+        "parent_bounds": {
+          "min": {
+            "x": 0,
+            "y": 0
+          },
+          "max": {
+            "x": 214748364800,
+            "y": 429496729600
+          }
+        },
+        "child_bounds": {
+          "min": {
+            "x": 214748364800,
+            "y": 0
+          },
+          "max": {
+            "x": 429496729600,
+            "y": 429496729600
+          }
+        },
+        "snapshot_tick": 607,
+        "data_epoch": 2,
+        "entities": [
+          {
+            "core": {
+              "entity_id": 10,
+              "position": {
+                "x": 4294967296,
+                "y": 8589934592
+              },
+              "velocity": {
+                "x": 25769803776,
+                "y": 0
+              },
+              "facing": 0,
+              "knockback_vel": {
+                "x": 0,
+                "y": 0
+              },
+              "move_speed": 25769803776,
+              "weight": 4294967296,
+              "time_scale": 4294967296,
+              "radius": 2147483648,
+              "last_movement_tick": 600,
+              "is_active": true,
+              "movement_class": "Normal",
+              "group_tag": 1,
+              "npc_tier": null,
+              "edge_node_id": 3,
+              "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
+              "last_acked_client_seq": 42,
+              "handoff_seq": 2,
+              "logout_fuse_ticks": null
+            },
+            "game_ext": "0100aabb"
+          }
+        ],
+        "projectiles": [
+          {
+            "projectile_id": 9223372041149743109,
+            "owner_id": 10,
+            "position": {
+              "x": 210453397504,
+              "y": 85899345920
+            },
+            "velocity": {
+              "x": 77309411328,
+              "y": 0
+            },
+            "collision": {
+              "variant": "Circle",
+              "radius": 2147483648
+            },
+            "homing_target": null,
+            "pierce_remaining": 1,
+            "hit_entities": [],
+            "fuse_remaining_ticks": 0,
+            "ttl_ticks": 90,
+            "origin_arbiter_id": 1,
+            "impact_sequence": 0,
+            "data_epoch": 2,
+            "game_payload": "0100cafe"
+          }
+        ],
+        "zones": [
+          {
+            "zone_id": 9223372041149743113,
+            "owner_id": 10,
+            "attached_entity": null,
+            "position": {
+              "x": 128849018880,
+              "y": 85899345920
+            },
+            "collision": {
+              "variant": "Circle",
+              "radius": 21474836480
+            },
+            "pulse_interval_ticks": 30,
+            "ticks_until_next_pulse": 15,
+            "remaining_duration_ticks": 180,
+            "impact_sequence": 2,
+            "data_epoch": 2,
+            "game_payload": "0100beef"
+          }
+        ],
+        "pending_global_events": [],
+        "ledger_buckets": [
+          {
+            "tick_bucket": 605,
+            "entries": [
+              {
+                "event_id": "33333333-4444-4555-8666-777777777777",
+                "target_id": 20
+              }
+            ],
+            "saturated_fail_closed": false
+          }
+        ],
+        "entity_saturation_latches": [
+          {
+            "entity_id": 10,
+            "expires_at_tick": 668
+          }
+        ]
+      },
+      "hex": "10000000000040008000000000000001010000000200000005000000000000000000000000000000000000000000000032000000000000006400000000000000320000000000000000000000000000006400000000000000640000005f0200000000000002000000010000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010001000000000103000000018888888899994aaa8bbbcccccccccccc2a000000020000000000000000040000000100aabb0100000005000000010000800a00000000000000000000003100000000000000140000000000000012000000000000000000000000000000800000000000010000000000000000005a000000010000000000000002000000040000000100cafe0100000009000000010000800a0000000000000000000000001e00000000000000140000000000000000050000001e0000000f000000b40000000200000002000000040000000100beef00000000010000005d020000000000000100000033333333444445558666777777777777140000000000000000010000000a000000000000009c02000000000000"
+    },
+    {
       "type": "SplitWalDelta",
       "value": {
         "split_id": "10000000-0000-4000-8000-000000000001",
         "topology_epoch": 5,
         "tick": 608,
+        "seq_in_tick": 0,
+        "is_tick_final": true,
         "tick_seed": 987654321,
         "entity_updates": [
           {
@@ -564,7 +1140,13 @@
               "last_movement_tick": 600,
               "is_active": true,
               "movement_class": "Normal",
-              "npc_tier": null
+              "group_tag": 1,
+              "npc_tier": null,
+              "edge_node_id": 3,
+              "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
+              "last_acked_client_seq": 42,
+              "handoff_seq": 2,
+              "logout_fuse_ticks": null
             },
             "game_ext": "0100aabb"
           }
@@ -588,17 +1170,37 @@
             },
             "homing_target": null,
             "pierce_remaining": 1,
+            "hit_entities": [],
             "fuse_remaining_ticks": 0,
             "ttl_ticks": 90,
             "origin_arbiter_id": 1,
             "impact_sequence": 0,
-            "hit_entities": [],
             "data_epoch": 2,
             "game_payload": "0100cafe"
           }
         ],
         "removed_projectiles": [],
-        "zone_updates": [],
+        "zone_updates": [
+          {
+            "zone_id": 9223372041149743113,
+            "owner_id": 10,
+            "attached_entity": null,
+            "position": {
+              "x": 128849018880,
+              "y": 85899345920
+            },
+            "collision": {
+              "variant": "Circle",
+              "radius": 21474836480
+            },
+            "pulse_interval_ticks": 30,
+            "ticks_until_next_pulse": 15,
+            "remaining_duration_ticks": 180,
+            "impact_sequence": 2,
+            "data_epoch": 2,
+            "game_payload": "0100beef"
+          }
+        ],
         "removed_zones": [],
         "pending_global_events": [],
         "ledger_entries": [
@@ -608,9 +1210,88 @@
             "impact_tick": 608
           }
         ],
-        "saturated_ledger_ticks": []
+        "saturated_ledger_ticks": [],
+        "entity_saturation_latches": [
+          {
+            "entity_id": 10,
+            "expires_at_tick": 668
+          }
+        ]
       },
-      "hex": "10000000000040008000000000000001050000006002000000000000b168de3a00000000010000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010000040000000100aabb000000000100000005000000010000800a00000000000000000000003100000000000000140000000000000012000000000000000000000000000000800000000000010000000000000000005a000000010000000000000002000000040000000100cafe0000000000000000000000000000000001000000333333334444455586667777777777770a00000000000000600200000000000000000000"
+      "hex": "10000000000040008000000000000001050000006002000000000000000001b168de3a00000000010000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010001000000000103000000018888888899994aaa8bbbcccccccccccc2a000000020000000000000000040000000100aabb000000000100000005000000010000800a00000000000000000000003100000000000000140000000000000012000000000000000000000000000000800000000000010000000000000000005a000000010000000000000002000000040000000100cafe000000000100000009000000010000800a0000000000000000000000001e00000000000000140000000000000000050000001e0000000f000000b40000000200000002000000040000000100beef000000000000000001000000333333334444455586667777777777770a00000000000000600200000000000000000000010000000a000000000000009c02000000000000"
+    },
+    {
+      "type": "MergeSnapshot",
+      "value": {
+        "merge_id": "10000000-0000-4000-8000-000000000002",
+        "retiring_arbiter_id": 2,
+        "absorbing_arbiter_id": 1,
+        "topology_epoch": 6,
+        "merged_bounds": {
+          "min": {
+            "x": 0,
+            "y": 0
+          },
+          "max": {
+            "x": 429496729600,
+            "y": 429496729600
+          }
+        },
+        "snapshot_tick": 624,
+        "data_epoch": 2,
+        "entities": [
+          {
+            "core": {
+              "entity_id": 20,
+              "position": {
+                "x": 4294967296,
+                "y": 8589934592
+              },
+              "velocity": {
+                "x": 25769803776,
+                "y": 0
+              },
+              "facing": 0,
+              "knockback_vel": {
+                "x": 0,
+                "y": 0
+              },
+              "move_speed": 25769803776,
+              "weight": 4294967296,
+              "time_scale": 4294967296,
+              "radius": 2147483648,
+              "last_movement_tick": 600,
+              "is_active": true,
+              "movement_class": "Normal",
+              "group_tag": 2,
+              "npc_tier": "T1LaneCreep",
+              "edge_node_id": null,
+              "session_id": null,
+              "last_acked_client_seq": 0,
+              "handoff_seq": 0,
+              "logout_fuse_ticks": null
+            },
+            "game_ext": "0100ccdd"
+          }
+        ],
+        "projectiles": [],
+        "zones": [],
+        "pending_global_events": [],
+        "ledger_buckets": [
+          {
+            "tick_bucket": 605,
+            "entries": [
+              {
+                "event_id": "33333333-4444-4555-8666-777777777777",
+                "target_id": 20
+              }
+            ],
+            "saturated_fail_closed": false
+          }
+        ],
+        "entity_saturation_latches": []
+      },
+      "hex": "1000000000004000800000000000000202000000010000000600000000000000000000000000000000000000000000006400000000000000640000007002000000000000020000000100000014000000000000000000000001000000000000000200000000000000060000000000000000000000000000000000000000000000000000000000000000000000000000000600000000000000010000000000000001000000000000800000000058020000000000000100020000000101000000000000000000000000000000040000000100ccdd000000000000000000000000010000005d02000000000000010000003333333344444555866677777777777714000000000000000000000000"
     },
     {
       "type": "MergeWalDelta",
@@ -618,6 +1299,8 @@
         "merge_id": "10000000-0000-4000-8000-000000000002",
         "topology_epoch": 6,
         "tick": 625,
+        "seq_in_tick": 0,
+        "is_tick_final": true,
         "tick_seed": 123456789,
         "entity_updates": [
           {
@@ -643,7 +1326,13 @@
               "last_movement_tick": 600,
               "is_active": true,
               "movement_class": "Normal",
-              "npc_tier": "T1LaneCreep"
+              "group_tag": 2,
+              "npc_tier": "T1LaneCreep",
+              "edge_node_id": null,
+              "session_id": null,
+              "last_acked_client_seq": 0,
+              "handoff_seq": 0,
+              "logout_fuse_ticks": null
             },
             "game_ext": "0100ccdd"
           }
@@ -659,9 +1348,10 @@
         "ledger_entries": [],
         "saturated_ledger_ticks": [
           624
-        ]
+        ],
+        "entity_saturation_latches": []
       },
-      "hex": "1000000000004000800000000000000206000000710200000000000015cd5b070000000001000000140000000000000000000000010000000000000002000000000000000600000000000000000000000000000000000000000000000000000000000000000000000000000006000000000000000100000000000000010000000000008000000000580200000000000001000101040000000100ccdd000000000000000001000000050000000100008000000000000000000000000000000000010000007002000000000000"
+      "hex": "1000000000004000800000000000000206000000710200000000000000000115cd5b07000000000100000014000000000000000000000001000000000000000200000000000000060000000000000000000000000000000000000000000000000000000000000000000000000000000600000000000000010000000000000001000000000000800000000058020000000000000100020000000101000000000000000000000000000000040000000100ccdd00000000000000000100000005000000010000800000000000000000000000000000000001000000700200000000000000000000"
     },
     {
       "type": "OpaqueRelay",
@@ -697,7 +1387,7 @@
         "topology_epoch": 4,
         "source_tick": 605,
         "commit_tick": 607,
-        "prepare_expiry_tick": 667,
+        "prepare_expiry_tick": 847,
         "snapshot": {
           "actor": {
             "projectile_id": 9223372041149743109,
@@ -716,11 +1406,11 @@
             },
             "homing_target": null,
             "pierce_remaining": 1,
+            "hit_entities": [],
             "fuse_remaining_ticks": 0,
             "ttl_ticks": 90,
             "origin_arbiter_id": 1,
             "impact_sequence": 0,
-            "hit_entities": [],
             "data_epoch": 2,
             "game_payload": "0100cafe"
           },
@@ -729,7 +1419,18 @@
           "handoff_tick": 605
         }
       },
-      "hex": "00444444445555466687778888888888880100000000000000040000005d020000000000005f020000000000009b0200000000000005000000010000800a00000000000000000000003100000000000000140000000000000012000000000000000000000000000000800000000000010000000000000000005a000000010000000000000002000000040000000100cafe01000000020000005d02000000000000"
+      "hex": "00444444445555466687778888888888880100000000000000040000005d020000000000005f020000000000004f0300000000000005000000010000800a00000000000000000000003100000000000000140000000000000012000000000000000000000000000000800000000000010000000000000000005a000000010000000000000002000000040000000100cafe01000000020000005d02000000000000"
+    },
+    {
+      "type": "ProjectileHandoffMessage",
+      "value": {
+        "variant": "Ack",
+        "handoff_id": "44444444-5555-4666-8777-888888888888",
+        "handoff_seq": 1,
+        "commit_tick": 607,
+        "accepted": true
+      },
+      "hex": "014444444455554666877788888888888801000000000000005f0200000000000001"
     },
     {
       "type": "ProjectileHandoffMessage",
@@ -756,11 +1457,11 @@
             },
             "homing_target": null,
             "pierce_remaining": 1,
+            "hit_entities": [],
             "fuse_remaining_ticks": 0,
             "ttl_ticks": 88,
             "origin_arbiter_id": 1,
             "impact_sequence": 0,
-            "hit_entities": [],
             "data_epoch": 2,
             "game_payload": "0100cafe"
           },
@@ -772,6 +1473,25 @@
       "hex": "024444444455554666877788888888888801000000000000005f0200000000000005000000010000800a000000000000009a99999931000000000000001400000000000000120000000000000000000000000000008000000000000100000000000000000058000000010000000000000002000000040000000100cafe01000000020000005f02000000000000"
     },
     {
+      "type": "ProjectileHandoffMessage",
+      "value": {
+        "variant": "Abort",
+        "handoff_id": "44444444-5555-4666-8777-888888888888",
+        "handoff_seq": 1,
+        "reason": 1
+      },
+      "hex": "0344444444555546668777888888888888010000000000000001"
+    },
+    {
+      "type": "ProjectileHandoffMessage",
+      "value": {
+        "variant": "CommitAck",
+        "handoff_id": "44444444-5555-4666-8777-888888888888",
+        "handoff_seq": 1
+      },
+      "hex": "04444444445555466687778888888888880100000000000000"
+    },
+    {
       "type": "EntityHandoffMessage",
       "value": {
         "variant": "Prepare",
@@ -780,7 +1500,7 @@
         "topology_epoch": 4,
         "source_tick": 605,
         "commit_tick": 607,
-        "prepare_expiry_tick": 667,
+        "prepare_expiry_tick": 847,
         "snapshot": {
           "record": {
             "core": {
@@ -805,7 +1525,13 @@
               "last_movement_tick": 600,
               "is_active": true,
               "movement_class": "Normal",
-              "npc_tier": null
+              "group_tag": 1,
+              "npc_tier": null,
+              "edge_node_id": 3,
+              "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
+              "last_acked_client_seq": 42,
+              "handoff_seq": 2,
+              "logout_fuse_ticks": null
             },
             "game_ext": "0100aabb"
           },
@@ -823,7 +1549,18 @@
           "recent_ledger_saturated": false
         }
       },
-      "hex": "00555555556666477788889999999999990200000000000000040000005d020000000000005f020000000000009b020000000000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010000040000000100aabb01000000020000005d020000000000000200000001000000111111112222433384445555555555550a000000000000005c0200000000000000"
+      "hex": "00555555556666477788889999999999990200000000000000040000005d020000000000005f020000000000004f030000000000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010001000000000103000000018888888899994aaa8bbbcccccccccccc2a000000020000000000000000040000000100aabb01000000020000005d020000000000000200000001000000111111112222433384445555555555550a000000000000005c0200000000000000"
+    },
+    {
+      "type": "EntityHandoffMessage",
+      "value": {
+        "variant": "Ack",
+        "handoff_id": "55555555-6666-4777-8888-999999999999",
+        "handoff_seq": 2,
+        "commit_tick": 607,
+        "accepted": true
+      },
+      "hex": "015555555566664777888899999999999902000000000000005f0200000000000001"
     },
     {
       "type": "EntityHandoffMessage",
@@ -856,7 +1593,13 @@
               "last_movement_tick": 600,
               "is_active": true,
               "movement_class": "Normal",
-              "npc_tier": null
+              "group_tag": 1,
+              "npc_tier": null,
+              "edge_node_id": 3,
+              "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
+              "last_acked_client_seq": 42,
+              "handoff_seq": 2,
+              "logout_fuse_ticks": null
             },
             "game_ext": "0100aabb"
           },
@@ -874,7 +1617,26 @@
           "recent_ledger_saturated": false
         }
       },
-      "hex": "025555555566664777888899999999999902000000000000005f020000000000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010000040000000100aabb01000000020000005f020000000000000200000001000000111111112222433384445555555555550a000000000000005c0200000000000000"
+      "hex": "025555555566664777888899999999999902000000000000005f020000000000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010001000000000103000000018888888899994aaa8bbbcccccccccccc2a000000020000000000000000040000000100aabb01000000020000005f020000000000000200000001000000111111112222433384445555555555550a000000000000005c0200000000000000"
+    },
+    {
+      "type": "EntityHandoffMessage",
+      "value": {
+        "variant": "Abort",
+        "handoff_id": "55555555-6666-4777-8888-999999999999",
+        "handoff_seq": 2,
+        "reason": 1
+      },
+      "hex": "0355555555666647778888999999999999020000000000000001"
+    },
+    {
+      "type": "EntityHandoffMessage",
+      "value": {
+        "variant": "CommitAck",
+        "handoff_id": "55555555-6666-4777-8888-999999999999",
+        "handoff_seq": 2
+      },
+      "hex": "04555555556666477788889999999999990200000000000000"
     },
     {
       "type": "SplitHandoffMessage",
@@ -918,11 +1680,237 @@
     {
       "type": "MeshInternalEvent",
       "value": {
+        "variant": "GhostUpdate",
+        "update": {
+          "entity_id": 30064771114,
+          "source_arbiter_id": 11,
+          "source_tick": 1200,
+          "position": {
+            "x": 431644213248,
+            "y": -215822106624
+          },
+          "velocity": {
+            "x": 25769803776,
+            "y": -12884901888
+          },
+          "movement_class": "HighSpeed",
+          "group_tag": 7,
+          "is_keyframe": true
+        }
+      },
+      "hex": "002a000000070000000b000000b0040000000000000000008064000000000000c0cdffffff000000000600000000000000fdffffff010700000001"
+    },
+    {
+      "type": "MeshInternalEvent",
+      "value": {
+        "variant": "ProjectileHandoff",
+        "msg": {
+          "variant": "Commit",
+          "handoff_id": "44444444-5555-4666-8777-888888888888",
+          "handoff_seq": 1,
+          "commit_tick": 607,
+          "final_snapshot": {
+            "actor": {
+              "projectile_id": 9223372041149743109,
+              "owner_id": 10,
+              "position": {
+                "x": 213030377882,
+                "y": 85899345920
+              },
+              "velocity": {
+                "x": 77309411328,
+                "y": 0
+              },
+              "collision": {
+                "variant": "Circle",
+                "radius": 2147483648
+              },
+              "homing_target": null,
+              "pierce_remaining": 1,
+              "hit_entities": [],
+              "fuse_remaining_ticks": 0,
+              "ttl_ticks": 88,
+              "origin_arbiter_id": 1,
+              "impact_sequence": 0,
+              "data_epoch": 2,
+              "game_payload": "0100cafe"
+            },
+            "source_arbiter_id": 1,
+            "target_arbiter_id": 2,
+            "handoff_tick": 607
+          }
+        }
+      },
+      "hex": "01024444444455554666877788888888888801000000000000005f0200000000000005000000010000800a000000000000009a99999931000000000000001400000000000000120000000000000000000000000000008000000000000100000000000000000058000000010000000000000002000000040000000100cafe01000000020000005f02000000000000"
+    },
+    {
+      "type": "MeshInternalEvent",
+      "value": {
+        "variant": "EntityHandoff",
+        "msg": {
+          "variant": "Commit",
+          "handoff_id": "55555555-6666-4777-8888-999999999999",
+          "handoff_seq": 2,
+          "commit_tick": 607,
+          "final_snapshot": {
+            "record": {
+              "core": {
+                "entity_id": 10,
+                "position": {
+                  "x": 4294967296,
+                  "y": 8589934592
+                },
+                "velocity": {
+                  "x": 25769803776,
+                  "y": 0
+                },
+                "facing": 0,
+                "knockback_vel": {
+                  "x": 0,
+                  "y": 0
+                },
+                "move_speed": 25769803776,
+                "weight": 4294967296,
+                "time_scale": 4294967296,
+                "radius": 2147483648,
+                "last_movement_tick": 600,
+                "is_active": true,
+                "movement_class": "Normal",
+                "group_tag": 1,
+                "npc_tier": null,
+                "edge_node_id": 3,
+                "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
+                "last_acked_client_seq": 42,
+                "handoff_seq": 2,
+                "logout_fuse_ticks": null
+              },
+              "game_ext": "0100aabb"
+            },
+            "source_arbiter_id": 1,
+            "target_arbiter_id": 2,
+            "handoff_tick": 607,
+            "data_epoch": 2,
+            "recent_ledger_keys": [
+              {
+                "event_id": "11111111-2222-4333-8444-555555555555",
+                "target_id": 10,
+                "impact_tick": 604
+              }
+            ],
+            "recent_ledger_saturated": false
+          }
+        }
+      },
+      "hex": "02025555555566664777888899999999999902000000000000005f020000000000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010001000000000103000000018888888899994aaa8bbbcccccccccccc2a000000020000000000000000040000000100aabb01000000020000005f020000000000000200000001000000111111112222433384445555555555550a000000000000005c0200000000000000"
+    },
+    {
+      "type": "MeshInternalEvent",
+      "value": {
+        "variant": "SplitHandoff",
+        "msg": {
+          "variant": "SnapshotChunk",
+          "chunk": {
+            "transfer_id": "66666666-7777-4888-8999-aaaaaaaaaaaa",
+            "chunk_index": 0,
+            "total_chunks": 2,
+            "chunk_bytes": "deadbeef"
+          }
+        }
+      },
+      "hex": "030566666666777748888999aaaaaaaaaaaa000000000200000004000000deadbeef"
+    },
+    {
+      "type": "MeshInternalEvent",
+      "value": {
+        "variant": "MergeHandoff",
+        "msg": {
+          "variant": "SnapshotChunk",
+          "chunk": {
+            "transfer_id": "77777777-8888-4999-8aaa-bbbbbbbbbbbb",
+            "chunk_index": 1,
+            "total_chunks": 2,
+            "chunk_bytes": "cafebabe"
+          }
+        }
+      },
+      "hex": "040577777777888849998aaabbbbbbbbbbbb010000000200000004000000cafebabe"
+    },
+    {
+      "type": "MeshInternalEvent",
+      "value": {
+        "variant": "OpaqueRelay",
+        "relay": {
+          "target_arbiter_id": 2,
+          "event_id": "33333333-4444-4555-8666-777777777777",
+          "target_id": 20,
+          "impact_tick": 605,
+          "payload": "0100beef"
+        }
+      },
+      "hex": "05020000003333333344444555866677777777777714000000000000005d02000000000000040000000100beef"
+    },
+    {
+      "type": "MeshInternalEvent",
+      "value": {
+        "variant": "SpawnEntity",
+        "event_id": "77777777-8888-4999-8aaa-bbbbbbbbbb01",
+        "snapshot": {
+          "entity_id": 10,
+          "core": {
+            "entity_id": 10,
+            "position": {
+              "x": 4294967296,
+              "y": 8589934592
+            },
+            "velocity": {
+              "x": 25769803776,
+              "y": 0
+            },
+            "facing": 0,
+            "knockback_vel": {
+              "x": 0,
+              "y": 0
+            },
+            "move_speed": 25769803776,
+            "weight": 4294967296,
+            "time_scale": 4294967296,
+            "radius": 2147483648,
+            "last_movement_tick": 600,
+            "is_active": true,
+            "movement_class": "Normal",
+            "group_tag": 1,
+            "npc_tier": null,
+            "edge_node_id": 3,
+            "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
+            "last_acked_client_seq": 42,
+            "handoff_seq": 2,
+            "logout_fuse_ticks": null
+          },
+          "game_ext": "0100aabb",
+          "snapshot_tick": 600,
+          "data_epoch": 2
+        }
+      },
+      "hex": "0677777777888849998aaabbbbbbbbbb010a000000000000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010001000000000103000000018888888899994aaa8bbbcccccccccccc2a000000020000000000000000040000000100aabb580200000000000002000000"
+    },
+    {
+      "type": "MeshInternalEvent",
+      "value": {
         "variant": "RequestGhostKeyframe",
         "entity_id": 10,
         "requester_arbiter_id": 2
       },
       "hex": "070a0000000000000002000000"
+    },
+    {
+      "type": "MeshInternalEvent",
+      "value": {
+        "variant": "UpdateEntityStats",
+        "entity_id": 10,
+        "data_epoch": 2,
+        "game_ext_patch": "0100beef"
+      },
+      "hex": "080a0000000000000002000000040000000100beef"
     },
     {
       "type": "SessionMapping",
@@ -937,6 +1925,196 @@
         "created_tick": 500
       },
       "hex": "8888888899994aaa8bbbcccccccccccc99999999aaaa4bbb8cccdddddddddddd0a0000000000000003000000010000000200000000f401000000000000"
+    },
+    {
+      "type": "EdgeNodeRegistration",
+      "value": {
+        "edge_node_id": 3,
+        "tcp_endpoint": "10.0.1.3:7101",
+        "udp_endpoint": "10.0.1.3:7100",
+        "ws_public_endpoint": "wss://edge3.example.invalid/ws",
+        "capacity_sessions": 4000
+      },
+      "hex": "030000000d00000031302e302e312e333a373130310d00000031302e302e312e333a373130301e0000007773733a2f2f65646765332e6578616d706c652e696e76616c69642f7773a00f0000"
+    },
+    {
+      "type": "AiNodeRegistration",
+      "value": {
+        "ai_node_id": 1,
+        "grpc_endpoint": "10.0.2.1:50051",
+        "max_commanders": 64
+      },
+      "hex": "010000000e00000031302e302e322e313a353030353140000000"
+    },
+    {
+      "type": "CommanderBinding",
+      "value": {
+        "commander_id": 900,
+        "ai_node_id": 1,
+        "arbiter_id": 1,
+        "region": {
+          "min": {
+            "x": 0,
+            "y": 0
+          },
+          "max": {
+            "x": 429496729600,
+            "y": 429496729600
+          }
+        },
+        "bound_tick": 500
+      },
+      "hex": "840300000000000001000000010000000000000000000000000000000000000000000000640000000000000064000000f401000000000000"
+    },
+    {
+      "type": "CreepDirective",
+      "value": {
+        "entity_id": 20,
+        "directive": {
+          "directive_id": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+          "commander_id": 900,
+          "target_entities": [
+            20,
+            21
+          ],
+          "issued_tick": 601,
+          "ttl_ticks": 120,
+          "payload": "0100abcd"
+        }
+      },
+      "hex": "1400000000000000bbbbbbbbcccc4ddd8eeeffffffffffff84030000000000000200000014000000000000001500000000000000590200000000000078000000040000000100abcd"
+    },
+    {
+      "type": "ArbiterCrashedEvent",
+      "value": {
+        "event_id": "cccccccc-dddd-4eee-8fff-000000000001",
+        "crashed_arbiter_id": 7,
+        "lost_bounds": {
+          "min": {
+            "x": 214748364800,
+            "y": 0
+          },
+          "max": {
+            "x": 429496729600,
+            "y": 429496729600
+          }
+        },
+        "last_known_tick": 605,
+        "detected_unix_us": 1700000000500000,
+        "affected_entities": [
+          10,
+          20
+        ]
+      },
+      "hex": "ccccccccdddd4eee8fff0000000000010700000000000000320000000000000000000000000000006400000000000000640000005d0200000000000020e12518240a0600020000000a000000000000001400000000000000"
+    },
+    {
+      "type": "EntityStateUpdate",
+      "value": {
+        "entity_id": 10,
+        "core_delta": {
+          "entity_id": 10,
+          "position": {
+            "x": 4294967296,
+            "y": 8589934592
+          },
+          "velocity": {
+            "x": 25769803776,
+            "y": 0
+          },
+          "facing": 0,
+          "knockback_vel": {
+            "x": 0,
+            "y": 0
+          },
+          "move_speed": 25769803776,
+          "weight": 4294967296,
+          "time_scale": 4294967296,
+          "radius": 2147483648,
+          "last_movement_tick": 600,
+          "is_active": true,
+          "movement_class": "Normal",
+          "group_tag": 1,
+          "npc_tier": null,
+          "edge_node_id": 3,
+          "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
+          "last_acked_client_seq": 42,
+          "handoff_seq": 2,
+          "logout_fuse_ticks": null
+        },
+        "game_ext_delta": "0100aa"
+      },
+      "hex": "0a00000000000000010a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010001000000000103000000018888888899994aaa8bbbcccccccccccc2a00000002000000000000000001030000000100aa"
+    },
+    {
+      "type": "SoftStateSnapshot",
+      "value": {
+        "entity_id": 10,
+        "core": {
+          "entity_id": 10,
+          "position": {
+            "x": 4294967296,
+            "y": 8589934592
+          },
+          "velocity": {
+            "x": 25769803776,
+            "y": 0
+          },
+          "facing": 0,
+          "knockback_vel": {
+            "x": 0,
+            "y": 0
+          },
+          "move_speed": 25769803776,
+          "weight": 4294967296,
+          "time_scale": 4294967296,
+          "radius": 2147483648,
+          "last_movement_tick": 600,
+          "is_active": true,
+          "movement_class": "Normal",
+          "group_tag": 1,
+          "npc_tier": null,
+          "edge_node_id": 3,
+          "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
+          "last_acked_client_seq": 42,
+          "handoff_seq": 2,
+          "logout_fuse_ticks": null
+        },
+        "game_ext": "0100aabb",
+        "snapshot_tick": 600,
+        "data_epoch": 2
+      },
+      "hex": "0a000000000000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010001000000000103000000018888888899994aaa8bbbcccccccccccc2a000000020000000000000000040000000100aabb580200000000000002000000"
+    },
+    {
+      "type": "NpcDecision",
+      "value": {
+        "entity_id": 20,
+        "desired_velocity": {
+          "x": 17179869184,
+          "y": 0
+        },
+        "facing": 0,
+        "updated_game_ext": "010001000000",
+        "action_intent_id": 256,
+        "action_payload": "0100"
+      },
+      "hex": "1400000000000000000000000400000000000000000000000000000000000000010600000001000100000001000101020000000100"
+    },
+    {
+      "type": "AiDirective",
+      "value": {
+        "directive_id": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+        "commander_id": 900,
+        "target_entities": [
+          20,
+          21
+        ],
+        "issued_tick": 601,
+        "ttl_ticks": 120,
+        "payload": "0100abcd"
+      },
+      "hex": "bbbbbbbbcccc4ddd8eeeffffffffffff84030000000000000200000014000000000000001500000000000000590200000000000078000000040000000100abcd"
     },
     {
       "type": "DeadLetterRecord",
@@ -955,17 +2133,37 @@
       "hex": "aaaaaaaabbbb4ccc8dddeeeeeeeeeeee11000000776f726c642e686172645f6576656e74730300000006120f00000000000e0000006d6574612d696e76656e746f72790500f4011500000073657269616c697a6174696f6e5f6661696c75726500401e18240a06000400000001020304"
     }
   ],
+  "world_snapshot_batching_proof": {
+    "max_client_ws_frame_bytes": 65536,
+    "input_entity_count": 16,
+    "per_entity_game_ext_bytes": 4096,
+    "unchunked_wrapped_bytes": 66173,
+    "expected_frame_count": 2,
+    "expected_entities_per_frame": [
+      15,
+      1
+    ],
+    "expected_despawned_per_frame": [
+      1,
+      0
+    ],
+    "expected_wrapped_frame_bytes": [
+      62040,
+      4170
+    ],
+    "first_frame_first_entity_id": 10
+  },
   "malformed_records": [
     {
       "name": "action_outcome_unsorted_ordered_map",
       "type": "ActionOutcome",
-      "hex": "020000001400000000000000140000000000000000000000010000000000000002000000000000000600000000000000000000000000000000000000000000000000000000000000000000000000000006000000000000000100000000000000010000000000008000000000580200000000000001000101040000000100ccdd0a000000000000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010000040000000100aabb000000000000000000000000000000000000000000000000",
+      "hex": "0002000000140000000000000014000000000000000000000001000000000000000200000000000000060000000000000000000000000000000000000000000000000000000000000000000000000000000600000000000000010000000000000001000000000000800000000058020000000000000100020000000101000000000000000000000000000000040000000100ccdd0a000000000000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010001000000000103000000018888888899994aaa8bbbcccccccccccc2a000000020000000000000000040000000100aabb000000000000000000000000000000000000000000000000",
       "expected_error": "MalformedFrame"
     },
     {
       "name": "action_outcome_duplicate_ordered_map_key",
       "type": "ActionOutcome",
-      "hex": "020000000a000000000000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010000040000000100aabb0a000000000000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010000040000000100ccdd000000000000000000000000000000000000000000000000",
+      "hex": "00020000000a000000000000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010001000000000103000000018888888899994aaa8bbbcccccccccccc2a000000020000000000000000040000000100aabb0a000000000000000a00000000000000000000000100000000000000020000000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010001000000000103000000018888888899994aaa8bbbcccccccccccc2a000000020000000000000000040000000100ccdd000000000000000000000000000000000000000000000000",
       "expected_error": "MalformedFrame"
     },
     {
@@ -977,7 +2175,7 @@
     {
       "name": "client_envelope_exceeds_max_len",
       "type": "ClientEnvelope",
-      "hex": "0200012a0000005802000000000000010011111111222243338444555555555555e9fd000000",
+      "hex": "0300012a0000005802000000000000010011111111222243338444555555555555e9fd000000",
       "expected_error": "MalformedFrame"
     }
   ]

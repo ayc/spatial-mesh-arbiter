@@ -78,7 +78,9 @@ Every `ActionProposal` carries both `topology_epoch: u32` and `data_epoch: u32`.
 
 - **`topology_epoch` gate (Scenario E):**
   - If `proposal.topology_epoch > current_topology_epoch`: this Arbiter has not yet received the latest `UpdateNeighbors` / `AssignJurisdiction` from the Mesh Controller. Buffer the proposal in `next_tick_stale_buffer` (subject to the same `max_event_age_ticks` and `stale_proposals_capacity` limits in §4.2, emitting explicit `ActionFailed` with `RejectReason::QueueFull` or `RejectReason::TopologyMismatch` on saturation or timeout — zero silent drops).
-  - If `proposal.topology_epoch < current_topology_epoch`: forward to the new owner if `entity_id` is inside an active split/merge `MAX_EVENT_AGE_TICKS` drain window; otherwise reject non-movement proposals with `ActionFailed` (`RejectReason::TopologyMismatch`) and drop movement silently.
+  - If `proposal.topology_epoch < current_topology_epoch`:
+    - **If `entity_id` is still locally owned by this Arbiter:** **ACCEPT and process normally** (in-flight packets sent just before a split/merge cutover for entities that remained on this cell MUST NOT be dropped or rejected — preserves Scenario A `dropped_movement_proposals == 0`).
+    - **If `entity_id` is no longer locally owned:** forward to the new owner if `entity_id` is inside an active split/merge/handoff `MAX_EVENT_AGE_TICKS` forwarding drain window; otherwise reject non-movement proposals with `ActionFailed` (`RejectReason::TopologyMismatch`) and drop movement silently.
 - **`data_epoch` gate (Scenario D):**
 
 | Condition | Action for Non-Movement (`GameIntent` / `InitiateLogout`) | Action for `Movement` |

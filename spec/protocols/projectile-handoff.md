@@ -23,15 +23,16 @@ When an in-flight `ProjectileActor` crosses from its owning Spatial Arbiter into
 
 ---
 
-## 3. Three-Phase State Machine (`ProjectileHandoffMessage`)
+## 3. Four-Step State Machine (`ProjectileHandoffMessage`)
 
-All variants travel inside `MeshInternalEvent::ProjectileHandoff` (`../schemas/engine/envelopes.yaml`):
+All variants travel inside `MeshInternalEvent::ProjectileHandoff` (`../schemas/engine/envelopes.yaml`), with receiver shadow TTL **`PREPARE_SHADOW_TTL_TICKS = 240`** (`> 180`-tick RUDP link liveness timeout):
 
 | Phase | Direction | Payload | State Transition |
 | :--- | :--- | :--- | :--- |
-| **1. `Prepare`** | Sender → Receiver | `{ handoff_id, handoff_seq, topology_epoch, source_tick, commit_tick, prepare_expiry_tick, snapshot: ProjectileSnapshot }` | Sender enters `TransferPending` with `prepare_expiry_tick = commit_tick + MAX_EVENT_AGE_TICKS`; continues simulating. Receiver validates `topology_epoch`/bounds and stages `ShadowPendingCommit` (non-simulating). |
-| **2. `Ack`** | Receiver → Sender | `{ handoff_id, handoff_seq, commit_tick, accepted: bool }` | If `accepted == true`, sender latches `acked = true` and schedules ownership flip at `commit_tick`. If `accepted == false`, sender aborts transfer and retains/cancels locally. |
-| **3. `Commit`** | Sender → Receiver | `{ handoff_id, handoff_seq, commit_tick, final_snapshot: ProjectileSnapshot }` | Emitted when `current_tick >= commit_tick` and `acked == true`. Sender transitions projectile to inactive `Shadow` (stops simulating). Receiver applies `final_snapshot` (eliminating prepare-to-commit drift), promotes `ShadowPendingCommit` to `Owned`, and begins simulating on subsequent ticks. |
+| **1. `Prepare`** | Sender → Receiver | `{ handoff_id, handoff_seq, topology_epoch, source_tick, commit_tick, prepare_expiry_tick, snapshot: ProjectileSnapshot }` | Sender enters `TransferPending` with `prepare_expiry_tick = commit_tick + 240`; continues simulating. Receiver validates `topology_epoch`/bounds and stages `ShadowPendingCommit` (non-simulating). |
+| **2. `Ack`** | Receiver → Sender | `{ handoff_id, handoff_seq, commit_tick, accepted: bool }` | If `accepted == true`, sender latches `acked = true` and schedules ownership flip at `effective_commit_tick = max(commit_tick, current_tick)`. If `accepted == false`, sender aborts transfer and retains/cancels locally. |
+| **3. `Commit`** | Sender → Receiver | `{ handoff_id, handoff_seq, commit_tick, final_snapshot: ProjectileSnapshot }` | Emitted when `current_tick >= commit_tick` and `acked == true`, with `final_snapshot.handoff_tick == commit_tick`. Sender transitions projectile to `CommittedPendingAck` (stops simulating). Receiver applies `final_snapshot` (eliminating prepare-to-commit drift), promotes `ShadowPendingCommit` to `Owned`, and replies `CommitAck`. |
+| **4. `CommitAck`** | Receiver → Sender | `{ handoff_id, handoff_seq }` | Confirms promotion on receiver (replayed idempotently on duplicate `Commit`); sender discards handoff tracking state. |
 | **3b. `Abort`** | Sender → Receiver | `{ handoff_id, handoff_seq, reason: u8 }` | Sent on sender-side timeout, expiry, or cancellation. Receiver immediately purges `ShadowPendingCommit` without ever simulating it. |
 
 ### 3.1 Ownership Fence Rules

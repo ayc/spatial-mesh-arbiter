@@ -47,7 +47,7 @@ Normative constraints:
 
 - **Purity (`NO-IO-01`, `DET-03`):** MUST depend solely on `(subject_id, observer_id, subject_ext)`.
 - **Self-visibility:** When `subject_id == observer_id`, game templates typically return full `subject_ext` so the client can reconcile private state (for example, local resource bars or cooldown timers).
-- **Third-party redaction:** For `subject_id != observer_id`, templates MAY omit or truncate private bytes; the engine never inspects the returned byte sequence beyond enforcing schema `max_len` (`4096` bytes for both `DownstreamPayload::EntityDelta.game_ext_delta` and client-bound `EntityDeltaSnapshot.game_ext_delta`, so full self-views such as ARPG's `3622`-byte `ArpgEntityExt` serialize without truncation).
+- **Third-party redaction:** For `subject_id != observer_id`, templates MAY omit or truncate private bytes; the engine never inspects the returned byte sequence beyond enforcing schema `max_len` (`4096` bytes for both `DownstreamPayload::EntityDelta.game_ext_delta` and client-bound `EntityDeltaSnapshot.game_ext_delta`, so full self-views such as ARPG's `3617`-byte `ArpgEntityExt` serialize without truncation).
 - **Ghost subjects:** Border Ghosts carry no `game_ext` bytes; `game_ext_delta` is empty (`len == 0`) for Ghost-only delta updates.
 
 ---
@@ -88,14 +88,16 @@ Emitted from Arbiter to Edge Node ([`envelopes.yaml`](../../schemas/engine/envel
 - **Observer bootstrap:** On initial spawn or session reconnect, emit full `EntityDelta` records for all subjects inside `visible_radius` before switching to incremental cadence.
 - **Edge projection & byte-budgeted batching:** The Edge Node routes each `EntityDelta` to the Proxy Actor owning `observer_entity_id` and converts entries into quantized `EntityDeltaSnapshot` frames inside `EdgeEnvelope::WorldSnapshot` (max `512` entities, `256` despawned IDs per frame, and strictly **byte-budgeted** so the serialized WebSocket frame never exceeds `65536` bytes per [`ADR-0006`](../../decisions/0006-transport-and-spec-versioning.md); overflow entities emit in subsequent `WorldSnapshot` frames with the same `server_tick` or defer to the next tick per §6).
 
-### 5.2 `DownstreamPayload::EntityDespawn`
+### 5.2 `DownstreamPayload::EntityDespawn` & `P2pPeerList`
 
-Emit `DownstreamPayload::EntityDespawn { entity_id }` to an observer whenever a previously visible `entity_id` satisfies any of:
+Emit `DownstreamPayload::EntityDespawn { observer_entity_id, entity_id }` (explicitly naming the recipient observer so multi-tenant Edge Nodes distinguish "B left A's view" from "B logged out") whenever a previously visible `entity_id` satisfies any of:
 
-1. Despawned from the Arbiter (logout, cleanup, or inactive removal).
+1. Despawned from the Arbiter (logout, cleanup, or inactive removal — emitting `observer_entity_id == entity_id` for self-despawn plus one per observing neighbor).
 2. Exited `visible_radius` (and is not retained by hysteresis).
 3. Was a border Ghost whose `ghost_render_ttl_ticks` expired or whose `source_arbiter_id` was declared dead ([`ADR-0005`](../../decisions/0005-v1-arbiter-crash-model.md)).
 4. Handed off out of this Arbiter and moved outside the border Ghost strip (if handing off within the strip, seamlessly transition without a despawn blink).
+
+When P2P visual hints are enabled, the Arbiter also emits `DownstreamPayload::P2pPeerList { observer_entity_id, peers }` (`max_len: 64`, each `P2pPeerTarget { entity_id, edge_node_id, udp_endpoint, distance_tier }`) whenever an observer's nearby Edge peer set changes ([`../edge-node/p2p-visual-layer.md`](../edge-node/p2p-visual-layer.md)).
 
 ---
 

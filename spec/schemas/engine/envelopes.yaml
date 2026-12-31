@@ -28,6 +28,7 @@ types:
       - { name: DEAD_LETTER_RECORD, value: 32, doc: "DeadLetterRecord (Consumer -> Event Bus DLQ)" }
       - { name: CREEP_DIRECTIVE, value: 40, doc: "CreepDirective (AI Node -> Arbiter)" }
       - { name: COMMANDER_BINDING, value: 41, doc: "CommanderBinding (Meta -> Arbiter)" }
+      - { name: P2P_VISUAL_HINT, value: 42, doc: "P2pVisualHint (Edge <-> Edge datacenter UDP fast path)" }
 
   EngineAction:
     kind: enum
@@ -246,8 +247,9 @@ types:
           - { name: topology_epoch, type: u32 }
       - id: 15
         name: EdgeNodeDead
-        doc: "Session Manager notification that an Edge Node died; stop downstream sends and start logout fuses for affected entities."
+        doc: "Session Manager notification that an Edge Node died; stop downstream sends and start logout fuses for affected entities (deduplicated by event_id per ADR-0002)."
         fields:
+          - { name: event_id, type: uuid }
           - { name: edge_node_id, type: u32 }
           - { name: affected_entities, type: "vec<EntityId>", max_len: 4096 }
 
@@ -282,7 +284,9 @@ types:
           - { name: relay, type: OpaqueRelay }
       - id: 6
         name: SpawnEntity
+        doc: "Idempotent entity spawn command deduplicated by event_id to prevent redelivery resurrection (ADR-0002)."
         fields:
+          - { name: event_id, type: uuid }
           - { name: snapshot, type: SoftStateSnapshot }
       - id: 7
         name: RequestGhostKeyframe
@@ -297,6 +301,15 @@ types:
           - { name: entity_id, type: EntityId }
           - { name: data_epoch, type: u32 }
           - { name: game_ext_patch, type: bytes, max_len: 4096 }
+
+  P2pPeerTarget:
+    kind: record
+    doc: "Single Edge-to-Edge P2P visual hint target supplied by the owning Spatial Arbiter."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: edge_node_id, type: u32 }
+      - { name: udp_endpoint, type: string, max_len: 128 }
+      - { name: distance_tier, type: u8, doc: "0 = close (60Hz), 1 = mid (20Hz)." }
 
   DownstreamPayload:
     kind: enum
@@ -315,6 +328,7 @@ types:
       - id: 1
         name: EntityDespawn
         fields:
+          - { name: observer_entity_id, type: EntityId, doc: "Recipient observer whose view lost entity_id (equals entity_id on self-despawn/logout)." }
           - { name: entity_id, type: EntityId }
       - id: 2
         name: ActionAck
@@ -338,14 +352,21 @@ types:
           - { name: entity_count, type: u32 }
       - id: 6
         name: TopologyUpdate
-        doc: "Authoritative cell bounds, neighbors, dilation, and optional immediate split/merge redirect target for Edge routing."
+        doc: "Authoritative cell bounds, neighbors, dilation, and optional immediate handoff/split/merge redirect target for Edge routing."
         fields:
+          - { name: target_entity_id, type: "option<EntityId>", doc: "Some(entity_id) for single-entity handoff redirect; None for cell-wide topology broadcast." }
           - { name: topology_epoch, type: u32 }
           - { name: data_epoch, type: u32 }
           - { name: bounds, type: Rect }
           - { name: dilation_factor, type: q32_32 }
           - { name: neighbors, type: "vec<NeighborRegion>", max_len: 64 }
           - { name: redirect_arbiter_id, type: "option<u32>" }
+      - id: 7
+        name: P2pPeerList
+        doc: "Arbiter-managed P2P visual hint peer table for observer_entity_id (p2p-visual-layer.md §3)."
+        fields:
+          - { name: observer_entity_id, type: EntityId }
+          - { name: peers, type: "vec<P2pPeerTarget>", max_len: 64 }
 
   SessionStatus:
     kind: enum
@@ -417,7 +438,7 @@ types:
 
   DeadLetterRecord:
     kind: record
-    doc: "Durable dead-letter envelope retaining failed Event Bus coordinates (ADR-0002) and original raw record (sized > max HardEventRecord and max ArbiterCrashedEvent)."
+    doc: "Durable dead-letter envelope retaining failed Event Bus coordinates (ADR-0002) and original raw record (original_payload cap 40960 B > max HardEventRecord 16678 B and max ArbiterCrashedEvent 32840 B; full DeadLetterRecord max 41464 B)."
     fields:
       - { name: event_id, type: uuid }
       - { name: source_topic, type: string, max_len: 128 }

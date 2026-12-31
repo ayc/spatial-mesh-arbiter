@@ -19,7 +19,13 @@ types:
       - { name: last_movement_tick, type: u64 }
       - { name: is_active, type: bool }
       - { name: movement_class, type: GhostMovementClass }
+      - { name: group_tag, type: u32, doc: "Game-blind grouping tag mirrored to Ghosts (e.g., Boids flock_id; 0 if unused)." }
       - { name: npc_tier, type: "option<NpcTier>", doc: "None for player-controlled entities; Some(tier) for NPCs (preserved across spawn, handoff, split, and merge)." }
+      - { name: edge_node_id, type: "option<u32>", doc: "Engine-owned Edge Node routing target (None for NPCs without a client proxy; preserved across handoff, split, and merge)." }
+      - { name: session_id, type: "option<uuid>", doc: "Engine-owned active session UUID (preserved across handoff, split, and merge)." }
+      - { name: last_acked_client_seq, type: u32, doc: "Engine-owned monotonic client movement/action sequence for rollback and coalescing continuity across transfers." }
+      - { name: handoff_seq, type: u64, doc: "Engine-owned monotonic per-entity boundary handoff fencing counter preserved across transfers." }
+      - { name: logout_fuse_ticks, type: "option<u32>", doc: "Engine-owned wilderness/Edge-crash logout countdown in fixed 60Hz ticks (None when not armed)." }
 
   EntityRecord:
     kind: record
@@ -77,6 +83,7 @@ types:
       - { name: pulse_interval_ticks, type: u32 }
       - { name: ticks_until_next_pulse, type: u32 }
       - { name: remaining_duration_ticks, type: u32 }
+      - { name: impact_sequence, type: u32, doc: "Monotonic per-zone pulse hit counter for deterministic SHA-256 impact_id derivation." }
       - { name: data_epoch, type: u32 }
       - { name: game_payload, type: bytes, max_len: 2048 }
 
@@ -132,15 +139,23 @@ types:
       - { name: target_entity, type: EntityId }
       - { name: payload, type: bytes, max_len: 4096 }
 
+  ActionRejection:
+    kind: record
+    doc: "Explicit deterministic gameplay rejection emitted by a game plugin and mapped by the engine to DownstreamPayload::ActionFailed (NET-01)."
+    fields:
+      - { name: reason_code, type: u16 }
+      - { name: detail, type: string, max_len: 128 }
+
   ActionOutcome:
     kind: record
     doc: "Pure deterministic output returned by game-plugin callbacks on the 60Hz tick."
     fields:
+      - { name: rejection, type: "option<ActionRejection>", doc: "When Some, engine emits DownstreamPayload::ActionFailed and applies zero entity mutations." }
       - { name: entity_mutations, type: "ordered_map<EntityId, EntityRecord>", max_len: 256 }
       - { name: spawn_projectiles, type: "vec<ProjectileActor>", max_len: 64 }
       - { name: spawn_zones, type: "vec<ZoneActor>", max_len: 16 }
       - { name: outgoing_relays, type: "vec<OpaqueRelay>", max_len: 64 }
-      - { name: hard_events, type: "vec<HardEventRecord>", max_len: 64 }
+      - { name: hard_events, type: "vec<HardEventRecord>", max_len: 256 }
       - { name: downstream_notifications, type: "vec<NotificationFrame>", max_len: 256 }
       - { name: global_event_requests, type: "vec<GlobalEventRequest>", max_len: 8 }
 

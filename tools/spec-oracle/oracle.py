@@ -155,10 +155,12 @@ def _cos_q1(u: int) -> int:
 
 
 def _sin_q1(u: int) -> int:
+    """Exact Q32.32 power schedule matching kinematics-collision.md §5 verbatim."""
     u2 = fx_mul_floor_sat(u, u)
     u3 = fx_mul_floor_sat(u2, u)
-    u5 = fx_mul_floor_sat(u3, u2)
-    u7 = fx_mul_floor_sat(u5, u2)
+    u4 = fx_mul_floor_sat(u2, u2)
+    u5 = fx_mul_floor_sat(u4, u)
+    u7 = fx_mul_floor_sat(u4, u3)
     t3 = fx_div_trunc_sat(u3, fx_from_i32(6))
     t5 = fx_div_trunc_sat(u5, fx_from_i32(120))
     t7 = fx_div_trunc_sat(u7, fx_from_i32(5040))
@@ -255,24 +257,28 @@ class LedgerBucket:
 class IdempotencyLedger:
     def __init__(self, horizon: int = 60, bucket_capacity: int = 4) -> None:
         self.horizon = horizon
+        self.bucket_capacity = bucket_capacity
         self.buckets = [LedgerBucket(bucket_capacity) for _ in range(horizon)]
-        self.deferred_imports: list[tuple[int, list[tuple[str, int]], bool]] = []
+        # Bounded per-tick future staging buckets (at most MAX_FUTURE_SKEW_TICKS=15 slots, MEM-01)
+        self.deferred_buckets: dict[int, LedgerBucket] = {}
+        # Per-entity fail-closed saturation latches (entity_id -> expires_at_tick)
+        self.entity_saturation_latches: dict[int, int] = {}
         self.overflow_drop_count = 0
         self.merge_overflow_drop_count = 0
 
     def on_tick_start(self, current_tick: int) -> None:
         self.buckets[current_tick % self.horizon].clear()
-        # Drain deferred future imports AFTER clearing the expiring slot (idempotency-ledger.md §4).
-        still_deferred: list[tuple[int, list[tuple[str, int]], bool]] = []
-        due: list[tuple[int, list[tuple[str, int]], bool]] = []
-        for item in self.deferred_imports:
-            if item[0] <= current_tick:
-                due.append(item)
-            else:
-                still_deferred.append(item)
-        self.deferred_imports = still_deferred
-        for btick, entries, sat in sorted(due, key=lambda x: x[0]):
-            self.merge_bucket_snapshot(current_tick, btick, entries, source_saturated=sat)
+        # Prune expired per-entity handoff saturation latches (idempotency-ledger.md §3.2)
+        expired_entities = [eid for eid, exp in self.entity_saturation_latches.items() if exp <= current_tick]
+        for eid in expired_entities:
+            del self.entity_saturation_latches[eid]
+        # Drain bounded deferred future imports AFTER clearing the expiring slot
+        due_ticks = sorted(t for t in self.deferred_buckets if t <= current_tick)
+        for btick in due_ticks:
+            staged = self.deferred_buckets.pop(btick)
+            self.merge_bucket_snapshot(
+                current_tick, btick, sorted(staged.entries), source_saturated=staged.saturated_fail_closed
+            )
 
     def try_record(self, current_tick: int, impact_tick: int, impact_id: str, target_id: int) -> str:
         if impact_tick > current_tick:
@@ -281,7 +287,18 @@ class IdempotencyLedger:
             return "DeferUntilTick"
         if (current_tick - impact_tick) >= self.horizon:
             return "Expired"
-        res = self.buckets[impact_tick % self.horizon].try_insert((impact_id, target_id))
+        bucket = self.buckets[impact_tick % self.horizon]
+        key = (impact_id, target_id)
+        # 1. Duplicate ALWAYS precedes per-entity or bucket saturation rejection
+        if key in bucket.entries:
+            return "Duplicate"
+        # 2. Per-entity handoff saturation latch (isolated strictly to target_id)
+        exp = self.entity_saturation_latches.get(target_id)
+        if exp is not None and current_tick < exp:
+            self.overflow_drop_count += 1
+            return "Overflow"
+        # 3. Bucket capacity / global bucket saturation
+        res = bucket.try_insert(key)
         if res == "Overflow":
             self.overflow_drop_count += 1
         return res
@@ -293,12 +310,31 @@ class IdempotencyLedger:
         entries: list[tuple[str, int]],
         source_saturated: bool = False,
     ) -> dict[str, Any]:
-        # Future-tick guard: never insert into a future slot before on_tick_start(bucket_tick) clears it.
+        # Bounded future-tick guard: stage into per-tick bounded deferred bucket (<=15 ticks, <=capacity each)
         if bucket_tick > current_tick:
             if (bucket_tick - current_tick) > MAX_FUTURE_SKEW_TICKS:
                 return {"imported": 0, "duplicates": 0, "overflows": 0, "saturated": False, "deferred": False}
-            self.deferred_imports.append((bucket_tick, sorted(entries), source_saturated))
-            return {"imported": 0, "duplicates": 0, "overflows": 0, "saturated": source_saturated, "deferred": True}
+            staged = self.deferred_buckets.setdefault(bucket_tick, LedgerBucket(self.bucket_capacity))
+            assert len(self.deferred_buckets) <= MAX_FUTURE_SKEW_TICKS
+            imported = duplicates = overflows = 0
+            for key in sorted(entries):
+                res = staged.try_insert(key)
+                if res == "Inserted":
+                    imported += 1
+                elif res == "Duplicate":
+                    duplicates += 1
+                else:
+                    overflows += 1
+                    self.merge_overflow_drop_count += 1
+            if source_saturated:
+                staged.saturated_fail_closed = True
+            return {
+                "imported": imported,
+                "duplicates": duplicates,
+                "overflows": overflows,
+                "saturated": staged.saturated_fail_closed,
+                "deferred": True,
+            }
         if (current_tick - bucket_tick) >= self.horizon:
             return {"imported": 0, "duplicates": 0, "overflows": 0, "saturated": False, "deferred": False}
         bucket = self.buckets[bucket_tick % self.horizon]
@@ -325,19 +361,28 @@ class IdempotencyLedger:
     def import_entity_snapshot_keys(
         self,
         current_tick: int,
+        entity_id: int,
         keys: list[tuple[str, int, int]],
         recent_ledger_saturated: bool = False,
-    ) -> None:
-        """Import EntitySnapshot.recent_ledger_keys + recent_ledger_saturated fail-closed latch."""
+    ) -> dict[str, Any]:
+        """Import EntitySnapshot.recent_ledger_keys + isolated per-entity saturation latch (idempotency-ledger.md §4)."""
         by_tick: dict[int, list[tuple[str, int]]] = {}
+        max_valid_tick = current_tick
         for eid, tid, itick in keys:
+            if itick <= current_tick + MAX_FUTURE_SKEW_TICKS and (itick > current_tick or (current_tick - itick) < self.horizon):
+                if itick > max_valid_tick:
+                    max_valid_tick = itick
             by_tick.setdefault(itick, []).append((eid, tid))
+        had_overflow = False
         for itick in sorted(by_tick):
-            self.merge_bucket_snapshot(current_tick, itick, by_tick[itick], source_saturated=False)
-        if recent_ledger_saturated:
-            lo = max(0, current_tick - (self.horizon - 1))
-            for t in range(lo, current_tick + 1):
-                self.buckets[t % self.horizon].saturated_fail_closed = True
+            rep = self.merge_bucket_snapshot(current_tick, itick, by_tick[itick], source_saturated=False)
+            if rep["overflows"] > 0:
+                had_overflow = True
+        latch_expiry: int | None = None
+        if recent_ledger_saturated or had_overflow:
+            latch_expiry = max(self.entity_saturation_latches.get(entity_id, 0), max_valid_tick + self.horizon)
+            self.entity_saturation_latches[entity_id] = latch_expiry
+        return {"entity_id": entity_id, "latch_expires_at_tick": latch_expiry, "had_overflow": had_overflow}
 
 
 # ---------------------------------------------------------------------------
@@ -599,9 +644,10 @@ def validate_ghost_update(
     movement_class: str,
     anomaly_margin: int = fx_parse_decimal("0.75"),
     obstacles: list[tuple[int, int, int, int]] | None = None,
+    is_keyframe: bool = False,
 ) -> str:
-    """Receiver-side T3-02 validation matching ghosts.md §3 verbatim (including static_grid sweep)."""
-    if movement_class == "Teleport":
+    """Receiver-side T3-02 validation matching ghosts.md §3 verbatim (including keyframe repair & static_grid sweep)."""
+    if is_keyframe or movement_class == "Teleport":
         return "AcceptSnap"
     raw_gap = max(0, source_tick - last_tick)
     dt_ticks = min(raw_gap, 15)
@@ -620,6 +666,99 @@ def validate_ghost_update(
     if movement_class == "Normal" and disp > expected_max:
         return "DegradeGhost"
     return "AcceptHealthy"
+
+
+# ---------------------------------------------------------------------------
+# 3c. Boids Benchmark Deterministic Q32.32 Steering & Cross-Seam Relay
+# ---------------------------------------------------------------------------
+
+BOIDS_SEP_RADIUS = fx_parse_decimal("2.0")
+BOIDS_ALIGN_RADIUS = fx_parse_decimal("8.0")
+BOIDS_COH_RADIUS = fx_parse_decimal("12.0")
+BOIDS_SEP_WEIGHT = fx_parse_decimal("1.5")
+BOIDS_ALIGN_WEIGHT = fx_parse_decimal("1.0")
+BOIDS_COH_WEIGHT = fx_parse_decimal("0.8")
+BOIDS_MAX_SPEED = fx_parse_decimal("6.0")
+
+
+def boids_steer_step(
+    self_boid: dict[str, Any],
+    neighbors: list[dict[str, Any]],
+) -> dict[str, int]:
+    """Exact Q32.32 flocking rule matching spec/templates/boids-benchmark/spec.md §3.1 verbatim."""
+    sep_x = sep_y = 0
+    align_sum_x = align_sum_y = align_cnt = 0
+    coh_sum_x = coh_sum_y = coh_cnt = 0
+
+    for b in sorted(neighbors, key=lambda n: n["entity_id"]):
+        if b["entity_id"] == self_boid["entity_id"]:
+            continue
+        dx = fx_sub_sat(self_boid["pos_x"], b["pos_x"])
+        dy = fx_sub_sat(self_boid["pos_y"], b["pos_y"])
+        dist = fx_hypot_floor(dx, dy)
+        if dist < BOIDS_SEP_RADIUS:
+            if dist == 0:
+                nx = ONE if self_boid["entity_id"] > b["entity_id"] else -ONE
+                ny = 0
+                prox = ONE
+            else:
+                nx = fx_div_trunc_sat(dx, dist)
+                ny = fx_div_trunc_sat(dy, dist)
+                prox = fx_div_trunc_sat(fx_sub_sat(BOIDS_SEP_RADIUS, dist), BOIDS_SEP_RADIUS)
+            sep_x = fx_add_sat(sep_x, fx_mul_floor_sat(nx, prox))
+            sep_y = fx_add_sat(sep_y, fx_mul_floor_sat(ny, prox))
+        if b["group_tag"] == self_boid["group_tag"] and dist < BOIDS_ALIGN_RADIUS:
+            align_sum_x = fx_add_sat(align_sum_x, b["vel_x"])
+            align_sum_y = fx_add_sat(align_sum_y, b["vel_y"])
+            align_cnt += 1
+        if b["group_tag"] == self_boid["group_tag"] and dist < BOIDS_COH_RADIUS:
+            coh_sum_x = fx_add_sat(coh_sum_x, b["pos_x"])
+            coh_sum_y = fx_add_sat(coh_sum_y, b["pos_y"])
+            coh_cnt += 1
+
+    if align_cnt > 0:
+        align_x = fx_sub_sat(fx_div_trunc_sat(align_sum_x, fx_from_i32(align_cnt)), self_boid["vel_x"])
+        align_y = fx_sub_sat(fx_div_trunc_sat(align_sum_y, fx_from_i32(align_cnt)), self_boid["vel_y"])
+    else:
+        align_x = align_y = 0
+
+    if coh_cnt > 0:
+        coh_x = fx_sub_sat(fx_div_trunc_sat(coh_sum_x, fx_from_i32(coh_cnt)), self_boid["pos_x"])
+        coh_y = fx_sub_sat(fx_div_trunc_sat(coh_sum_y, fx_from_i32(coh_cnt)), self_boid["pos_y"])
+    else:
+        coh_x = coh_y = 0
+
+    steer_x = fx_add_sat(
+        fx_add_sat(fx_mul_floor_sat(sep_x, BOIDS_SEP_WEIGHT), fx_mul_floor_sat(align_x, BOIDS_ALIGN_WEIGHT)),
+        fx_mul_floor_sat(coh_x, BOIDS_COH_WEIGHT),
+    )
+    steer_y = fx_add_sat(
+        fx_add_sat(fx_mul_floor_sat(sep_y, BOIDS_SEP_WEIGHT), fx_mul_floor_sat(align_y, BOIDS_ALIGN_WEIGHT)),
+        fx_mul_floor_sat(coh_y, BOIDS_COH_WEIGHT),
+    )
+    vel_x = fx_add_sat(self_boid["vel_x"], steer_x)
+    vel_y = fx_add_sat(self_boid["vel_y"], steer_y)
+    mag = fx_hypot_floor(vel_x, vel_y)
+    if mag > BOIDS_MAX_SPEED:
+        scale = fx_div_trunc_sat(BOIDS_MAX_SPEED, mag)
+        vel_x = fx_mul_floor_sat(vel_x, scale)
+        vel_y = fx_mul_floor_sat(vel_y, scale)
+    return {"x": vel_x, "y": vel_y}
+
+
+def encode_boids_relay_payload(dir_x: int, dir_y: int, force: int, schema_ver: int = 1) -> bytes:
+    """Canonical 22-byte LE Boids OpaqueRelay payload: [u16 schema_ver][q32_32 dir_x][q32_32 dir_y][i32 force]."""
+    assert 1 <= force <= 100
+    return struct.pack("<Hqqi", schema_ver, dir_x, dir_y, force)
+
+
+def decode_boids_relay_payload(raw: bytes) -> dict[str, int]:
+    if len(raw) != 22:
+        raise WireDecodeError("MalformedFrame", f"expected 22-byte Boids relay payload, got {len(raw)}")
+    schema_ver, dir_x, dir_y, force = struct.unpack("<Hqqi", raw)
+    if schema_ver != 1 or not (1 <= force <= 100):
+        raise WireDecodeError("MalformedFrame", "invalid Boids relay header or force range")
+    return {"game_schema_version": schema_ver, "dir_x": dir_x, "dir_y": dir_y, "force": force}
 
 
 # ---------------------------------------------------------------------------
@@ -883,6 +1022,119 @@ def build_rudp_datagram(
     return prefix + tag + payload, tag
 
 
+def verify_rudp_datagram(
+    keys_by_epoch: dict[int, bytes],
+    raw: bytes,
+    valid_msg_types: set[int],
+    seen_seqs: set[tuple[int, int, int]] | None = None,
+    expected_wire_version: int = WIRE_VERSION,
+) -> tuple[dict[str, int], int, bytes]:
+    """Authenticate and validate a 63-byte-header RUDP datagram + 8-byte ADR-0004 envelope."""
+    if len(raw) < 71:
+        raise WireDecodeError("MalformedFrame", f"datagram too short ({len(raw)} < 71 bytes)")
+    prefix = raw[:31]
+    tag = raw[31:63]
+    envelope = raw[63:]
+    wire_version, channel, auth_epoch, sender_id, seq, ack_seq, ack_bits = struct.unpack("<HBIIQQI", prefix)
+    if wire_version != expected_wire_version:
+        raise WireDecodeError("UnsupportedVersion", f"wire_version {wire_version} != {expected_wire_version}")
+    if channel not in (0, 1):
+        raise WireDecodeError("MalformedFrame", f"invalid RUDP channel {channel}")
+    key = keys_by_epoch.get(auth_epoch)
+    if key is None:
+        raise WireDecodeError("UnknownAuthEpoch", f"auth_epoch {auth_epoch} outside active 2-epoch window")
+    expected_tag = hmac.new(key, prefix + envelope, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected_tag):
+        raise WireDecodeError("BadHmac", "HMAC-SHA256 tag mismatch")
+    if seen_seqs is not None:
+        seq_key = (sender_id, channel, seq)
+        if seq_key in seen_seqs:
+            raise WireDecodeError("ReplaySeq", f"duplicate sequence {seq} on sender={sender_id} ch={channel}")
+        seen_seqs.add(seq_key)
+    env_ver, msg_type, payload_len = struct.unpack("<HHI", envelope[:8])
+    if env_ver != expected_wire_version:
+        raise WireDecodeError("UnsupportedVersion", f"envelope wire_version {env_ver} != {expected_wire_version}")
+    if msg_type not in valid_msg_types:
+        raise WireDecodeError("UnknownMessageType", f"unregistered WireMessageType {msg_type}")
+    payload = envelope[8:]
+    if len(payload) != payload_len:
+        raise WireDecodeError("MalformedFrame", f"payload_len {payload_len} != actual {len(payload)}")
+    header = {
+        "wire_version": wire_version,
+        "channel": channel,
+        "auth_epoch": auth_epoch,
+        "sender_id": sender_id,
+        "seq": seq,
+        "ack_seq": ack_seq,
+        "ack_bits": ack_bits,
+    }
+    return header, msg_type, payload
+
+
+def batch_world_snapshots(
+    codec: SchemaCodec,
+    server_tick: int,
+    data_epoch: int,
+    dilation_factor: int,
+    entities: list[dict[str, Any]],
+    despawned: list[int],
+    max_frame_bytes: int = 65536,
+) -> list[dict[str, Any]]:
+    """Deterministically chunk WorldSnapshot frames so every ADR-0004 wrapped WS frame <= max_frame_bytes."""
+    edge_msg_type = codec.const_value("WireMessageType", "EDGE_ENVELOPE")
+    frames: list[dict[str, Any]] = []
+    idx = 0
+    remaining_despawned = list(despawned)
+    while idx < len(entities) or remaining_despawned or not frames:
+        batch_ents: list[dict[str, Any]] = []
+        batch_desp: list[int] = []
+        while idx < len(entities):
+            cand_ents = batch_ents + [entities[idx]]
+            cand_frame = {
+                "variant": "WorldSnapshot",
+                "server_tick": server_tick,
+                "data_epoch": data_epoch,
+                "dilation_factor": dilation_factor,
+                "entities": cand_ents,
+                "despawned": batch_desp,
+            }
+            wrapped = wrap_envelope(WIRE_VERSION, edge_msg_type, codec.encode_type("EdgeEnvelope", cand_frame))
+            if len(wrapped) <= max_frame_bytes:
+                batch_ents = cand_ents
+                idx += 1
+            else:
+                if not batch_ents:
+                    raise ValueError("single EntityDeltaSnapshot exceeds max_frame_bytes")
+                break
+        while remaining_despawned:
+            cand_desp = batch_desp + [remaining_despawned[0]]
+            cand_frame = {
+                "variant": "WorldSnapshot",
+                "server_tick": server_tick,
+                "data_epoch": data_epoch,
+                "dilation_factor": dilation_factor,
+                "entities": batch_ents,
+                "despawned": cand_desp,
+            }
+            wrapped = wrap_envelope(WIRE_VERSION, edge_msg_type, codec.encode_type("EdgeEnvelope", cand_frame))
+            if len(wrapped) <= max_frame_bytes:
+                batch_desp = cand_desp
+                remaining_despawned.pop(0)
+            else:
+                break
+        frames.append(
+            {
+                "variant": "WorldSnapshot",
+                "server_tick": server_tick,
+                "data_epoch": data_epoch,
+                "dilation_factor": dilation_factor,
+                "entities": batch_ents,
+                "despawned": batch_desp,
+            }
+        )
+    return frames
+
+
 # ---------------------------------------------------------------------------
 # 5. Golden Vector Builder (Shared by `generate` and `verify`)
 # ---------------------------------------------------------------------------
@@ -968,7 +1220,18 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         ],
         "trig_rad": [
             {"theta_rad": th, "expected_cos": fx_cos_rad(th), "expected_sin": fx_sin_rad(th)}
-            for th in [0, HALF_PI_Q32, PI_Q32, -HALF_PI_Q32, deg_to_rad(fx_from_i32(30)), deg_to_rad(fx_from_i32(45))]
+            for th in [
+                0,
+                HALF_PI_Q32,
+                PI_Q32,
+                -HALF_PI_Q32,
+                deg_to_rad(fx_from_i32(30)),
+                deg_to_rad(fx_from_i32(45)),
+                deg_to_rad(fx_from_i32(120)),  # Q2
+                deg_to_rad(fx_from_i32(225)),  # Q3
+                deg_to_rad(fx_from_i32(315)),  # Q4
+                189598542,                     # Exact Q32.32 power-schedule discriminator (u4*u, u4*u3)
+            ]
         ],
     }
     emit("fixed_q32_32.json", fixed_vectors)
@@ -1080,16 +1343,55 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     fut_replay_at_103 = fut_ledger.try_record(103, 103, "00000000-0000-4000-8000-000000000099", 77)
     assert fut_replay_at_103 == "Duplicate", fut_replay_at_103
 
-    # EntitySnapshot.recent_ledger_saturated fail-closed latch proof
+    # Merge with empty entries + source_saturated=True MUST still preserve saturation latch (idempotency-ledger.md §4.1)
+    src_sat_ledger = IdempotencyLedger(horizon=60, bucket_capacity=3)
+    src_sat_merge = src_sat_ledger.merge_bucket_snapshot(
+        current_tick=170, bucket_tick=170, entries=[], source_saturated=True
+    )
+    src_sat_unseen = src_sat_ledger.try_record(170, 170, "00000000-0000-4000-8000-000000000070", 12)
+    assert src_sat_merge["saturated"] is True and src_sat_unseen == "Overflow"
+
+    # EntitySnapshot.recent_ledger_saturated isolated per-entity latch proof (zero cross-entity contagion!)
     sat_ledger = IdempotencyLedger(horizon=60, bucket_capacity=3)
-    sat_ledger.import_entity_snapshot_keys(
+    sat_import = sat_ledger.import_entity_snapshot_keys(
         current_tick=200,
+        entity_id=55,
         keys=[("00000000-0000-4000-8000-0000000000aa", 55, 199)],
         recent_ledger_saturated=True,
     )
     sat_known = sat_ledger.try_record(200, 199, "00000000-0000-4000-8000-0000000000aa", 55)
     sat_unknown = sat_ledger.try_record(200, 199, "00000000-0000-4000-8000-0000000000bb", 55)
-    assert sat_known == "Duplicate" and sat_unknown == "Overflow"
+    sat_unrelated_entity = sat_ledger.try_record(200, 199, "00000000-0000-4000-8000-0000000000bc", 56)
+    assert sat_known == "Duplicate" and sat_unknown == "Overflow" and sat_unrelated_entity == "Inserted"
+
+    # Future saturated entity handoff isolation proof (import at tick 100 for future tick 101, advance to 101 & 161)
+    fut_sat_ledger = IdempotencyLedger(horizon=60, bucket_capacity=3)
+    fut_sat_import = fut_sat_ledger.import_entity_snapshot_keys(
+        current_tick=100,
+        entity_id=77,
+        keys=[("00000000-0000-4000-8000-0000000000cc", 77, 101)],
+        recent_ledger_saturated=True,
+    )
+    fut_sat_ledger.on_tick_start(101)
+    fut_sat_retained = fut_sat_ledger.try_record(101, 101, "00000000-0000-4000-8000-0000000000cc", 77)
+    fut_sat_omitted = fut_sat_ledger.try_record(101, 101, "00000000-0000-4000-8000-0000000000dd", 77)
+    fut_sat_unrelated = fut_sat_ledger.try_record(101, 101, "00000000-0000-4000-8000-0000000000ee", 88)
+    fut_sat_ledger.on_tick_start(161)
+    fut_sat_after_expiry = fut_sat_ledger.try_record(161, 161, "00000000-0000-4000-8000-0000000000ff", 77)
+    assert fut_sat_retained == "Duplicate" and fut_sat_omitted == "Overflow"
+    assert fut_sat_unrelated == "Inserted" and fut_sat_after_expiry == "Inserted"
+
+    # Bounded deferred future bucket cap proof (MEM-01: deferred bucket enforces capacity=3)
+    def_cap_ledger = IdempotencyLedger(horizon=60, bucket_capacity=3)
+    def_cap_res = def_cap_ledger.merge_bucket_snapshot(
+        current_tick=100,
+        bucket_tick=104,
+        entries=[
+            (f"00000000-0000-4000-8000-00000000010{i}", 90 + i) for i in range(5)
+        ],
+    )
+    assert def_cap_res["imported"] == 3 and def_cap_res["overflows"] == 2 and def_cap_res["saturated"] is True
+    assert len(def_cap_ledger.deferred_buckets[104].entries) == 3
 
     emit(
         "idempotency_ledger.json",
@@ -1114,6 +1416,12 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
                 "expected_merge_result": merge_res,
                 "replay_dropped_key_at_tick_162_expected": post_merge_unknown,
             },
+            "merge_preserves_source_saturation_latch": {
+                "current_tick": 170,
+                "bucket_tick": 170,
+                "expected_merge_result": src_sat_merge,
+                "unseen_key_expected": src_sat_unseen,
+            },
             "future_tick_merge_deferral": {
                 "import_at_tick": 100,
                 "bucket_tick": 103,
@@ -1123,8 +1431,31 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             },
             "entity_handoff_recent_ledger_saturated": {
                 "current_tick": 200,
+                "entity_id": 55,
+                "unrelated_entity_id": 56,
+                "expected_import_report": sat_import,
                 "known_key_expected": sat_known,
                 "unknown_key_expected": sat_unknown,
+                "unrelated_entity_expected": sat_unrelated_entity,
+            },
+            "future_saturated_entity_handoff_isolation": {
+                "import_at_tick": 100,
+                "entity_id": 77,
+                "unrelated_entity_id": 88,
+                "future_impact_tick": 101,
+                "expected_import_report": fut_sat_import,
+                "retained_key_at_101_expected": fut_sat_retained,
+                "omitted_key_at_101_expected": fut_sat_omitted,
+                "unrelated_entity_at_101_expected": fut_sat_unrelated,
+                "after_expiry_at_161_expected": fut_sat_after_expiry,
+            },
+            "bounded_deferred_bucket_cap": {
+                "import_at_tick": 100,
+                "bucket_tick": 104,
+                "submitted_keys": 5,
+                "bucket_capacity": 3,
+                "expected_merge_result": def_cap_res,
+                "expected_stored_deferred_keys": 3,
             },
         },
     )
@@ -1197,12 +1528,14 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "position": {"x": fx_parse_decimal("100.5"), "y": fx_parse_decimal("-50.25")},
         "velocity": {"x": fx_parse_decimal("6.0"), "y": fx_parse_decimal("-3.0")},
         "movement_class": "HighSpeed",
+        "group_tag": 7,
         "is_keyframe": True,
     }
     ghost_payload = codec.encode_type("GhostUpdate", ghost_val)
     assert codec.decode_strict("GhostUpdate", ghost_payload) == ghost_val
     ghost_envelope = wrap_envelope(wire_version=WIRE_VERSION, msg_type=ghost_msg_type, payload=ghost_payload)
     test_key = bytes.fromhex("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+    valid_msg_types = set(codec.consts["WireMessageType"].values())
     rudp_datagram, rudp_tag = build_rudp_datagram(
         key=test_key,
         wire_version=WIRE_VERSION,
@@ -1214,6 +1547,46 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         ack_bits=0x0000_000F,
         payload=ghost_envelope,
     )
+    # RUDP ReliableUnordered ACK-only frame (WireMessageType::RUDP_ACK_ONLY = 0, empty payload)
+    ack_only_msg_type = codec.const_value("WireMessageType", "RUDP_ACK_ONLY")
+    ack_only_envelope = wrap_envelope(wire_version=WIRE_VERSION, msg_type=ack_only_msg_type, payload=b"")
+    ack_only_datagram, ack_only_tag = build_rudp_datagram(
+        key=test_key,
+        wire_version=WIRE_VERSION,
+        channel=1,  # ReliableUnordered
+        auth_epoch=3,
+        sender_id=11,
+        seq=12,
+        ack_seq=44,
+        ack_bits=0x0000_0015,
+        payload=ack_only_envelope,
+    )
+    # Verify both valid RUDP datagrams pass authenticator
+    seen_seqs: set[tuple[int, int, int]] = set()
+    verify_rudp_datagram({2: test_key, 3: test_key}, rudp_datagram, valid_msg_types, seen_seqs)
+    verify_rudp_datagram({2: test_key, 3: test_key}, ack_only_datagram, valid_msg_types, seen_seqs)
+
+    # Malformed / auth-rejection RUDP datagram vectors
+    bad_hmac_raw = rudp_datagram[:31] + bytes([rudp_datagram[31] ^ 0x01]) + rudp_datagram[32:]
+    unknown_type_env = wrap_envelope(wire_version=WIRE_VERSION, msg_type=9999, payload=b"")
+    unknown_type_dgram, _ = build_rudp_datagram(
+        key=test_key, wire_version=WIRE_VERSION, channel=1, auth_epoch=3, sender_id=11, seq=13, ack_seq=44, ack_bits=0, payload=unknown_type_env
+    )
+    expired_epoch_dgram, _ = build_rudp_datagram(
+        key=test_key, wire_version=WIRE_VERSION, channel=0, auth_epoch=1, sender_id=11, seq=100, ack_seq=95, ack_bits=0, payload=ghost_envelope
+    )
+    malformed_rudp_cases = [
+        {"name": "rudp_bad_hmac_bit_flip", "hex": bad_hmac_raw.hex(), "expected_error": "BadHmac"},
+        {"name": "rudp_replay_duplicate_seq", "hex": rudp_datagram.hex(), "expected_error": "ReplaySeq"},
+        {"name": "rudp_unknown_wire_message_type", "hex": unknown_type_dgram.hex(), "expected_error": "UnknownMessageType"},
+        {"name": "rudp_expired_auth_epoch", "hex": expired_epoch_dgram.hex(), "expected_error": "UnknownAuthEpoch"},
+    ]
+    for rmc in malformed_rudp_cases:
+        try:
+            verify_rudp_datagram({2: test_key, 3: test_key}, bytes.fromhex(rmc["hex"]), valid_msg_types, seen_seqs)
+            raise AssertionError(f"verify_rudp_datagram failed to reject {rmc['name']}")
+        except WireDecodeError as exc:
+            assert exc.code == rmc["expected_error"], (rmc["name"], exc.code)
 
     malformed_cases = [
         {
@@ -1225,7 +1598,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         {
             "name": "ghost_unknown_enum_discriminant",
             "type": "GhostUpdate",
-            "hex": (ghost_payload[:-2] + b"\x09" + ghost_payload[-1:]).hex(),
+            "hex": (ghost_payload[:-6] + b"\x09" + ghost_payload[-5:]).hex(),
             "expected_error": "MalformedFrame",
         },
         {
@@ -1276,7 +1649,22 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
                 "expected_hmac_tag_hex": rudp_tag.hex(),
                 "full_datagram_hex": rudp_datagram.hex(),
             },
+            "authenticated_rudp_ack_only": {
+                "hmac_key_hex": test_key.hex(),
+                "wire_version": WIRE_VERSION,
+                "channel": 1,
+                "auth_epoch": 3,
+                "sender_id": 11,
+                "seq": 12,
+                "ack_seq": 44,
+                "ack_bits": 21,
+                "envelope_msg_type": ack_only_msg_type,
+                "envelope_hex": ack_only_envelope.hex(),
+                "expected_hmac_tag_hex": ack_only_tag.hex(),
+                "full_datagram_hex": ack_only_datagram.hex(),
+            },
             "malformed_records": malformed_cases,
+            "malformed_rudp_datagrams": malformed_rudp_cases,
         },
     )
 
@@ -1298,6 +1686,8 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         {"ox": 0, "oy": 0, "radius": fx_from_i32(5), "angle_degrees": fx_from_i32(60), "dir_x": ONE, "dir_y": 0, "px": fx_from_i32(-1), "py": 0, "expected": False},
         # Coincident point at origin -> inside
         {"ox": 0, "oy": 0, "radius": fx_from_i32(5), "angle_degrees": fx_from_i32(60), "dir_x": ONE, "dir_y": 0, "px": 0, "py": 0, "expected": True},
+        # Directly along +X axis (0 deg, inside angle) but dist=6 > radius=5 -> outside (catches missing radius check!)
+        {"ox": 0, "oy": 0, "radius": fx_from_i32(5), "angle_degrees": fx_from_i32(60), "dir_x": ONE, "dir_y": 0, "px": fx_from_i32(6), "py": 0, "expected": False},
     ]
     for cn in cone_cases:
         assert cone_overlaps_point(cn["ox"], cn["oy"], cn["radius"], cn["angle_degrees"], cn["dir_x"], cn["dir_y"], cn["px"], cn["py"]) == cn["expected"]
@@ -1491,24 +1881,28 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     wall = [(fx_from_i32(1), fx_from_i32(-2), fx_from_i32(2), fx_from_i32(2))]
     ghost_val_cases = [
         # Normal 1-tick step at 6 m/s -> 0.1m <= 0.1 + 0.75 = 0.85m -> AcceptHealthy
-        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(6), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("0.1"), "new_y": 0, "new_vx": fx_from_i32(6), "new_vy": 0, "source_tick": 101, "movement_class": "Normal", "obstacles": []},
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(6), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("0.1"), "new_y": 0, "new_vx": fx_from_i32(6), "new_vy": 0, "source_tick": 101, "movement_class": "Normal", "is_keyframe": False, "obstacles": []},
         # 10-tick lag spike moving at 12 m/s -> 2.0m <= 2.0 + 0.75 = 2.75m -> AcceptHealthy
-        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(12), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("2.0"), "new_y": 0, "new_vx": fx_from_i32(12), "new_vy": 0, "source_tick": 110, "movement_class": "Normal", "obstacles": []},
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(12), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("2.0"), "new_y": 0, "new_vx": fx_from_i32(12), "new_vy": 0, "source_tick": 110, "movement_class": "Normal", "is_keyframe": False, "obstacles": []},
         # Excessive jump with Normal class (1.2m > 0.1 + 0.75 = 0.85m) -> DegradeGhost
-        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(6), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("1.2"), "new_y": 0, "new_vx": fx_from_i32(6), "new_vy": 0, "source_tick": 101, "movement_class": "Normal", "obstacles": []},
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(6), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("1.2"), "new_y": 0, "new_vx": fx_from_i32(6), "new_vy": 0, "source_tick": 101, "movement_class": "Normal", "is_keyframe": False, "obstacles": []},
         # HighSpeed class unobstructed dash (3.0m > 1.8m) with clear static_grid -> AcceptHealthy (ghosts.md §3!)
-        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(18), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("3.0"), "new_y": 0, "new_vx": fx_from_i32(18), "new_vy": 0, "source_tick": 101, "movement_class": "HighSpeed", "obstacles": []},
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(18), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("3.0"), "new_y": 0, "new_vx": fx_from_i32(18), "new_vy": 0, "source_tick": 101, "movement_class": "HighSpeed", "is_keyframe": False, "obstacles": []},
         # HighSpeed class tunneling through static wall [1, 2) x [-2, 2) -> DegradeGhost (anti-tunnel sweep!)
-        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(18), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("3.0"), "new_y": 0, "new_vx": fx_from_i32(18), "new_vy": 0, "source_tick": 101, "movement_class": "HighSpeed", "obstacles": [list(r) for r in wall]},
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(18), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("3.0"), "new_y": 0, "new_vx": fx_from_i32(18), "new_vy": 0, "source_tick": 101, "movement_class": "HighSpeed", "is_keyframe": False, "obstacles": [list(r) for r in wall]},
         # Explicit Teleport -> AcceptSnap (even across wall)
-        {"last_x": 0, "last_y": 0, "last_vx": 0, "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("50.0"), "new_y": 0, "new_vx": 0, "new_vy": 0, "source_tick": 101, "movement_class": "Teleport", "obstacles": [list(r) for r in wall]},
+        {"last_x": 0, "last_y": 0, "last_vx": 0, "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("50.0"), "new_y": 0, "new_vx": 0, "new_vy": 0, "source_tick": 101, "movement_class": "Teleport", "is_keyframe": False, "obstacles": [list(r) for r in wall]},
+        # 25-tick gap clamped to 15 ticks at 12 m/s: max = 12*15/60 + 0.75 = 3.75m < 4.0m -> DegradeGhost (catches missing clamp & missing /60!)
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(12), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("4.0"), "new_y": 0, "new_vx": fx_from_i32(12), "new_vy": 0, "source_tick": 125, "movement_class": "Normal", "is_keyframe": False, "obstacles": []},
+        # Keyframe repair (is_keyframe=True) on Normal Ghost across 2.0m displacement & wall -> AcceptSnap (fixes 120-tick repair loop!)
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(6), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("2.5"), "new_y": 0, "new_vx": fx_from_i32(6), "new_vy": 0, "source_tick": 101, "movement_class": "Normal", "is_keyframe": True, "obstacles": [list(r) for r in wall]},
     ]
     for gv in ghost_val_cases:
         obs = [tuple(r) for r in gv["obstacles"]]
         gv["expected_result"] = validate_ghost_update(
             gv["last_x"], gv["last_y"], gv["last_vx"], gv["last_vy"], gv["last_tick"],
             gv["new_x"], gv["new_y"], gv["new_vx"], gv["new_vy"], gv["source_tick"], gv["movement_class"],
-            obstacles=obs,
+            obstacles=obs, is_keyframe=gv["is_keyframe"],
         )
     emit(
         "ghost_classification.json",
@@ -1544,9 +1938,24 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "last_movement_tick": 600,
         "is_active": True,
         "movement_class": "Normal",
+        "group_tag": 1,
         "npc_tier": None,
+        "edge_node_id": 3,
+        "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
+        "last_acked_client_seq": 42,
+        "handoff_seq": 2,
+        "logout_fuse_ticks": None,
     }
-    sample_core_2 = dict(sample_core, entity_id=20, npc_tier="T1LaneCreep")
+    sample_core_2 = dict(
+        sample_core,
+        entity_id=20,
+        group_tag=2,
+        npc_tier="T1LaneCreep",
+        edge_node_id=None,
+        session_id=None,
+        last_acked_client_seq=0,
+        handoff_seq=0,
+    )
     sample_bounds = {"min": {"x": 0, "y": 0}, "max": {"x": fx_from_i32(100), "y": fx_from_i32(100)}}
     sample_left_bounds = {"min": {"x": 0, "y": 0}, "max": {"x": fx_from_i32(50), "y": fx_from_i32(100)}}
     sample_right_bounds = {"min": {"x": fx_from_i32(50), "y": 0}, "max": {"x": fx_from_i32(100), "y": fx_from_i32(100)}}
@@ -1566,13 +1975,26 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "collision": {"variant": "Circle", "radius": fx_parse_decimal("0.5")},
         "homing_target": None,
         "pierce_remaining": 1,
+        "hit_entities": [],
         "fuse_remaining_ticks": 0,
         "ttl_ticks": 90,
         "origin_arbiter_id": 1,
         "impact_sequence": 0,
-        "hit_entities": [],
         "data_epoch": 2,
         "game_payload": "0100cafe",
+    }
+    sample_zone_actor = {
+        "zone_id": (1 << 63) | (1 << 32) | 9,
+        "owner_id": 10,
+        "attached_entity": None,
+        "position": {"x": fx_from_i32(30), "y": fx_from_i32(20)},
+        "collision": {"variant": "Circle", "radius": fx_from_i32(5)},
+        "pulse_interval_ticks": 30,
+        "ticks_until_next_pulse": 15,
+        "remaining_duration_ticks": 180,
+        "impact_sequence": 2,
+        "data_epoch": 2,
+        "game_payload": "0100beef",
     }
     sample_proj_snap_prepare = {
         "actor": sample_proj_actor,
@@ -1598,6 +2020,14 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "recent_ledger_saturated": False,
     }
     sample_entity_snap_commit = dict(sample_entity_snap_prepare, handoff_tick=607)
+    sample_soft_snapshot = {
+        "entity_id": 10,
+        "core": sample_core,
+        "game_ext": "0100aabb",
+        "snapshot_tick": 600,
+        "data_epoch": 2,
+    }
+    sample_sat_latch = {"entity_id": 10, "expires_at_tick": 668}
 
     client_move_val = {
         "client_seq": 42,
@@ -1608,6 +2038,17 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "flags": 1,
     }
     client_move_hex = codec.encode_type("ClientMovementInput", client_move_val).hex()
+    engine_move_prop_val = {
+        "entity_id": 10,
+        "client_seq": 42,
+        "client_tick": 600,
+        "position": {"x": fx_parse_decimal("10.5"), "y": fx_parse_decimal("2.0")},
+        "velocity": {"x": fx_from_i32(6), "y": 0},
+        "facing": 0,
+        "aim_x": ONE,
+        "aim_y": 0,
+        "flags": 1,
+    }
     client_env_val = {
         "wire_version": WIRE_VERSION,
         "lane": "Action",
@@ -1617,6 +2058,13 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "event_id": "11111111-2222-4333-8444-555555555555",
         "payload": client_move_hex,  # Actual canonical 40-byte ClientMovementInput!
     }
+    all_client_control_payloads = [
+        {"variant": "ClientHello", "auth": {"account_token": "tok_abc123", "client_build": "0.1.0-alpha.3", "protocol_version": WIRE_VERSION, "resume_session_id": None}},
+        {"variant": "AuthRefresh", "refresh_token": "ref_xyz789"},
+        {"variant": "Ping", "client_time_us": 1700000000100000, "seq": 7},
+        {"variant": "Telemetry", "report": {"client_seq": 42, "rtt_ms": 28, "jitter_ms": 4, "fps": 60, "packet_loss_permille": 5, "platform_tag": "macos-arm64"}},
+        {"variant": "RequestLogout", "client_seq": 43},
+    ]
     action_prop_val = {
         "event_id": "11111111-2222-4333-8444-555555555555",
         "entity_id": (1 << 32) | 7,
@@ -1635,10 +2083,21 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         },
     }
     outcome_val = {
+        "rejection": None,
         "entity_mutations": [
             [10, {"core": sample_core, "game_ext": "0100aabb"}],
             [20, {"core": sample_core_2, "game_ext": "0100ccdd"}],
         ],
+        "spawn_projectiles": [],
+        "spawn_zones": [sample_zone_actor],
+        "outgoing_relays": [],
+        "hard_events": [],
+        "downstream_notifications": [],
+        "global_event_requests": [],
+    }
+    outcome_rejected_val = {
+        "rejection": {"reason_code": 11, "detail": "pulse_on_cooldown"},
+        "entity_mutations": [],
         "spawn_projectiles": [],
         "spawn_zones": [],
         "outgoing_relays": [],
@@ -1646,42 +2105,89 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "downstream_notifications": [],
         "global_event_requests": [],
     }
-    downstream_delta_val = {
-        "variant": "EntityDelta",
-        "observer_entity_id": 10,
+    # Cover ALL 8 DownstreamPayload variants!
+    all_downstream_payloads = [
+        {
+            "variant": "EntityDelta",
+            "observer_entity_id": 10,
+            "entity_id": 10,
+            "server_tick": 601,
+            "last_acked_client_seq": 42,
+            "core": sample_core,
+            "game_ext_delta": "010002",
+        },
+        {"variant": "EntityDespawn", "observer_entity_id": 10, "entity_id": 99},
+        {"variant": "ActionAck", "event_id": "11111111-2222-4333-8444-555555555555", "accepted_tick": 601},
+        {"variant": "ActionFailed", "event_id": "11111111-2222-4333-8444-555555555555", "reason_code": 11, "detail": "pulse_on_cooldown"},
+        {"variant": "GameNotification", "notification": {"target_entity": 10, "payload": "0100cafe"}},
+        {"variant": "DilationTelemetry", "dilation_factor": fx_parse_decimal("0.8"), "entity_count": 450},
+        {
+            "variant": "TopologyUpdate",
+            "target_entity_id": 10,
+            "topology_epoch": 5,
+            "data_epoch": 2,
+            "bounds": sample_bounds,
+            "dilation_factor": fx_parse_decimal("0.8"),
+            "neighbors": [sample_neighbor],
+            "redirect_arbiter_id": 2,
+        },
+        {
+            "variant": "P2pPeerList",
+            "observer_entity_id": 10,
+            "peers": [
+                {"entity_id": 20, "edge_node_id": 4, "udp_endpoint": "10.0.1.4:7200", "distance_tier": 0}
+            ],
+        },
+    ]
+    sample_p2p_hint = {
+        "source_edge_id": 3,
         "entity_id": 10,
+        "hint_seq": 15,
         "server_tick": 601,
-        "last_acked_client_seq": 42,
-        "core": sample_core,
-        "game_ext_delta": "010002",
+        "intent_id": 256,
+        "position": {"x": 100, "y": -200},
+        "direction": {"x": 100, "y": 0},
+        "visual_payload": "0100abcd",
     }
-    downstream_topo_val = {
-        "variant": "TopologyUpdate",
-        "topology_epoch": 5,
-        "data_epoch": 2,
-        "bounds": sample_bounds,
-        "dilation_factor": fx_parse_decimal("0.8"),
-        "neighbors": [sample_neighbor],
-        "redirect_arbiter_id": 2,
-    }
-    edge_ws_val = {
-        "variant": "WorldSnapshot",
-        "server_tick": 601,
-        "data_epoch": 2,
-        "dilation_factor": fx_parse_decimal("0.5"),
-        "entities": [
-            {
+    # Cover ALL 9 EdgeEnvelope variants!
+    all_edge_envelopes = [
+        {
+            "variant": "AuthResponse",
+            "result": {
+                "status": "Ok",
+                "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
                 "entity_id": 10,
-                "last_acked_client_seq": 42,
-                "position": {"x": 100, "y": -200},
-                "velocity": {"x": 600, "y": 0},
-                "facing_quantized": 0,
-                "is_active": True,
-                "game_ext_delta": "010002",
-            }
-        ],
-        "despawned": [99],
-    }
+                "data_epoch": 2,
+                "server_tick": 600,
+                "heartbeat_interval_ms": 5000,
+            },
+        },
+        {"variant": "AuthRefreshRequired", "expires_in_ms": 30000},
+        {"variant": "Pong", "client_time_us": 1700000000100000, "server_time_us": 1700000000112000, "server_tick": 601, "seq": 7},
+        {"variant": "Ack", "ack": {"event_id": "11111111-2222-4333-8444-555555555555", "client_seq": 42, "server_tick": 601}},
+        {"variant": "Reject", "reject": {"event_id": "11111111-2222-4333-8444-555555555555", "client_seq": 42, "reason": "GameRuleRejected", "detail": "pulse_on_cooldown"}},
+        {
+            "variant": "WorldSnapshot",
+            "server_tick": 601,
+            "data_epoch": 2,
+            "dilation_factor": fx_parse_decimal("0.5"),
+            "entities": [
+                {
+                    "entity_id": 10,
+                    "last_acked_client_seq": 42,
+                    "position": {"x": 100, "y": -200},
+                    "velocity": {"x": 600, "y": 0},
+                    "facing_quantized": 0,
+                    "is_active": True,
+                    "game_ext_delta": "010002",
+                }
+            ],
+            "despawned": [99],
+        },
+        {"variant": "MetaResponse", "correlation_id": "22222222-3333-4444-8555-666666666666", "payload": "0100deadbeef"},
+        {"variant": "VisualHint", "hint": sample_p2p_hint},
+        {"variant": "LogoutComplete", "reason": 0},
+    ]
     # Cover ALL 16 ControllerCommand variants!
     sample_live_config = {
         "combat_radius": fx_parse_decimal("45.0"),
@@ -1697,6 +2203,26 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "max_push_per_tick": fx_parse_decimal("0.3"),
         "knockback_retention": fx_parse_decimal("0.85"),
         "dilation": dilation_val,
+    }
+    sample_global_event_req = {
+        "event_id": "10000000-0000-4000-8000-000000000003",
+        "caster_id": 10,
+        "center": {"x": 0, "y": 0},
+        "collision": {"variant": "Circle", "radius": fx_from_i32(80)},
+        "lead_time_ticks": 15,
+        "data_epoch": 2,
+        "payload": "0100cafe",
+    }
+    sample_arbiter_hb = {
+        "arbiter_id": 2,
+        "topology_epoch": 5,
+        "current_tick": 608,
+        "entity_count": 42,
+        "projectile_count": 5,
+        "dilation_factor": ONE,
+        "tick_duration_us": 4200,
+        "data_epoch": 2,
+        "bounds": sample_right_bounds,
     }
     all_controller_cmds = [
         {"variant": "AssignJurisdiction", "topology_epoch": 4, "start_tick": 600, "bounds": sample_left_bounds, "neighbors": [sample_neighbor]},
@@ -1714,47 +2240,80 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         {"variant": "FinalizeSplit", "split_id": "10000000-0000-4000-8000-000000000001"},
         {"variant": "CommitMerge", "merge_id": "10000000-0000-4000-8000-000000000002", "topology_epoch": 6, "cutover_tick": 630},
         {"variant": "FinalizeMerge", "merge_id": "10000000-0000-4000-8000-000000000002", "topology_epoch": 6},
-        {"variant": "EdgeNodeDead", "edge_node_id": 3, "affected_entities": [10, 20]},
+        {"variant": "EdgeNodeDead", "event_id": "10000000-0000-4000-8000-000000000015", "edge_node_id": 3, "affected_entities": [10, 20]},
     ]
-    arbiter_ctrl_register = {
-        "variant": "RegisterArbiter",
-        "arbiter_id": 2,
-        "udp_endpoint": "10.0.0.2:7000",
-        "tcp_endpoint": "10.0.0.2:7001",
-        "data_epoch": 2,
+    # Cover ALL 5 ArbiterControlMessage variants & ALL 2 EdgeControlMessage variants!
+    all_arbiter_ctrl_msgs = [
+        {"variant": "RegisterArbiter", "arbiter_id": 2, "udp_endpoint": "10.0.0.2:7000", "tcp_endpoint": "10.0.0.2:7001", "data_epoch": 2},
+        {"variant": "Heartbeat", "heartbeat": sample_arbiter_hb},
+        {"variant": "SplitReady", "split_id": "10000000-0000-4000-8000-000000000001", "arbiter_id": 2, "last_applied_tick": 609},
+        {"variant": "MergeReady", "merge_id": "10000000-0000-4000-8000-000000000002", "arbiter_id": 1, "last_applied_tick": 629},
+        {"variant": "GlobalEventRequest", "request": sample_global_event_req},
+    ]
+    all_edge_ctrl_msgs = [
+        {"variant": "ClaimSessionRoute", "entity_id": 10, "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc", "edge_node_id": 4, "topology_epoch": 5},
+        {"variant": "ReleaseSessionRoute", "entity_id": 10, "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc", "edge_node_id": 3},
+    ]
+    ledger_bucket_val = {
+        "tick_bucket": 605,
+        "entries": [{"event_id": "33333333-4444-4555-8666-777777777777", "target_id": 20}],
+        "saturated_fail_closed": False,
     }
-    arbiter_ctrl_split_ready = {
-        "variant": "SplitReady",
+    split_snapshot_val = {
         "split_id": "10000000-0000-4000-8000-000000000001",
-        "arbiter_id": 2,
-        "last_applied_tick": 609,
-    }
-    edge_ctrl_claim = {
-        "variant": "ClaimSessionRoute",
-        "entity_id": 10,
-        "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
-        "edge_node_id": 4,
+        "parent_arbiter_id": 1,
+        "child_arbiter_id": 2,
         "topology_epoch": 5,
+        "parent_bounds": sample_left_bounds,
+        "child_bounds": sample_right_bounds,
+        "snapshot_tick": 607,
+        "data_epoch": 2,
+        "entities": [{"core": sample_core, "game_ext": "0100aabb"}],
+        "projectiles": [sample_proj_actor],
+        "zones": [sample_zone_actor],
+        "pending_global_events": [],
+        "ledger_buckets": [ledger_bucket_val],
+        "entity_saturation_latches": [sample_sat_latch],
     }
     split_wal_val = {
         "split_id": "10000000-0000-4000-8000-000000000001",
         "topology_epoch": 5,
         "tick": 608,
+        "seq_in_tick": 0,
+        "is_tick_final": True,
         "tick_seed": 987654321,
         "entity_updates": [{"core": sample_core, "game_ext": "0100aabb"}],
         "removed_entities": [],
         "projectile_updates": [sample_proj_actor],
         "removed_projectiles": [],
-        "zone_updates": [],
+        "zone_updates": [sample_zone_actor],
         "removed_zones": [],
         "pending_global_events": [],
         "ledger_entries": [{"event_id": "33333333-4444-4555-8666-777777777777", "target_id": 10, "impact_tick": 608}],
         "saturated_ledger_ticks": [],
+        "entity_saturation_latches": [sample_sat_latch],
+    }
+    merge_snapshot_val = {
+        "merge_id": "10000000-0000-4000-8000-000000000002",
+        "retiring_arbiter_id": 2,
+        "absorbing_arbiter_id": 1,
+        "topology_epoch": 6,
+        "merged_bounds": sample_bounds,
+        "snapshot_tick": 624,
+        "data_epoch": 2,
+        "entities": [{"core": sample_core_2, "game_ext": "0100ccdd"}],
+        "projectiles": [],
+        "zones": [],
+        "pending_global_events": [],
+        "ledger_buckets": [ledger_bucket_val],
+        "entity_saturation_latches": [],
     }
     merge_wal_val = {
         "merge_id": "10000000-0000-4000-8000-000000000002",
         "topology_epoch": 6,
         "tick": 625,
+        "seq_in_tick": 0,
+        "is_tick_final": True,
         "tick_seed": 123456789,
         "entity_updates": [{"core": sample_core_2, "game_ext": "0100ccdd"}],
         "removed_entities": [],
@@ -1765,6 +2324,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "pending_global_events": [],
         "ledger_entries": [],
         "saturated_ledger_ticks": [624],
+        "entity_saturation_latches": [],
     }
     opaque_relay_val = {
         "target_arbiter_id": 2,
@@ -1773,45 +2333,21 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "impact_tick": 605,
         "payload": "0100beef",
     }
-    ledger_bucket_val = {
-        "tick_bucket": 605,
-        "entries": [{"event_id": "33333333-4444-4555-8666-777777777777", "target_id": 20}],
-        "saturated_fail_closed": False,
-    }
-    proj_prepare_val = {
-        "variant": "Prepare",
-        "handoff_id": "44444444-5555-4666-8777-888888888888",
-        "handoff_seq": 1,
-        "topology_epoch": 4,
-        "source_tick": 605,
-        "commit_tick": 607,
-        "prepare_expiry_tick": 667,
-        "snapshot": sample_proj_snap_prepare,
-    }
-    proj_commit_val = {
-        "variant": "Commit",
-        "handoff_id": "44444444-5555-4666-8777-888888888888",
-        "handoff_seq": 1,
-        "commit_tick": 607,
-        "final_snapshot": sample_proj_snap_commit,
-    }
-    ent_prepare_val = {
-        "variant": "Prepare",
-        "handoff_id": "55555555-6666-4777-8888-999999999999",
-        "handoff_seq": 2,
-        "topology_epoch": 4,
-        "source_tick": 605,
-        "commit_tick": 607,
-        "prepare_expiry_tick": 667,
-        "snapshot": sample_entity_snap_prepare,
-    }
-    ent_commit_val = {
-        "variant": "Commit",
-        "handoff_id": "55555555-6666-4777-8888-999999999999",
-        "handoff_seq": 2,
-        "commit_tick": 607,
-        "final_snapshot": sample_entity_snap_commit,
-    }
+    # Cover ALL 5 ProjectileHandoffMessage variants & ALL 5 EntityHandoffMessage variants (PREPARE_SHADOW_TTL=240)!
+    all_proj_handoff_msgs = [
+        {"variant": "Prepare", "handoff_id": "44444444-5555-4666-8777-888888888888", "handoff_seq": 1, "topology_epoch": 4, "source_tick": 605, "commit_tick": 607, "prepare_expiry_tick": 847, "snapshot": sample_proj_snap_prepare},
+        {"variant": "Ack", "handoff_id": "44444444-5555-4666-8777-888888888888", "handoff_seq": 1, "commit_tick": 607, "accepted": True},
+        {"variant": "Commit", "handoff_id": "44444444-5555-4666-8777-888888888888", "handoff_seq": 1, "commit_tick": 607, "final_snapshot": sample_proj_snap_commit},
+        {"variant": "Abort", "handoff_id": "44444444-5555-4666-8777-888888888888", "handoff_seq": 1, "reason": 1},
+        {"variant": "CommitAck", "handoff_id": "44444444-5555-4666-8777-888888888888", "handoff_seq": 1},
+    ]
+    all_ent_handoff_msgs = [
+        {"variant": "Prepare", "handoff_id": "55555555-6666-4777-8888-999999999999", "handoff_seq": 2, "topology_epoch": 4, "source_tick": 605, "commit_tick": 607, "prepare_expiry_tick": 847, "snapshot": sample_entity_snap_prepare},
+        {"variant": "Ack", "handoff_id": "55555555-6666-4777-8888-999999999999", "handoff_seq": 2, "commit_tick": 607, "accepted": True},
+        {"variant": "Commit", "handoff_id": "55555555-6666-4777-8888-999999999999", "handoff_seq": 2, "commit_tick": 607, "final_snapshot": sample_entity_snap_commit},
+        {"variant": "Abort", "handoff_id": "55555555-6666-4777-8888-999999999999", "handoff_seq": 2, "reason": 1},
+        {"variant": "CommitAck", "handoff_id": "55555555-6666-4777-8888-999999999999", "handoff_seq": 2},
+    ]
     split_chunk_val = {
         "variant": "SnapshotChunk",
         "chunk": {
@@ -1839,11 +2375,18 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "chunk_bytes": "cafebabe",
         },
     }
-    mesh_keyframe_req_val = {
-        "variant": "RequestGhostKeyframe",
-        "entity_id": 10,
-        "requester_arbiter_id": 2,
-    }
+    # Cover ALL 9 MeshInternalEvent variants!
+    all_mesh_internal_events = [
+        {"variant": "GhostUpdate", "update": ghost_val},
+        {"variant": "ProjectileHandoff", "msg": all_proj_handoff_msgs[2]},
+        {"variant": "EntityHandoff", "msg": all_ent_handoff_msgs[2]},
+        {"variant": "SplitHandoff", "msg": split_chunk_val},
+        {"variant": "MergeHandoff", "msg": merge_chunk_val},
+        {"variant": "OpaqueRelay", "relay": opaque_relay_val},
+        {"variant": "SpawnEntity", "event_id": "77777777-8888-4999-8aaa-bbbbbbbbbb01", "snapshot": sample_soft_snapshot},
+        {"variant": "RequestGhostKeyframe", "entity_id": 10, "requester_arbiter_id": 2},
+        {"variant": "UpdateEntityStats", "entity_id": 10, "data_epoch": 2, "game_ext_patch": "0100beef"},
+    ]
     session_map_val = {
         "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
         "account_id": "99999999-aaaa-4bbb-8ccc-dddddddddddd",
@@ -1866,41 +2409,104 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "failed_unix_us": 1700000000000000,
         "original_payload": "01020304",
     }
-
+    ai_directive_val = {
+        "directive_id": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+        "commander_id": 900,
+        "target_entities": [20, 21],
+        "issued_tick": 601,
+        "ttl_ticks": 120,
+        "payload": "0100abcd",
+    }
     engine_valid = [
         encode_roundtrip("ClientEnvelope", client_env_val),
         encode_roundtrip("ClientMovementInput", client_move_val),
+        encode_roundtrip("EngineMovementProposal", engine_move_prop_val),
+        *[encode_roundtrip("ClientControlPayload", cc) for cc in all_client_control_payloads],
         encode_roundtrip("ActionProposal", action_prop_val),
         encode_roundtrip("ActionOutcome", outcome_val),
-        encode_roundtrip("DownstreamPayload", downstream_delta_val),
-        encode_roundtrip("DownstreamPayload", downstream_topo_val),
-        encode_roundtrip("EdgeEnvelope", edge_ws_val),
+        encode_roundtrip("ActionOutcome", outcome_rejected_val),
+        *[encode_roundtrip("DownstreamPayload", dp) for dp in all_downstream_payloads],
+        *[encode_roundtrip("EdgeEnvelope", ee) for ee in all_edge_envelopes],
+        encode_roundtrip("P2pVisualHint", sample_p2p_hint),
         *[encode_roundtrip("ControllerCommand", cmd) for cmd in all_controller_cmds],
-        encode_roundtrip("ArbiterControlMessage", arbiter_ctrl_register),
-        encode_roundtrip("ArbiterControlMessage", arbiter_ctrl_split_ready),
-        encode_roundtrip("EdgeControlMessage", edge_ctrl_claim),
+        *[encode_roundtrip("ArbiterControlMessage", acm) for acm in all_arbiter_ctrl_msgs],
+        *[encode_roundtrip("EdgeControlMessage", ecm) for ecm in all_edge_ctrl_msgs],
+        encode_roundtrip("ArbiterHeartbeat", sample_arbiter_hb),
+        encode_roundtrip("ZoneActor", sample_zone_actor),
+        encode_roundtrip("EntitySaturationLatch", sample_sat_latch),
+        encode_roundtrip("SplitSnapshot", split_snapshot_val),
         encode_roundtrip("SplitWalDelta", split_wal_val),
+        encode_roundtrip("MergeSnapshot", merge_snapshot_val),
         encode_roundtrip("MergeWalDelta", merge_wal_val),
         encode_roundtrip("OpaqueRelay", opaque_relay_val),
         encode_roundtrip("LedgerBucketSnapshot", ledger_bucket_val),
-        encode_roundtrip("ProjectileHandoffMessage", proj_prepare_val),
-        encode_roundtrip("ProjectileHandoffMessage", proj_commit_val),
-        encode_roundtrip("EntityHandoffMessage", ent_prepare_val),
-        encode_roundtrip("EntityHandoffMessage", ent_commit_val),
+        *[encode_roundtrip("ProjectileHandoffMessage", pm) for pm in all_proj_handoff_msgs],
+        *[encode_roundtrip("EntityHandoffMessage", em) for em in all_ent_handoff_msgs],
         encode_roundtrip("SplitHandoffMessage", split_chunk_val),
         encode_roundtrip("SplitHandoffMessage", split_wal_chunk_val),
         encode_roundtrip("MergeHandoffMessage", merge_chunk_val),
-        encode_roundtrip("MeshInternalEvent", mesh_keyframe_req_val),
+        *[encode_roundtrip("MeshInternalEvent", mie) for mie in all_mesh_internal_events],
         encode_roundtrip("SessionMapping", session_map_val),
+        encode_roundtrip("EdgeNodeRegistration", {"edge_node_id": 3, "tcp_endpoint": "10.0.1.3:7101", "udp_endpoint": "10.0.1.3:7100", "ws_public_endpoint": "wss://edge3.example.invalid/ws", "capacity_sessions": 4000}),
+        encode_roundtrip("AiNodeRegistration", {"ai_node_id": 1, "grpc_endpoint": "10.0.2.1:50051", "max_commanders": 64}),
+        encode_roundtrip("CommanderBinding", {"commander_id": 900, "ai_node_id": 1, "arbiter_id": 1, "region": sample_bounds, "bound_tick": 500}),
+        encode_roundtrip("CreepDirective", {"entity_id": 20, "directive": ai_directive_val}),
+        encode_roundtrip("ArbiterCrashedEvent", {"event_id": "cccccccc-dddd-4eee-8fff-000000000001", "crashed_arbiter_id": 7, "lost_bounds": sample_right_bounds, "last_known_tick": 605, "detected_unix_us": 1700000000500000, "affected_entities": [10, 20]}),
+        encode_roundtrip("EntityStateUpdate", {"entity_id": 10, "core_delta": sample_core, "game_ext_delta": "0100aa"}),
+        encode_roundtrip("SoftStateSnapshot", sample_soft_snapshot),
+        encode_roundtrip("NpcDecision", {"entity_id": 20, "desired_velocity": {"x": fx_from_i32(4), "y": 0}, "facing": 0, "updated_game_ext": "010001000000", "action_intent_id": 256, "action_payload": "0100"}),
+        encode_roundtrip("AiDirective", ai_directive_val),
         encode_roundtrip("DeadLetterRecord", dlq_val),
     ]
+
+    # Executable WorldSnapshot 65,536-byte WS frame batching proof (edge-node/proxy-actor.md + client_wire.yaml)
+    max_delta_hex = "ab" * 4096
+    max_entities = [
+        {
+            "entity_id": 10 + i,
+            "last_acked_client_seq": 42 if i == 0 else 0,
+            "position": {"x": 100 + i, "y": -200},
+            "velocity": {"x": 600, "y": 0},
+            "facing_quantized": 0,
+            "is_active": True,
+            "game_ext_delta": max_delta_hex,
+        }
+        for i in range(16)
+    ]
+    edge_msg_type = codec.const_value("WireMessageType", "EDGE_ENVELOPE")
+    unchunked_ws = wrap_envelope(
+        WIRE_VERSION,
+        edge_msg_type,
+        codec.encode_type(
+            "EdgeEnvelope",
+            {
+                "variant": "WorldSnapshot",
+                "server_tick": 601,
+                "data_epoch": 2,
+                "dilation_factor": ONE,
+                "entities": max_entities,
+                "despawned": [99],
+            },
+        ),
+    )
+    assert len(unchunked_ws) > 65536
+    batched_frames = batch_world_snapshots(codec, 601, 2, ONE, max_entities, [99], max_frame_bytes=65536)
+    batched_sizes = [
+        len(wrap_envelope(WIRE_VERSION, edge_msg_type, codec.encode_type("EdgeEnvelope", f)))
+        for f in batched_frames
+    ]
+    assert len(batched_frames) == 2
+    assert [len(f["entities"]) for f in batched_frames] == [15, 1]
+    assert all(sz <= 65536 for sz in batched_sizes)
+    assert batched_frames[0]["entities"][0]["entity_id"] == 10  # Self-entity first!
 
     # Build oversized_client_env by mutating payload length prefix cleanly regardless of payload size
     client_env_bytes = bytes.fromhex(engine_valid[0]["hex"])
     payload_len_offset = len(client_env_bytes) - (len(bytes.fromhex(client_move_hex)) + 4)
     oversized_client_env = client_env_bytes[:payload_len_offset] + struct.pack("<I", 65001) + b"\x00"
     unsorted_outcome_bytes = (
-        struct.pack("<I", 2)
+        b"\x00"  # rejection = None
+        + struct.pack("<I", 2)
         + codec.encode_type("EntityId", 20)
         + codec.encode_type("EntityRecord", {"core": sample_core_2, "game_ext": "0100ccdd"})
         + codec.encode_type("EntityId", 10)
@@ -1908,7 +2514,8 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         + struct.pack("<IIIIII", 0, 0, 0, 0, 0, 0)
     )
     duplicate_key_outcome_bytes = (
-        struct.pack("<I", 2)
+        b"\x00"  # rejection = None
+        + struct.pack("<I", 2)
         + codec.encode_type("EntityId", 10)
         + codec.encode_type("EntityRecord", {"core": sample_core, "game_ext": "0100aabb"})
         + codec.encode_type("EntityId", 10)
@@ -1962,12 +2569,53 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "schema_version": 1,
             "profile": "wire",
             "generated_by": "tools/spec-oracle/oracle.py",
+            "wire_protocol_version": WIRE_VERSION,
             "valid_records": engine_valid,
+            "world_snapshot_batching_proof": {
+                "max_client_ws_frame_bytes": 65536,
+                "input_entity_count": 16,
+                "per_entity_game_ext_bytes": 4096,
+                "unchunked_wrapped_bytes": len(unchunked_ws),
+                "expected_frame_count": len(batched_frames),
+                "expected_entities_per_frame": [len(f["entities"]) for f in batched_frames],
+                "expected_despawned_per_frame": [len(f["despawned"]) for f in batched_frames],
+                "expected_wrapped_frame_bytes": batched_sizes,
+                "first_frame_first_entity_id": batched_frames[0]["entities"][0]["entity_id"],
+            },
             "malformed_records": engine_malformed,
         },
     )
 
     # K. wire_frames/arpg_frames.json
+    sample_offensive = {
+        "global_damage_multiplier": ONE,
+        "physical_damage_multiplier": fx_parse_decimal("1.25"),
+        "spell_damage_multiplier": ONE,
+        "elemental_damage_multiplier": ONE,
+        "crit_chance": fx_parse_decimal("0.15"),
+        "crit_multiplier": fx_parse_decimal("1.5"),
+        "armor_penetration_pct": 0,
+        "armor_penetration_flat": 0,
+        "attack_speed": ONE,
+        "cooldown_reduction": fx_parse_decimal("0.1"),
+        "lifesteal_pct": fx_parse_decimal("0.05"),
+        "spell_vamp_pct": 0,
+        "status_effect_duration": ONE,
+        "aoe_radius_multiplier": ONE,
+        "projectile_speed_multiplier": ONE,
+        "proc_chance_multiplier": ONE,
+        "debuff_bonus_damage": 0,
+        "ambush_damage_multiplier": ONE,
+        "counter_attack_chance": 0,
+        "conversion_table": [0] * 16,
+        "conditionals": [
+            {
+                "variant": "MultiplyDamageIfTargetHpBelow",
+                "threshold_pct": fx_parse_decimal("0.3"),
+                "multiplier": fx_parse_decimal("1.5"),
+            }
+        ],
+    }
     arpg_ext_val = {
         "hp": 1000,
         "max_hp": 1200,
@@ -1976,35 +2624,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "level": 42,
         "faction_id": 1,
         "is_dead": False,
-        "offensive": {
-            "global_damage_multiplier": ONE,
-            "physical_damage_multiplier": fx_parse_decimal("1.25"),
-            "spell_damage_multiplier": ONE,
-            "elemental_damage_multiplier": ONE,
-            "crit_chance": fx_parse_decimal("0.15"),
-            "crit_multiplier": fx_parse_decimal("1.5"),
-            "armor_penetration_pct": 0,
-            "armor_penetration_flat": 0,
-            "attack_speed": ONE,
-            "cooldown_reduction": fx_parse_decimal("0.1"),
-            "lifesteal_pct": fx_parse_decimal("0.05"),
-            "spell_vamp_pct": 0,
-            "status_effect_duration": ONE,
-            "aoe_radius_multiplier": ONE,
-            "projectile_speed_multiplier": ONE,
-            "proc_chance_multiplier": ONE,
-            "debuff_bonus_damage": 0,
-            "ambush_damage_multiplier": ONE,
-            "counter_attack_chance": 0,
-            "conversion_table": [0] * 16,
-            "conditionals": [
-                {
-                    "variant": "MultiplyDamageIfTargetHpBelow",
-                    "threshold_pct": fx_parse_decimal("0.3"),
-                    "multiplier": fx_parse_decimal("1.5"),
-                }
-            ],
-        },
+        "offensive": sample_offensive,
         "defensive": {
             "resistances": [fx_parse_decimal("0.2")] + [0] * 15,
             "evasion_rating": fx_parse_decimal("10.0"),
@@ -2028,7 +2648,23 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         },
         "is_invulnerable": False,
         "resurrect_window_ticks": None,
-        "logout_fuse_ticks": 600,
+    }
+    sample_combat_ctx = {
+        "data_epoch": 2,
+        "attacker_id": 10,
+        "ability_id": 1001,
+        "offensive_snapshot": sample_offensive,
+        "base_damage": fx_from_i32(150),
+        "damage_type": "Fire",
+        "crit_roll_seed": 42424242,
+        "knockback_force": fx_from_i32(4),
+        "armor_penetration_pct": fx_parse_decimal("0.1"),
+        "armor_penetration_flat": fx_from_i32(5),
+        "is_critical_strike": True,
+        "status_effect_id": 101,
+        "damage_origin": "DirectCast",
+        "proc_depth": 0,
+        "conditionals": [],
     }
     arpg_delta_val = {
         "hp": 1000,
@@ -2058,7 +2694,6 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "status": "Confirmed",
         "reason": "ok",
     }
-
     arpg_dot_pulse_val = {
         "ability_id": 1004,
         "base_damage": 120,
@@ -2069,10 +2704,41 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "is_crit": False,
         "crit_multiplier": fx_parse_decimal("1.5"),
     }
+    arpg_proj_payload_val = {
+        "context": sample_combat_ctx,
+        "cascade_ability_id": 1005,
+        "target_filters": [1, 2],
+    }
+    arpg_cross_seam_val = {
+        "projectile_id": (1 << 63) | (1 << 32) | 5,
+        "owner_id": 10,
+        "impact_position": {"x": fx_parse_decimal("50.25"), "y": fx_from_i32(20)},
+        "impact_direction": {"x": ONE, "y": 0},
+        "context": sample_combat_ctx,
+        "cascade_ability_id": None,
+    }
+    arpg_zone_payload_val = {
+        "context": sample_combat_ctx,
+        "apply_on_enter": True,
+        "refresh_effect": True,
+        "target_filters": [1],
+    }
+    arpg_global_payload_val = {
+        "ability_id": 2002,
+        "caster_id": 10,
+        "context": sample_combat_ctx,
+        "pulse_interval_ticks": 30,
+        "duration_ticks": 180,
+        "target_filters": [1],
+    }
     arpg_valid = [
         encode_roundtrip("ArpgEntityExt", arpg_ext_val),
         encode_roundtrip("ArpgEntityDelta", arpg_delta_val),
         encode_roundtrip("ArpgDotPulsePayload", arpg_dot_pulse_val),
+        encode_roundtrip("ArpgProjectilePayload", arpg_proj_payload_val),
+        encode_roundtrip("ArpgCrossSeamHitPayload", arpg_cross_seam_val),
+        encode_roundtrip("ArpgZonePayload", arpg_zone_payload_val),
+        encode_roundtrip("ArpgGlobalEventPayload", arpg_global_payload_val),
         encode_roundtrip("AbilityCastPayload", arpg_cast_val),
         encode_roundtrip("ArpgMetaRequest", arpg_meta_val),
         encode_roundtrip("ArpgHardEvent", arpg_hard_val),
@@ -2119,6 +2785,72 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "generated_by": "tools/spec-oracle/oracle.py",
             "valid_records": arpg_valid,
             "malformed_records": arpg_malformed,
+        },
+    )
+
+    # L. boids_steering.json (12th golden vector: exact Q32.32 flocking + group_tag + 22B cross-seam relay)
+    boids_cases = []
+    # Case 1: Mixed local + Ghost neighbors with same group_tag=1 (align+cohesion) vs different group_tag=2 (sep only)
+    b1_self = {"entity_id": 100, "group_tag": 1, "pos_x": 0, "pos_y": 0, "vel_x": fx_from_i32(2), "vel_y": 0}
+    b1_neighbors = [
+        {"entity_id": 102, "group_tag": 1, "pos_x": fx_from_i32(5), "pos_y": fx_from_i32(3), "vel_x": fx_from_i32(4), "vel_y": fx_from_i32(2), "is_ghost": True},
+        {"entity_id": 101, "group_tag": 2, "pos_x": fx_from_i32(1), "pos_y": 0, "vel_x": fx_from_i32(-5), "vel_y": fx_from_i32(5), "is_ghost": False},
+    ]
+    boids_cases.append({
+        "name": "mixed_flock_local_and_ghost",
+        "self_boid": b1_self,
+        "neighbors": b1_neighbors,
+        "expected_desired_velocity": boids_steer_step(b1_self, b1_neighbors),
+    })
+    # Case 2: Coincident neighbor tie-break (a.id=200 > b.id=150 -> +X push) + max_speed (6.0 m/s) clamp
+    b2_self = {"entity_id": 200, "group_tag": 3, "pos_x": fx_from_i32(10), "pos_y": fx_from_i32(10), "vel_x": fx_from_i32(5), "vel_y": fx_from_i32(4)}
+    b2_neighbors = [
+        {"entity_id": 150, "group_tag": 3, "pos_x": fx_from_i32(10), "pos_y": fx_from_i32(10), "vel_x": fx_from_i32(6), "vel_y": fx_from_i32(4), "is_ghost": False},
+    ]
+    b2_out = boids_steer_step(b2_self, b2_neighbors)
+    assert fx_hypot_floor(b2_out["x"], b2_out["y"]) <= BOIDS_MAX_SPEED
+    boids_cases.append({
+        "name": "coincident_tiebreak_and_max_speed_clamp",
+        "self_boid": b2_self,
+        "neighbors": b2_neighbors,
+        "expected_desired_velocity": b2_out,
+    })
+    # Case 3: Exact 22-byte cross-seam OpaqueRelay payload parity (matches local hit knockback)
+    proj_vx, proj_vy = fx_from_i32(12), fx_from_i32(9)  # speed 15 m/s -> unit (0.8, 0.6)
+    p_len = fx_hypot_floor(proj_vx, proj_vy)
+    dir_x = fx_div_trunc_sat(proj_vx, p_len)
+    dir_y = fx_div_trunc_sat(proj_vy, p_len)
+    force = 25
+    relay_raw = encode_boids_relay_payload(dir_x, dir_y, force)
+    assert len(relay_raw) == 22
+    decoded_relay = decode_boids_relay_payload(relay_raw)
+    assert decoded_relay == {"game_schema_version": 1, "dir_x": dir_x, "dir_y": dir_y, "force": force}
+    impulse_x = fx_mul_floor_sat(dir_x, fx_from_i32(force))
+    impulse_y = fx_mul_floor_sat(dir_y, fx_from_i32(force))
+    emit(
+        "boids_steering.json",
+        {
+            "schema_version": 1,
+            "profile": "boids-benchmark",
+            "generated_by": "tools/spec-oracle/oracle.py",
+            "parameters": {
+                "separation_radius": BOIDS_SEP_RADIUS,
+                "alignment_radius": BOIDS_ALIGN_RADIUS,
+                "cohesion_radius": BOIDS_COH_RADIUS,
+                "separation_weight": BOIDS_SEP_WEIGHT,
+                "alignment_weight": BOIDS_ALIGN_WEIGHT,
+                "cohesion_weight": BOIDS_COH_WEIGHT,
+                "max_speed": BOIDS_MAX_SPEED,
+            },
+            "steering_cases": boids_cases,
+            "cross_seam_relay_22b": {
+                "projectile_velocity": {"x": proj_vx, "y": proj_vy},
+                "unit_direction": {"x": dir_x, "y": dir_y},
+                "force": force,
+                "expected_payload_bytes": 22,
+                "expected_payload_hex": relay_raw.hex(),
+                "expected_knockback_impulse": {"x": impulse_x, "y": impulse_y},
+            },
         },
     )
     return outputs
