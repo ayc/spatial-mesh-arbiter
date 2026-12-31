@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "profile": "wire",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "valid_records": [
+    {
+      "type": "Vec2F",
+      "value": {
+        "x": 53687091200,
+        "y": -13958643712
+      },
+      "hex": "000000800c000000000000c0fcffffff"
+    },
+    {
+      "type": "DilationConfig",
+      "value": {
+        "safe_entity_threshold": 300,
+        "critical_entity_threshold": 1000,
+        "minimum_dilation_factor": 858993459,
+        "curve_exponent": 2,
+        "cross_boundary_blend_width_meters": 17179869184
+      },
+      "hex": "2c010000e80300003333333300000000020000000004000000"
+    },
+    {
+      "type": "CollisionGeometry",
+      "value": {
+        "variant": "Cone",
+        "radius": 64424509440,
+        "angle_degrees": 257698037760,
+        "direction": {
+          "x": 4294967296,
+          "y": 0
+        }
+      },
+      "hex": "01000000000f000000000000003c00000000000000010000000000000000000000"
+    },
+    {
+      "type": "GhostUpdate",
+      "value": {
+        "entity_id": 30064771114,
+        "source_arbiter_id": 11,
+        "source_tick": 1200,
+        "position": {
+          "x": 431644213248,
+          "y": -215822106624
+        },
+        "velocity": {
+          "x": 1073741824,
+          "y": -2147483648
+        },
+        "movement_class": "HighSpeed",
+        "is_keyframe": true
+      },
+      "hex": "2a000000070000000b000000b0040000000000000000008064000000000000c0cdffffff000000400000000000000080ffffffff0101"
+    }
+  ],
+  "authenticated_rudp_ghost_update": {
+    "hmac_key_hex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    "wire_version": 1,
+    "channel": 0,
+    "auth_epoch": 3,
+    "sender_id": 11,
+    "seq": 99,
+    "ack_seq": 95,
+    "ack_bits": 15,
+    "envelope_msg_type": 10,
+    "payload_value": {
+      "entity_id": 30064771114,
+      "source_arbiter_id": 11,
+      "source_tick": 1200,
+      "position": {
+        "x": 431644213248,
+        "y": -215822106624
+      },
+      "velocity": {
+        "x": 1073741824,
+        "y": -2147483648
+      },
+      "movement_class": "HighSpeed",
+      "is_keyframe": true
+    },
+    "envelope_hex": "01000a00360000002a000000070000000b000000b0040000000000000000008064000000000000c0cdffffff000000400000000000000080ffffffff0101",
+    "expected_hmac_tag_hex": "c1b46825198486f82adff1519aec6d512fe87a6ab6a0c4edd041aea732734ab5",
+    "full_datagram_hex": "010000030000000b00000063000000000000005f000000000000000f000000c1b46825198486f82adff1519aec6d512fe87a6ab6a0c4edd041aea732734ab501000a00360000002a000000070000000b000000b0040000000000000000008064000000000000c0cdffffff000000400000000000000080ffffffff0101"
+  },
+  "malformed_records": [
+    {
+      "name": "ghost_invalid_bool_byte",
+      "type": "GhostUpdate",
+      "hex": "2a000000070000000b000000b0040000000000000000008064000000000000c0cdffffff000000400000000000000080ffffffff0102",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "ghost_unknown_enum_discriminant",
+      "type": "GhostUpdate",
+      "hex": "2a000000070000000b000000b0040000000000000000008064000000000000c0cdffffff000000400000000000000080ffffffff0901",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "vec2f_truncated",
+      "type": "Vec2F",
+      "hex": "000000800c000000000000c0fcffff",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "vec2f_trailing_byte",
+      "type": "Vec2F",
+      "hex": "000000800c000000000000c0fcffffff00",
+      "expected_error": "MalformedFrame"
+    }
+  ]
+}

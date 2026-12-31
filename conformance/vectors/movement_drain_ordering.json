@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "profile": "arbiter",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "stale_buffer_movements": [
+    {
+      "actor_id": 200,
+      "origin_tick": 98,
+      "arrival_tick": 99,
+      "x": 42949672960
+    },
+    {
+      "actor_id": 100,
+      "origin_tick": 97,
+      "arrival_tick": 99,
+      "x": 21474836480
+    }
+  ],
+  "external_inbox_movements": [
+    {
+      "actor_id": 200,
+      "origin_tick": 100,
+      "arrival_tick": 100,
+      "x": 107374182400
+    },
+    {
+      "actor_id": 50,
+      "origin_tick": 100,
+      "arrival_tick": 100,
+      "x": 4294967296
+    }
+  ],
+  "expected_ordered_drain": [
+    {
+      "actor_id": 50,
+      "origin_tick": 100,
+      "arrival_tick": 100,
+      "x": 4294967296
+    },
+    {
+      "actor_id": 100,
+      "origin_tick": 97,
+      "arrival_tick": 99,
+      "x": 21474836480
+    },
+    {
+      "actor_id": 200,
+      "origin_tick": 100,
+      "arrival_tick": 100,
+      "x": 107374182400
+    }
+  ]
+}

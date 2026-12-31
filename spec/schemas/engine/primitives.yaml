@@ -1,0 +1,122 @@
+schema_version: 1
+namespace: engine.primitives
+types:
+  EntityId:
+    kind: newtype
+    inner: u64
+    doc: "Generational index: [32-bit index | 32-bit generation] preventing ABA reuse."
+
+  NetCoord:
+    kind: newtype
+    inner: i32
+    doc: "Quantized 32-bit wire coordinate converted using shard-constant scale."
+
+  NetVec2:
+    kind: record
+    doc: "Compact 2D wire vector for high-frequency snapshots."
+    fields:
+      - { name: x, type: NetCoord }
+      - { name: y, type: NetCoord }
+
+  Vec2F:
+    kind: record
+    doc: "2D deterministic Q32.32 simulation coordinate or velocity."
+    fields:
+      - { name: x, type: q32_32 }
+      - { name: y, type: q32_32 }
+
+  Rect:
+    kind: record
+    doc: "Axis-aligned bounding rectangle: min inclusive, max exclusive."
+    fields:
+      - { name: min, type: Vec2F }
+      - { name: max, type: Vec2F }
+
+  CollisionGeometry:
+    kind: enum
+    tag_type: u8
+    doc: "Deterministic 2D hit shape for projectiles, AoEs, and Ghost drift checks."
+    variants:
+      - id: 0
+        name: Circle
+        fields:
+          - { name: radius, type: q32_32 }
+      - id: 1
+        name: Cone
+        fields:
+          - { name: radius, type: q32_32 }
+          - { name: angle_degrees, type: q32_32 }
+          - { name: direction, type: Vec2F }
+      - id: 2
+        name: Box
+        fields:
+          - { name: width, type: q32_32 }
+          - { name: length, type: q32_32 }
+          - { name: rotation, type: q32_32 }
+
+  RudpChannel:
+    kind: enum
+    tag_type: u8
+    doc: "Intra-mesh UDP channel selector per ADR-0006."
+    variants:
+      - { id: 0, name: Unreliable }
+      - { id: 1, name: ReliableUnordered }
+
+  MeshAuthHeader:
+    kind: record
+    doc: "Canonical 63-byte intra-mesh RUDP authentication header per ADR-0006."
+    fields:
+      - { name: wire_version, type: u16 }
+      - { name: channel, type: RudpChannel }
+      - { name: auth_epoch, type: u32 }
+      - { name: sender_id, type: u32 }
+      - { name: seq, type: u64 }
+      - { name: ack_seq, type: u64 }
+      - { name: ack_bits, type: u32 }
+      - { name: hmac_tag, type: "array<u8, 32>" }
+
+  GhostMovementClass:
+    kind: enum
+    tag_type: u8
+    doc: "Movement classification enabling anomaly-gated Ghost validation."
+    variants:
+      - { id: 0, name: Normal }
+      - { id: 1, name: HighSpeed }
+      - { id: 2, name: Teleport }
+
+  GhostQuality:
+    kind: enum
+    tag_type: u8
+    doc: "Local Ghost interpolation health state."
+    variants:
+      - { id: 0, name: Healthy }
+      - { id: 1, name: Degraded }
+
+  GhostUpdate:
+    kind: record
+    doc: "Unreliable/reliable intra-mesh Ghost kinematic projection."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: source_arbiter_id, type: u32 }
+      - { name: source_tick, type: u64 }
+      - { name: position, type: Vec2F }
+      - { name: velocity, type: Vec2F }
+      - { name: movement_class, type: GhostMovementClass }
+      - { name: is_keyframe, type: bool }
+
+  LedgerInsertResult:
+    kind: enum
+    tag_type: u8
+    doc: "Deterministic outcome of inserting a dedupe key into an idempotency bucket."
+    variants:
+      - { id: 0, name: Inserted }
+      - { id: 1, name: Duplicate }
+      - { id: 2, name: Overflow }
+
+  LedgerLimits:
+    kind: const_group
+    type: u64
+    doc: "Compile-time / protocol-level ring horizon constants."
+    values:
+      - { name: MAX_EVENT_AGE_TICKS, value: 60 }
+      - { name: MAX_CLIENT_WS_FRAME_BYTES, value: 65536 }

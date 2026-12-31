@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "profile": "arbiter",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "horizon": 60,
+  "bucket_capacity": 3,
+  "steps": [
+    {
+      "op": "try_record",
+      "current_tick": 100,
+      "impact_tick": 100,
+      "impact_id": "00000000-0000-4000-8000-000000000001",
+      "target_id": 10,
+      "expected": "Inserted"
+    },
+    {
+      "op": "try_record",
+      "current_tick": 100,
+      "impact_tick": 100,
+      "impact_id": "00000000-0000-4000-8000-000000000001",
+      "target_id": 10,
+      "expected": "Duplicate"
+    },
+    {
+      "op": "try_record",
+      "current_tick": 100,
+      "impact_tick": 100,
+      "impact_id": "00000000-0000-4000-8000-000000000002",
+      "target_id": 10,
+      "expected": "Inserted"
+    },
+    {
+      "op": "try_record",
+      "current_tick": 100,
+      "impact_tick": 100,
+      "impact_id": "00000000-0000-4000-8000-000000000003",
+      "target_id": 10,
+      "expected": "Inserted"
+    },
+    {
+      "op": "try_record",
+      "current_tick": 100,
+      "impact_tick": 100,
+      "impact_id": "00000000-0000-4000-8000-000000000001",
+      "target_id": 10,
+      "expected": "Duplicate"
+    },
+    {
+      "op": "try_record",
+      "current_tick": 100,
+      "impact_tick": 100,
+      "impact_id": "00000000-0000-4000-8000-000000000004",
+      "target_id": 10,
+      "expected": "Overflow"
+    },
+    {
+      "op": "try_record",
+      "current_tick": 100,
+      "impact_tick": 40,
+      "impact_id": "00000000-0000-4000-8000-000000000005",
+      "target_id": 10,
+      "expected": "Expired"
+    },
+    {
+      "op": "on_tick_start",
+      "current_tick": 160
+    },
+    {
+      "op": "try_record",
+      "current_tick": 160,
+      "impact_tick": 160,
+      "impact_id": "00000000-0000-4000-8000-000000000006",
+      "target_id": 10,
+      "expected": "Inserted"
+    }
+  ],
+  "merge_overflow_scenario_H_plus_T": {
+    "winner_initial_tick": 161,
+    "winner_keys": [
+      [
+        "00000000-0000-4000-8000-000000000011",
+        1
+      ],
+      [
+        "00000000-0000-4000-8000-000000000012",
+        2
+      ]
+    ],
+    "loser_keys": [
+      [
+        "00000000-0000-4000-8000-000000000013",
+        3
+      ],
+      [
+        "00000000-0000-4000-8000-000000000014",
+        4
+      ]
+    ],
+    "expected_merge_result": {
+      "imported": 1,
+      "duplicates": 0,
+      "overflows": 1,
+      "saturated": true
+    },
+    "replay_dropped_key_at_tick_162_expected": "Overflow"
+  }
+}

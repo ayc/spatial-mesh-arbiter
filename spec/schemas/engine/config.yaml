@@ -1,0 +1,41 @@
+schema_version: 1
+namespace: engine.config
+imports:
+  - ./primitives.yaml
+types:
+  DilationConfig:
+    kind: record
+    doc: "Live-tunable Kinematic Dilation (KiDi) parameters per ADR-0001 and ADR-0003."
+    fields:
+      - { name: safe_entity_threshold, type: u32, default: 300 }
+      - { name: critical_entity_threshold, type: u32, default: 1000 }
+      - { name: minimum_dilation_factor, type: q32_32, default: "0.2" }
+      - { name: curve_exponent, type: u8, default: 2, doc: "Allowed v1 values: 1, 2, or 3." }
+      - { name: cross_boundary_blend_width_meters, type: q32_32, default: "4.0" }
+
+  BootConfig:
+    kind: record
+    doc: "Immutable startup guardrails bounding Arbiter memory and ingress fairness."
+    fields:
+      - { name: proposal_bucket_capacity, type: u16, default: 20 }
+      - { name: proposal_bucket_refill_per_tick, type: u16, default: 2 }
+      - { name: max_event_age_ticks, type: u64, default: 60 }
+      - { name: idempotency_bucket_capacity, type: u32, default: 4096 }
+      - { name: external_inbox_capacity, type: u32, default: 4096 }
+      - { name: internal_inbox_capacity, type: u32, default: 4096 }
+      - { name: controller_inbox_capacity, type: u32, default: 256 }
+      - { name: stale_proposals_capacity, type: u32, default: 1000 }
+
+  LiveConfig:
+    kind: record
+    doc: "Hot-reloadable Spatial Arbiter tuning knobs."
+    fields:
+      - { name: combat_radius, type: q32_32, default: "40.0" }
+      - { name: visible_radius, type: q32_32, default: "120.0" }
+      - { name: keyframe_interval_ticks, type: u64, default: 30 }
+      - { name: ghost_anomaly_margin, type: q32_32, default: "1.5" }
+      - { name: ghost_degraded_ttl_ticks, type: u64, default: 12 }
+      - { name: ghost_render_ttl_ticks, type: u64, default: 60 }
+      - { name: separation_radius, type: q32_32, default: "1.5" }
+      - { name: max_push_per_tick, type: q32_32, default: "0.3" }
+      - { name: dilation, type: DilationConfig }
