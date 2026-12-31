@@ -6,10 +6,11 @@ imports:
 types:
   LedgerEntrySnapshot:
     kind: record
-    doc: "Single deduplication key (event_id, target_id) captured from an Arbiter idempotency ring bucket."
+    doc: "Single deduplication key (event_id, target_id) and cached terminal outcome captured from an Arbiter idempotency ring bucket."
     fields:
       - { name: event_id, type: uuid }
       - { name: target_id, type: EntityId }
+      - { name: outcome_code, type: u8, doc: "0 = Accepted (ActionAck / applied internal relay); 1..255 = RejectReason discriminant + 1 for cached ActionFailed replay." }
 
   LedgerBucketSnapshot:
     kind: record
@@ -80,11 +81,12 @@ types:
 
   EntityLedgerKey:
     kind: record
-    doc: "Full deduplication key (event_id, target_id, impact_tick) carried with an individual entity during boundary handoff."
+    doc: "Full deduplication key (event_id, target_id, impact_tick) and cached terminal outcome carried with an individual entity during boundary handoff."
     fields:
       - { name: event_id, type: uuid }
       - { name: target_id, type: EntityId }
       - { name: impact_tick, type: u64 }
+      - { name: outcome_code, type: u8, doc: "0 = Accepted (ActionAck / applied internal relay); 1..255 = RejectReason discriminant + 1 for cached ActionFailed replay." }
 
   EntitySnapshot:
     kind: record

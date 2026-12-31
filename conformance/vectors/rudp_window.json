@@ -44,6 +44,61 @@
     "in_flight": 32,
     "queued": 1024
   },
+  "ack_only_when_window_and_queue_full": {
+    "status": "TransmittedControl",
+    "channel": 1,
+    "seq": 0,
+    "payload_len": 0,
+    "ack_seq": 10,
+    "ack_bits": 5,
+    "reliable_seq_unchanged": 1056,
+    "in_flight": 32,
+    "queued": 1024
+  },
+  "unreliable_monotonic_validation": [
+    {
+      "seq": 10,
+      "expected": "Accepted"
+    },
+    {
+      "seq": 9,
+      "expected": "ReplaySeq"
+    },
+    {
+      "seq": 0,
+      "expected": "MalformedFrame"
+    },
+    {
+      "seq": 10,
+      "expected": "ReplaySeq"
+    },
+    {
+      "seq": 11,
+      "expected": "Accepted"
+    }
+  ],
+  "reliable_sliding_receive_window": [
+    {
+      "seq": 10,
+      "expected": "Accepted"
+    },
+    {
+      "seq": 8,
+      "expected": "Accepted"
+    },
+    {
+      "seq": 8,
+      "expected": "ReplaySeq"
+    },
+    {
+      "seq": 70,
+      "expected": "Accepted"
+    },
+    {
+      "seq": 5,
+      "expected": "ReplaySeq"
+    }
+  ],
   "exponential_rto_schedule_ticks": [
     3,
     6,
@@ -54,7 +109,7 @@
   ],
   "ack_only_invariants": {
     "channel": 1,
-    "min_seq": 1,
+    "seq": 0,
     "payload_len": 0
   }
 }

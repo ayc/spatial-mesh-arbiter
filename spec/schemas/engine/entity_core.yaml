@@ -27,6 +27,7 @@ types:
       - { name: last_acked_client_seq, type: u32, doc: "Engine-owned monotonic client movement/action sequence for rollback and coalescing continuity across transfers." }
       - { name: handoff_seq, type: u64, doc: "Engine-owned monotonic per-entity boundary handoff fencing counter preserved across transfers." }
       - { name: logout_fuse_ticks, type: "option<u32>", doc: "Engine-owned wilderness/Edge-crash logout countdown in fixed 60Hz ticks (None when not armed)." }
+      - { name: pinned_data_epoch, type: u32, doc: "Immutable data_epoch pinned to this entity and carried automatically across handoffs, WAL, and snapshots." }
 
   EntityRecord:
     kind: record
@@ -150,6 +151,25 @@ types:
       - { name: reason_code, type: u16 }
       - { name: detail, type: string, max_len: 128 }
 
+  SpawnEntityDirective:
+    kind: record
+    doc: "Game-blind directive returned by a plugin callback to spawn a new entity atomically in ascending entity_id order."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: archetype_id, type: u32 }
+      - { name: pos, type: Vec2F }
+      - { name: vel, type: Vec2F }
+      - { name: radius, type: q32_32 }
+      - { name: ext_payload, type: bytes, max_len: 4096 }
+
+  PluginMetaRequest:
+    kind: record
+    doc: "Game-blind Arbiter-to-Meta request emitted deterministically by a pure plugin callback over the Meta transport link."
+    fields:
+      - { name: correlation_id, type: uuid }
+      - { name: command_type, type: u16 }
+      - { name: payload, type: bytes, max_len: 1024 }
+
   ActionOutcome:
     kind: record
     doc: "Pure deterministic output returned by game-plugin callbacks on the 60Hz tick."
@@ -162,6 +182,8 @@ types:
       - { name: hard_events, type: "vec<HardEventRecord>", max_len: 256 }
       - { name: downstream_notifications, type: "vec<NotificationFrame>", max_len: 256 }
       - { name: global_event_requests, type: "vec<GlobalEventRequest>", max_len: 8 }
+      - { name: spawn_entities, type: "vec<SpawnEntityDirective>", max_len: 16 }
+      - { name: meta_requests, type: "vec<PluginMetaRequest>", max_len: 8 }
 
   NpcTier:
     kind: enum

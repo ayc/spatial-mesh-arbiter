@@ -25,11 +25,11 @@ Immutable balance dictionaries, game-template assets, and `LiveConfig` parameter
 
 Upon receiving `ControllerCommand::PrepareDataEpoch`:
 
-1. **Off-Tick Worker (`NO-IO-01`):** The Arbiter's `tick()` loop MUST NOT perform HTTP/disk I/O or cryptographic hashing. It forwards `manifest` to a dedicated off-tick asset loader thread/task.
+1. **Off-Tick Worker (`NO-IO-01`):** The Arbiter's `tick()` loop MUST NOT perform HTTP/disk I/O or full asset-bundle SHA-256 hashing. It forwards `manifest` to a dedicated off-tick asset loader thread/task. (Fixed-size `<= 64 B` SHA-256 calls used by `derive_event_id` / `derive_impact_id` are pure bounded CPU math allowed inside `tick()`.)
 2. **Download & Retry Schedule (`T3-07`):**
    - The off-tick loader fetches `manifest.asset_uri` using up to **`3` bounded retries** with backoff intervals **`100 ms`, `500 ms`, `2000 ms`**.
    - On each attempt, it verifies the exact **SHA-256** hash against `manifest.sha256` and runs full schema/fixed-point parse validation before acceptance.
-   - If all retries fail or SHA-256 / parse validation fails, the loader aborts preparation for `new_epoch`, logs a critical error, and notifies the Mesh Controller (**fail closed**; never swaps corrupt or unverified data).
+   - If all retries fail or SHA-256 / parse validation fails, the loader aborts preparation for `new_epoch`, logs a critical error, and sends `ArbiterControlMessage::DataEpochLoadFailed { epoch, reason }` to the Mesh Controller (**fail closed**; never swaps corrupt or unverified data).
 3. **Lock-Free SPSC Tick-Boundary Swap (`NO-IO-02`):**
    - Once verified, the off-tick loader pushes the immutable compiled dictionary for `new_epoch` into a single-producer single-consumer (**SPSC**) lock-free queue read by `tick()`.
    - At **Step 0 / tick boundary** (prior to draining `internal_inbox` and `external_inbox`), `tick()` drains the SPSC queue and atomically updates `current_data_epoch = new_epoch` (retaining the previous epoch read-only for in-flight pinned objects).
@@ -45,6 +45,7 @@ Upon receiving `ControllerCommand::PrepareDataEpoch`:
    - If `ActionProposal.data_epoch == self.current_data_epoch`: execute normally.
    - If `ActionProposal.data_epoch > self.current_data_epoch`: if `new_epoch` is already staged in the SPSC queue, swap immediately; otherwise buffer in `stale_proposals_buffer` up to `MAX_EVENT_AGE_TICKS` (60 ticks) waiting for swap, emitting `ActionFailed` (`DataEpochMismatch`) on expiry (`MEM-02`).
    - If `ActionProposal.data_epoch < self.current_data_epoch`: reject discrete actions deterministically with `ActionFailed` (`DataEpochMismatch`)—or handle via explicit compatibility policy if configured; stale movement coalesces silently.
-4. **In-Flight Pinning & Reference-Counted Epoch Retention (`MEM-01`, `DET-03`):**
-   - Already-spawned entities (`EntitySnapshot.data_epoch`), `ProjectileActor`, `ZoneActor`, and scheduled `GlobalEventEnvelope` instances carry an explicit `data_epoch: u32` field (`../schemas/engine/entity_core.yaml`, `../schemas/engine/envelopes.yaml`).
-   - Arbiters retain at least the active epoch and immediately preceding epoch (`current_data_epoch` and `current_data_epoch - 1`), **plus** any older epoch still pinned by live entities, active status effects, projectiles, zones, or pending global events (unpinning and freeing an older epoch only once its live reference count reaches `0`). If a transferred actor/projectile/zone arrives referencing an uncached older `data_epoch`, the off-tick loader fetches and SHA-256-verifies its `DataEpochManifest` bundle on demand (`split.md`, `entity-handoff.md`), rejecting if invalid (`DataEpochMismatch`).
+4. **In-Flight Pinning, Cap & On-Demand Manifest Fetch (`MEM-01`, `DET-03`):**
+   - Already-spawned entities (`EntityCore.pinned_data_epoch`, carried automatically across handoffs, WAL, and snapshots), `ProjectileActor`, `ZoneActor`, and scheduled `GlobalEventEnvelope` instances carry an explicit `data_epoch: u32` field (`../schemas/engine/entity_core.yaml`, `../schemas/engine/envelopes.yaml`).
+   - Arbiters maintain a bounded reference-counted epoch table capped at **`MAX_RETAINED_DATA_EPOCHS = 4`**. If all `4` retained slots remain pinned (nonzero live reference count), the Mesh Controller MUST reject new `PrepareDataEpoch` rollouts with `EpochRetentionFull` until at least one slot unpins to `0`.
+   - If a transferred actor/projectile/zone arrives referencing an uncached pinned `data_epoch`, the Arbiter sends `ArbiterControlMessage::FetchDataEpochManifest { epoch }`, receives `ControllerCommand::DataEpochManifestResponse { epoch, manifest }`, and fetches/SHA-256-verifies the bundle off-tick (`NO-IO-01`), emitting `ArbiterControlMessage::DataEpochLoadFailed { epoch, reason }` and rejecting with `DataEpochMismatch` if unavailable or invalid.

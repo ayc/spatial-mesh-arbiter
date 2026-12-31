@@ -28,7 +28,7 @@ The Proxy Actor acts strictly as a **dual-routing gateway**: `Action` intents ro
 Each Proxy Actor maintains a local spatial routing cache derived from Controller R-Tree state:
 
 1. **Cached Topology State:** Current `topology_epoch`, owning `arbiter_id` + `udp_endpoint`, local cell `bounds: Rect`, local `dilation_factor: q32_32`, and adjacent `NeighborRegion` entries (`arbiter_id`, `bounds`, `udp_endpoint`, `tcp_endpoint`, `dilation_factor`).
-2. **Pull-on-Advance Discovery:** Edge Nodes do not receive global fan-out broadcasts from the Mesh Controller on every split/merge. Whenever downstream Arbiter telemetry or a `TopologyUpdate` / handoff redirect advertises a higher `topology_epoch` or `redirect_arbiter_id`, the Proxy Actor updates its cache (and pulls any missing neighbor `Rect` deltas from the Arbiter if needed).
+2. **Pull-on-Advance Discovery & `(topology_epoch, handoff_seq)` Fence:** Edge Nodes do not receive global fan-out broadcasts from the Mesh Controller on every split/merge. Whenever downstream Arbiter telemetry or a `TopologyUpdate` / handoff redirect arrives, the Proxy Actor MUST compare `(update.topology_epoch, update.handoff_seq)` lexicographically against its stored `(topology_epoch, handoff_seq)` and **ignore stale updates strictly `<` the stored pair**; newer updates atomically refresh the cache (and pull any missing neighbor `Rect` deltas from the Arbiter if needed).
 3. **Single-Owner Upstream Rule:** For any tick, the Proxy Actor sends `ActionProposal` packets to **one** owning Arbiter only. If a proposal arrives at an Arbiter with a stale `topology_epoch`, that Arbiter forwards it to the current owner during the drain window (`../../protocols/split.md`, `../../protocols/merge.md`).
 
 ---
@@ -69,13 +69,13 @@ The Proxy Actor consumes `DownstreamPayload` variants from its owning Arbiter an
 
 | `DownstreamPayload` | Edge Proxy Action | Outbound `EdgeEnvelope` |
 | :--- | :--- | :--- |
-| `EntityDelta` | Route by `observer_entity_id` to the target Proxy Actor, de-duplicate by monotonic `server_tick`, reconcile prediction (`prediction-rollback.md`), quantize `EntityCore` position/velocity to `NetVec2` (`WireQuantization.NET_COORD_SCALE = 100`) and `facing` to `i32` (`WireQuantization.FACING_QUANTIZED_SCALE = 10000`), carry `game_ext_delta` verbatim (`max_len: 4096`). | `WorldSnapshot` (`EntityDeltaSnapshot`) |
-| `EntityDespawn` | Route by `observer_entity_id` (enforcing monotonic `server_tick` per session, distinguishing interest-set exit from self-logout), remove `entity_id` from that observer's interpolation buffer, and append `entity_id` to snapshot `despawned` list. | `WorldSnapshot.despawned` |
+| `EntityDelta` | Route by `observer_entity_id` to the target Proxy Actor, suppress stale updates **per subject `entity_id`** (`server_tick < last_tick[entity_id]`), reconcile prediction (`prediction-rollback.md`), quantize `EntityCore` position/velocity to `NetVec2` (`WireQuantization.NET_COORD_SCALE = 100`) and `facing` to `i32` (`WireQuantization.FACING_QUANTIZED_SCALE = 10000`), carry `game_ext_delta` verbatim (`max_len: 4096`). | `WorldSnapshot` (`EntityDeltaSnapshot`) |
+| `EntityDespawn` | Route by `observer_entity_id` (enforcing monotonic `server_tick` **per subject `entity_id`** so an unrelated entity's newer tick can never drop a delayed reliable despawn), remove `entity_id` from that observer's interpolation buffer, and append `entity_id` to snapshot `despawned` list. | `WorldSnapshot.despawned` |
 | `ActionAck` | Route by `observer_entity_id`, clear pending `event_id` entry; commit client-visible confirmation if needed. | `Ack` (or state delta) |
 | `ActionFailed` | Route by `observer_entity_id`, clear pending `event_id` entry; roll back optimistic client prediction and map `reason_code` to `RejectReason`. | `Reject(EdgeReject)` |
 | `GameNotification` | Forward opaque `NotificationFrame.payload` targeting `entity_id` without inspection (`BOUND-01`). | `MetaResponse` / game notification frame |
 | `DilationTelemetry` | Update cached `dilation_factor` and `entity_count`; forward inside `WorldSnapshot.dilation_factor`. | `WorldSnapshot.dilation_factor` |
-| `TopologyUpdate` | If `target_entity_id == Some(id)`, update/redirect only that entity's Proxy Actor; if `None`, apply cell-wide to all Proxy Actors routed to the sending Arbiter. | Cache update / upstream redirect |
+| `TopologyUpdate` | Ignore if `(topology_epoch, handoff_seq)` is lexicographically `<` stored pair. If `target_entity_id == Some(id)`, update/redirect only that entity's Proxy Actor; if `None`, apply cell-wide to all Proxy Actors routed to the sending Arbiter. | Cache update / upstream redirect |
 | `P2pPeerList` | Route by `observer_entity_id` to update that Proxy Actor's bounded P2P visual hint peer table (`p2p-visual-layer.md`). | Internal P2P peer table |
 
 ### 4.1 Snapshot Ordering & Bounds (`DET-02`, `MEM-01`)

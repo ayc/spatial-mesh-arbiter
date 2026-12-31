@@ -21,11 +21,12 @@
       "name": "Cross-Border Projectiles & Ghost Relays",
       "profile": "mesh",
       "requires_game": "boids-benchmark",
-      "setup": "5 bots on Arbiter West (-20,0) and 5 bots on Arbiter East (+20,0) firing linear projectiles across the shared boundary (40m separation, well inside 120m visible_radius and 48m pulse travel).",
+      "setup": "5 bots on Arbiter West (x=-8m) and 5 bots on Arbiter East (x=+8m) across seam x=0 (16m separation, well inside 32m 120-tick travel at 16m/s) firing linear projectiles across the shared boundary.",
       "timeout_ms": 5000,
       "assertions": [
         "ghost_updates_received > 0 on both neighboring Arbiters",
-        "cross_border_opaque_relays_applied >= 1 and every cross-border OpaqueRelay event_id is applied at most once (duplicate_hits == 0)",
+        "projectile impact fires as a cross-border OpaqueRelay before destination transfer (cross_border_opaque_relays_applied >= 1)",
+        "every cross-border OpaqueRelay event_id is applied at most once (duplicate_hits == 0)",
         "all intra-mesh RUDP datagrams pass 63-byte HMAC-SHA256 verification"
       ]
     },
@@ -99,7 +100,7 @@
       "name": "Merge Ledger Union Deduplication",
       "profile": "mesh",
       "requires_game": "boids-benchmark",
-      "setup": "Trigger sibling merge (Mini-Mesh merge_hysteresis_seconds = 2) while replaying delayed OpaqueRelay packets present in both ledgers.",
+      "setup": "Trigger sibling merge (Mini-Mesh merge_hysteresis_ticks = 120) and replay delayed OpaqueRelay packets via replay_relay within <= 30 ticks of merge cutover (inside the 60-tick ledger horizon).",
       "timeout_ms": 6000,
       "assertions": [
         "absorbing Arbiter unions LedgerBucketSnapshot entries deterministically",
@@ -149,11 +150,11 @@
       "name": "Edge Node Crash Without Reconnect (Orphan Expiry)",
       "profile": "mesh",
       "requires_game": "boids-benchmark",
-      "setup": "Connect 5 bots through Edge 1 with Mini-Mesh override LiveConfig.logout_fuse_ticks = 180 (3s) and orphan TTL = 5s, SIGKILL Edge 1, do not reconnect.",
+      "setup": "Connect 5 bots through Edge 1 with Mini-Mesh overrides logout_fuse_ticks = 180 (3s) and orphan_ttl_override_ticks = 300 (5s), SIGKILL Edge 1, do not reconnect.",
       "timeout_ms": 15000,
       "assertions": [
-        "entities despawn after logout_fuse_ticks expires",
-        "orphaned SessionMapping entries prune after session TTL",
+        "entities despawn after logout_fuse_ticks (180 ticks / 3s) expires",
+        "orphaned SessionMapping entries prune after orphan_ttl_override_ticks (300 ticks / 5s)",
         "late reconnect runs full Spawn Handshake with zero stale Ghost records"
       ]
     },

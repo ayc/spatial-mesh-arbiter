@@ -11,7 +11,7 @@
 
 Intra-mesh reliable UDP (`RUDP`) guarantees at-least-once delivery across cell seams, retries, handoff windows, and sibling merges. `EventIdempotencyLedger` prevents duplicate application of cross-boundary relays, impacts (`opaque_relays`), `ActionProposal` discrete actions, `SpawnEntity`, `EdgeNodeDead`, and `GameMetaCommand` events while enforcing bounded per-Arbiter memory (`MEM-01`) and fail-closed overflow protection (`MEM-02`).
 
-Because the engine is game-blind (`BOUND-01`), the ledger stores only deduplication keys `(impact_id: uuid, target_id: EntityId)` indexed by `impact_tick: u64`—never game payloads or outcome data.
+Because the engine is game-blind (`BOUND-01`), the ledger stores only deduplication keys `(impact_id: uuid, target_id: EntityId)` plus a 1-byte `outcome_code: u8` (`0 = Accepted`, `1..255 = RejectReason + 1` for cached `ActionAck`/`ActionFailed` replay across handoffs) indexed by `impact_tick: u64`—never game payloads. For `SpawnEntity`, `GameMetaCommand`, and `EdgeNodeDead`, see `EventDedupeRing` (§4.2) keyed strictly by `event_id` independent of arrival tick.
 
 ---
 
@@ -87,14 +87,15 @@ Clearing `saturated_fail_closed` on slot rotation and expiring `entity_saturatio
 Duplicate detection **MUST** precede capacity and saturation checks. Otherwise, re-evaluating an already-applied key during saturation would misclassify a known `Duplicate` as an `Overflow` metric event.
 
 ```text
-function try_insert(bucket, key: (uuid, EntityId), capacity: u32) -> LedgerInsertResult:
+function try_insert(bucket, key: (uuid, EntityId), capacity: u32, latch_on_overflow: bool = true) -> LedgerInsertResult:
     // 1. Check duplicate FIRST (even when bucket is at capacity or saturated!)
     if key in bucket.entries:
         return Duplicate
 
     // 2. Fail closed if already saturated or full
     if bucket.saturated_fail_closed or len(bucket.entries) >= capacity:
-        bucket.saturated_fail_closed = true
+        if latch_on_overflow:
+            bucket.saturated_fail_closed = true
         return Overflow
 
     // 3. Record unseen key
@@ -155,68 +156,54 @@ function merge_bucket_snapshot(
     bucket_tick: u64,
     entries: ordered_list<(uuid, EntityId)>,
     source_saturated: bool,
+    latch_on_overflow: bool = true,
 ) -> MergeReport:
     // Bounded future-tick guard (MEM-01): stage into per-tick bounded deferred bucket
-    // (<= MAX_FUTURE_SKEW_TICKS ticks, each capped at ledger.capacity keys + saturated flag)
-    // so on_tick_start(bucket_tick) never wipes imported keys or saturation state.
     if bucket_tick > current_tick:
         if bucket_tick - current_tick > MAX_FUTURE_SKEW_TICKS:
-            return MergeReport(imported=0, duplicates=0, overflows=0, saturated=false)
+            return MergeReport(0, 0, 0, false)
         staged = ledger.deferred_buckets.get_or_create(bucket_tick)
         imported = 0; duplicates = 0; overflows = 0
         for key in sort_ascending(entries):   // DET-02
-            result = try_insert(staged, key, ledger.capacity)
-            if result == Inserted:
-                imported += 1
-            else if result == Duplicate:
-                duplicates += 1
-            else:
-                overflows += 1
-                ledger.merge_overflow_drop_count += 1
+            result = try_insert(staged, key, ledger.capacity, latch_on_overflow)
+            if result == Inserted: imported += 1
+            else if result == Duplicate: duplicates += 1
+            else: overflows += 1; ledger.merge_overflow_drop_count += 1
         if source_saturated:
             staged.saturated_fail_closed = true
         return MergeReport(imported, duplicates, overflows, staged.saturated_fail_closed)
 
     if current_tick - bucket_tick >= MAX_EVENT_AGE_TICKS:
-        return MergeReport(imported=0, duplicates=0, overflows=0, saturated=false)
+        return MergeReport(0, 0, 0, false)
 
-    idx = bucket_tick % MAX_EVENT_AGE_TICKS
-    bucket = ledger.buckets[idx]
+    bucket = ledger.buckets[bucket_tick % MAX_EVENT_AGE_TICKS]
     imported = 0; duplicates = 0; overflows = 0
-
     for key in sort_ascending(entries):   // DET-02
-        result = try_insert(bucket, key, ledger.capacity)
-        if result == Inserted:
-            imported += 1
-        else if result == Duplicate:
-            duplicates += 1
-        else:
-            overflows += 1
-            ledger.merge_overflow_drop_count += 1
+        result = try_insert(bucket, key, ledger.capacity, latch_on_overflow)
+        if result == Inserted: imported += 1
+        else if result == Duplicate: duplicates += 1
+        else: overflows += 1; ledger.merge_overflow_drop_count += 1
 
     if source_saturated:
         bucket.saturated_fail_closed = true
-
     return MergeReport(imported, duplicates, overflows, bucket.saturated_fail_closed)
 ```
 
-- **Bounded deferred future-import drain (`MEM-01`):** `deferred_buckets` holds at most `MAX_FUTURE_SKEW_TICKS` (`15`) tick slots, each capped at `ledger.capacity` keys via `try_insert`. Immediately **after** `on_tick_start(ledger, current_tick)` clears `buckets[current_tick % 60]` in Step 0, due deferred slots (`tick <= current_tick`) merge into the active ring preserving both entries and `saturated_fail_closed`.
-- **Single-entity handoff import (`import_entity_snapshot_keys`):** Importing `EntitySnapshot.recent_ledger_keys` routes every `(event_id, target_id, impact_tick)` through `merge_bucket_snapshot(..., source_saturated=false)` so single-entity migrations NEVER latch global Arbiter buckets (`MEM-01`). If `EntitySnapshot.saturation_latch_expires_at_tick` is `Some(exp)` (for active ticks `exp > current_tick`) OR any imported key overflows, the receiver installs a **per-entity** latch in `ledger.entity_saturation_latches`:
+- **Single-entity handoff import (`import_entity_snapshot_keys`):** Calls `merge_bucket_snapshot(..., source_saturated=false, latch_on_overflow=false)` so single-entity migrations **NEVER** set or extend global `bucket.saturated_fail_closed` (`MEM-01`). Only overflowing keys contribute to `max_overflow_impact_tick` (strictly NOT `max(current_tick, max_valid_tick)`), and `source_latch_expiry > current_tick` never extends on repeat crossings without overflow:
   ```text
-  max_tick = max(current_tick, max(impact_tick for valid keys in recent_ledger_keys))
-  latch_expiry = max(max_tick + MAX_EVENT_AGE_TICKS, snapshot.saturation_latch_expires_at_tick or 0)
-  ledger.entity_saturation_latches[entity_id] = max(existing_or_0, latch_expiry)
+  max_overflow_impact_tick = max(itick for itick where rep.overflows > 0) or None
+  latch_expiry = existing_entity_latch
+  if source_latch_expiry != None and source_latch_expiry > current_tick:
+      latch_expiry = max(latch_expiry or 0, source_latch_expiry)
+  if max_overflow_impact_tick != None:
+      latch_expiry = max(latch_expiry or 0, max_overflow_impact_tick + MAX_EVENT_AGE_TICKS)
   ```
-  Wait-free against cross-Arbiter saturation contagion while covering both active and deferred future ticks.
 
-### 4.1 Why Latching on Merge Overflow Is Mandatory
+### 4.1 Merge Overflow Latch & 4.2 `EventDedupeRing`
 
-Consider two individually valid buckets for the same `bucket_tick`, each below `capacity`, whose **union** exceeds `capacity`:
+On cell merge, two valid buckets below `capacity` may overflow their union; `latch_on_overflow=true` latches `bucket.saturated_fail_closed = true` (and preserves `source_saturated=true` even with zero unseen keys) so dropped keys return `Overflow` fail-closed until slot rotation at `bucket_tick + MAX_EVENT_AGE_TICKS`.
 
-1. Neither sender nor winner had overflowed before the merge.
-2. During import, the excess loser keys cannot fit and trigger `Overflow`, latching `bucket.saturated_fail_closed = true` on the winner for the remainder of that bucket's 60-tick horizon.
-3. If one of those dropped keys is later replayed over RUDP while still within `MAX_EVENT_AGE_TICKS`, the latched bucket rejects it as `Overflow` (fail-closed) rather than falsely accepting it as `Inserted` and causing duplicate application.
-4. Similarly, if the loser bucket was already `saturated_fail_closed`, the winner MUST preserve that latch even when `entries` contains zero unseen keys.
+For `SpawnEntity`, `GameMetaCommand`, and `EdgeNodeDead`, Arbiter maintains a dedicated bounded **`EventDedupeRing`** keyed strictly by `event_id: uuid` (independent of arrival `current_tick`): `EVENT_DEDUPE_CAPACITY = 8192`, `EVENT_DEDUPE_TTL_TICKS = 3600` (60s). O(1) lookup returns `Duplicate` across any replay tick within TTL; FIFO eviction drops entries with `current_tick >= recorded_tick + 3600`. If full of unexpired entries, insert fails closed with `QueueFull` (never silent drops).
 
 ---
 

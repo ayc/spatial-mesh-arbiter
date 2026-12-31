@@ -11,7 +11,7 @@ types:
     type: u16
     doc: "Canonical top-level ADR-0004 envelope msg_type registry. Decoders MUST reject unregistered values with UnknownMessageType."
     values:
-      - { name: RUDP_ACK_ONLY, value: 0, doc: "Empty payload ACK-only frame for RUDP ReliableUnordered (ADR-0006)" }
+      - { name: RUDP_ACK_ONLY, value: 0, doc: "Empty payload non-windowed ACK-only frame (channel=1, seq=0, payload_len=0) per ADR-0006" }
       - { name: CLIENT_ENVELOPE, value: 1, doc: "ClientEnvelope (Client -> Edge WebSocket)" }
       - { name: EDGE_ENVELOPE, value: 2, doc: "EdgeEnvelope (Edge -> Client WebSocket)" }
       - { name: ACTION_PROPOSAL, value: 3, doc: "ActionProposal (Edge/AI -> Arbiter RUDP)" }
@@ -21,7 +21,7 @@ types:
       - { name: GLOBAL_EVENT_REQUEST, value: 7, doc: "GlobalEventRequest (Arbiter -> Controller TCP)" }
       - { name: ARBITER_CONTROL_MESSAGE, value: 8, doc: "ArbiterControlMessage (Arbiter -> Controller TCP: register, heartbeat, split/merge ready, global event)" }
       - { name: EDGE_CONTROL_MESSAGE, value: 9, doc: "EdgeControlMessage (Edge -> Arbiter RUDP: ClaimSessionRoute / ReleaseSessionRoute)" }
-      - { name: GHOST_UPDATE, value: 10, doc: "GhostUpdate (Arbiter -> Arbiter RUDP Unreliable)" }
+      - { name: GHOST_UPDATE, value: 10, doc: "GhostUpdate (Arbiter -> Arbiter RUDP: Unreliable for routine deltas; ReliableUnordered for requested keyframe repair responses)" }
       - { name: MESH_INTERNAL_EVENT, value: 20, doc: "MeshInternalEvent (Arbiter <-> Arbiter RUDP)" }
       - { name: HARD_EVENT_RECORD, value: 30, doc: "HardEventRecord (Arbiter -> Event Bus)" }
       - { name: ARBITER_CRASHED_EVENT, value: 31, doc: "ArbiterCrashedEvent (Controller -> Event Bus)" }
@@ -77,10 +77,18 @@ types:
       - { name: tcp_endpoint, type: string, max_len: 128 }
       - { name: dilation_factor, type: q32_32 }
 
+  HandoffPeerStatus:
+    kind: enum
+    tag_type: u8
+    doc: "Mesh Controller authoritative status of a handoff peer returned by HandoffStatusResponse."
+    variants:
+      - { id: 0, name: Alive }
+      - { id: 1, name: ReceiverDead }
+
   ArbiterControlMessage:
     kind: enum
     tag_type: u8
-    doc: "Arbiter-to-Controller TCP control messages for warm-pool registration, heartbeats, split/merge readiness, and global event escalation."
+    doc: "Arbiter-to-Controller TCP control messages for warm-pool registration, heartbeats, split/merge readiness, handoff status, data-epoch fetch, and global event escalation."
     variants:
       - id: 0
         name: RegisterArbiter
@@ -126,6 +134,25 @@ types:
           - { name: session_id, type: uuid }
           - { name: new_arbiter_id, type: u32 }
           - { name: topology_epoch, type: u32 }
+          - { name: handoff_seq, type: u64 }
+      - id: 8
+        name: HandoffStatusQuery
+        doc: "Sent by a handoff sender after COMMIT_ACK_RETRY_TICKS without CommitAck to query whether peer_arbiter_id is still alive."
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: handoff_seq, type: u64 }
+          - { name: peer_arbiter_id, type: u32 }
+      - id: 9
+        name: FetchDataEpochManifest
+        doc: "On-demand request to retrieve the content-addressed manifest for an uncached pinned data_epoch."
+        fields:
+          - { name: epoch, type: u32 }
+      - id: 10
+        name: DataEpochLoadFailed
+        doc: "Failure notice emitted when an Arbiter fails to fetch, verify, or parse a DataEpochManifest off-tick."
+        fields:
+          - { name: epoch, type: u32 }
+          - { name: reason, type: u8 }
 
   EdgeControlMessage:
     kind: enum
@@ -266,11 +293,45 @@ types:
           - { name: topology_epoch, type: u32 }
       - id: 15
         name: EdgeNodeDead
-        doc: "Session Manager notification that an Edge Node died; stop downstream sends and start logout fuses for affected entities (deduplicated by event_id per ADR-0002)."
+        doc: "Session Manager notification that an Edge Node died; stop downstream sends and start logout fuses for affected entities (deduplicated strictly by event_id in EventDedupeRing)."
         fields:
           - { name: event_id, type: uuid }
           - { name: edge_node_id, type: u32 }
           - { name: affected_entities, type: "vec<EntityId>", max_len: 4096 }
+      - id: 16
+        name: AbortSplit
+        doc: "Single-decider Raft-persisted split abort command carrying compensating_epoch restoring pre-split bounds."
+        fields:
+          - { name: split_id, type: uuid }
+          - { name: compensating_epoch, type: u32 }
+          - { name: reason, type: u8 }
+      - id: 17
+        name: AbortMerge
+        doc: "Single-decider Raft-persisted merge abort command carrying compensating_epoch restoring pre-merge bounds."
+        fields:
+          - { name: merge_id, type: uuid }
+          - { name: compensating_epoch, type: u32 }
+          - { name: reason, type: u8 }
+      - id: 18
+        name: HandoffStatusResponse
+        doc: "Authoritative Controller reply to HandoffStatusQuery resolving post-Commit handoff ambiguity deterministically."
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: handoff_seq, type: u64 }
+          - { name: peer_arbiter_id, type: u32 }
+          - { name: status, type: HandoffPeerStatus }
+      - id: 19
+        name: DataEpochManifestResponse
+        doc: "Controller reply to FetchDataEpochManifest containing the manifest if retained/known."
+        fields:
+          - { name: epoch, type: u32 }
+          - { name: manifest, type: "option<DataEpochManifest>" }
+      - id: 20
+        name: HeartbeatAck
+        doc: "Explicit lease-renewal ack proving Controller received this Arbiter's Heartbeat (resets lease_expires_tick = ack_tick + ARBITER_SELF_FENCE_TICKS)."
+        fields:
+          - { name: acked_arbiter_tick, type: u64 }
+          - { name: controller_tick, type: u64 }
 
   MeshInternalEvent:
     kind: enum
@@ -303,7 +364,7 @@ types:
           - { name: relay, type: OpaqueRelay }
       - id: 6
         name: SpawnEntity
-        doc: "Idempotent entity spawn command deduplicated by event_id to prevent redelivery resurrection (ADR-0002)."
+        doc: "Idempotent entity spawn command deduplicated strictly by event_id in EventDedupeRing to prevent redelivery resurrection (ADR-0002)."
         fields:
           - { name: event_id, type: uuid }
           - { name: snapshot, type: SoftStateSnapshot }
@@ -315,7 +376,7 @@ types:
           - { name: requester_arbiter_id, type: u32 }
       - id: 8
         name: GameMetaCommand
-        doc: "Game-blind Meta-to-Arbiter command routed via callback #11 apply_meta_command and deduplicated by (event_id, entity_id)."
+        doc: "Game-blind Meta-to-Arbiter command routed via callback #11 apply_meta_command and deduplicated strictly by event_id in EventDedupeRing."
         fields:
           - { name: event_id, type: uuid }
           - { name: entity_id, type: EntityId }
@@ -376,10 +437,11 @@ types:
           - { name: entity_count, type: u32 }
       - id: 6
         name: TopologyUpdate
-        doc: "Authoritative cell bounds, neighbors, dilation, and optional immediate handoff/split/merge redirect target for Edge routing."
+        doc: "Authoritative cell bounds, neighbors, dilation, and optional immediate handoff/split/merge redirect target for Edge routing (fenced by lexicographic (topology_epoch, handoff_seq))."
         fields:
           - { name: target_entity_id, type: "option<EntityId>", doc: "Some(entity_id) for single-entity handoff redirect; None for cell-wide topology broadcast." }
           - { name: topology_epoch, type: u32 }
+          - { name: handoff_seq, type: u64 }
           - { name: data_epoch, type: u32 }
           - { name: bounds, type: Rect }
           - { name: dilation_factor, type: q32_32 }

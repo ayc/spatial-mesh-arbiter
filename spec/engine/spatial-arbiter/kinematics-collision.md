@@ -20,10 +20,11 @@ This document defines the pure Q32.32 kinematics, static obstacle collision, lin
 
 ## 2. Per-Entity Kinematics Integration
 
-For each authoritative entity in ascending `EntityId` order where `core.is_active == true`, compute its subjective time multiplier from [`kinematic-dilation.md`](kinematic-dilation.md):
+For each authoritative entity in ascending `EntityId` order where `core.is_active == true`, compute its subjective time multiplier from [`kinematic-dilation.md`](kinematic-dilation.md) — using the **canonical `(low_arbiter_id -> high_arbiter_id)` `compute_blend_dilation`** when within `cross_boundary_blend_width_meters` of a neighbor seam so Arbiter integration/validation matches Edge prediction bit-for-bit:
 
 ```text
-effective_time = fx_mul_floor_sat(dilation_factor, entity.core.time_scale)
+step_dilation = blended_dilation_if_in_seam_band_else(dilation_factor)
+effective_time = fx_mul_floor_sat(step_dilation, entity.core.time_scale)
 ```
 
 ### 2.1 Velocity Integration (Euler Step)
@@ -50,7 +51,7 @@ else:
 
 When validating an accepted `EngineAction::Movement` proposal in Step 5, the Arbiter enforces:
 
-1. `dt_ticks = min(u64_sub_sat(current_tick, entity.core.last_movement_tick), 15)` (bounded by `MAX_GHOST_GAP_TICKS` to prevent lag-burst teleportation) and `effective_time = fx_mul_floor_sat(dilation_factor, entity.core.time_scale)`.
+1. `dt_ticks = min(u64_sub_sat(current_tick, entity.core.last_movement_tick), 15)` (bounded by `MAX_GHOST_GAP_TICKS` to prevent lag-burst teleportation) and `effective_time = fx_mul_floor_sat(step_dilation, entity.core.time_scale)` (using the exact same canonical `(low_arbiter_id -> high_arbiter_id)` `compute_blend_dilation` across seams as Edge prediction, [`../edge-node/prediction-rollback.md`](../edge-node/prediction-rollback.md) §4).
 2. `step_time = fx_mul_floor_sat(effective_time, fx_from_i32(dt_ticks))` and `max_disp = fx_add_sat(fx_div_trunc_sat(fx_mul_floor_sat(entity.core.move_speed, step_time), TICK_HZ_Q32), live_config.ghost_anomaly_margin)` (scaling speed allowance smoothly by KiDi `effective_time` so dilated actors cannot outrun simulated time).
 3. If `fx_hypot_floor(delta.x, delta.y) <= max_disp` and `not static_grid.is_colliding(new_pos)`, update `position`, `velocity`, `facing`, and `last_movement_tick`.
 4. Otherwise, reject the illegal step silently and rely on the next downstream `DownstreamPayload::EntityDelta` (carrying `server_tick` and `last_acked_client_seq`) to snap the client back to the authoritative position.

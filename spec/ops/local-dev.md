@@ -74,3 +74,17 @@ Implementations supporting local/staging visual inspection MAY run an out-of-pro
 
 - **Non-blocking SPSC snapshot ring (`NO-IO-01`, `NO-IO-02`):** After `tick()` commits, the host thread writes a read-only telemetry frame into a bounded lock-free SPSC ring (capacity `4`, dropping oldest frames if the viewer lags). The pure `tick()` loop never touches sockets or viewer state.
 - **Streamed layers:** Controller R-Tree `Rect`s (plus active handoff state), `EntityCore` positions/velocities, border Ghost strips, `ProjectileActor` / `ZoneActor` footprints, `combat_radius` / `visible_radius` rings, `dilation_factor`, and `cross_boundary_blend_width_meters` bands (all `q32_32` raw ints serialized as JSON). Interactive pan/zoom and recorded-replay scrubbing operate purely viewer-side.
+- **Telemetry Frame Schema (monotonic `tick` order, drop-oldest best-effort semantics):**
+
+```json
+{
+  "version": 1,
+  "tick": 601,
+  "arbiter_id": 1,
+  "cell_bounds": { "min_x": 0, "min_y": 0, "max_x": 429496729600, "max_y": 429496729600 },
+  "dilation_factor": 4294967296,
+  "entities": [
+    { "entity_id": 10, "x": 4294967296, "y": 8589934592, "vx": 25769803776, "vy": 0, "is_ghost": false }
+  ]
+}
+```

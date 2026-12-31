@@ -120,14 +120,23 @@ sleep_us = max(0, FRAME_BUDGET_US - sim_elapsed_us + state.frame_pacing_offset_m
 
 ---
 
-## 5. Heartbeat Loss & Recovery
+## 5. Heartbeat Loss, Self-Fencing & Recovery
 
 | Condition | Behavior |
 | :--- | :--- |
 | **Normal (`since_last <= 180` ticks)** | Slew at most `50 µs/frame` toward clamped target (`±1000 µs`). |
 | **Short outage (`180 < since_last <= 600` ticks)** | Hold target at `0`; decay offset linearly at `10 µs/frame` back to nominal `16666 µs` pacing. |
-| **Extended outage (`since_last > 600` ticks)** | Emit single degraded control-plane warning; continue running self-paced at nominal 60Hz. |
+| **Extended outage (`since_last > 600` ticks)** | Emit single degraded control-plane warning; continue self-paced **only** while TCP lease remains valid (e.g., Scenario P isolates `SyncHeartbeat` loss). |
 | **Recovery** | First valid non-outlier `SyncHeartbeat` clears `metronome_degraded` and resumes normal slew tracking. |
+
+### 5.1 Mandatory Heartbeat-Lease Self-Fencing
+
+To prevent split-brain crash replacement during network isolation or GC pauses:
+
+- `ARBITER_SELF_FENCE_TICKS = 180` (3s) and `CONTROLLER_REASSIGN_LEASE_TICKS = 240` (4s, 60-tick safety margin).
+- Every Arbiter tracks `lease_expires_tick = last_controller_heartbeat_ack_tick + ARBITER_SELF_FENCE_TICKS`, renewed strictly on `ControllerCommand::HeartbeatAck` (separate from pacing-only `SyncClock` so one-way blackholes still fence).
+- When `current_tick >= lease_expires_tick`, the isolated Arbiter MUST transition immediately to **`SelfFenced`**: halt authoritative simulation, stop emitting deltas, hard events, and handoffs, and reject ingress (`ActionFailed` / `RejectReason::TopologyChanged`) until re-admitted or terminated.
+- Controller MUST NOT declare the Arbiter dead or reassign its cell until `>= CONTROLLER_REASSIGN_LEASE_TICKS` (`240` ticks) have elapsed since the last acknowledged heartbeat lease.
 
 ---
 

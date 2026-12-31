@@ -700,6 +700,205 @@ def _detect_schema_cycles(index: SchemaIndex, errors: list[str]) -> None:
             visit(tname, [])
 
 
+SEMVER_RE = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?"
+    r"(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$"
+)
+
+
+def validate_version_manifest(vdata: Any, errors: list[str]) -> tuple[int, int | None]:
+    """Validate spec/VERSION strict SemVer, wire_protocol_version, schema_grammar_version, and game_schema_versions."""
+    if not isinstance(vdata, dict):
+        errors.append("spec/VERSION: top-level document must be a mapping.")
+        return 1, None
+    spec_ver = vdata.get("spec_version")
+    if not isinstance(spec_ver, str) or not SEMVER_RE.match(spec_ver):
+        errors.append(f"spec/VERSION: spec_version {spec_ver!r} is not valid SemVer.")
+    wpv = vdata.get("wire_protocol_version")
+    if not _is_strict_int(wpv) or wpv <= 0:
+        errors.append(f"spec/VERSION: wire_protocol_version {wpv!r} must be a positive integer.")
+    sgv = vdata.get("schema_grammar_version")
+    if not _is_strict_int(sgv) or sgv <= 0:
+        errors.append(f"spec/VERSION: schema_grammar_version {sgv!r} must be a positive integer.")
+        sgv = 1
+    gsv = vdata.get("game_schema_versions")
+    arpg_ver: int | None = None
+    if isinstance(gsv, dict) and "arpg" in gsv:
+        av = gsv["arpg"]
+        if not _is_strict_int(av) or av <= 0:
+            errors.append(f"spec/VERSION: game_schema_versions.arpg {av!r} must be a positive integer.")
+        else:
+            arpg_ver = av
+    return sgv, arpg_ver
+
+
+def validate_split_fence_and_snapshot_caps(
+    index: SchemaIndex, errors: list[str], root: pathlib.Path = REPO_ROOT
+) -> None:
+    """Enforce SplitSnapshot/MergeSnapshot ledger_buckets max_len >= 80 and split.md cutover_tick - 1 fence."""
+    for snap_type in ("SplitSnapshot", "MergeSnapshot"):
+        if snap_type in index.record_fields:
+            fdef = index.record_fields[snap_type].get("ledger_buckets")
+            cap = fdef.get("max_len") if fdef else None
+            if not _is_strict_int(cap) or cap < 80:
+                errors.append(
+                    f"handoffs.yaml: {snap_type}.ledger_buckets.max_len ({cap!r}) MUST be >= 80 "
+                    f"(60 live + 15 deferred future-skew buckets)."
+                )
+    split_md = root / "spec" / "protocols" / "split.md"
+    if split_md.exists():
+        stext = split_md.read_text(encoding="utf-8")
+        if "cutover_tick - 2" in stext:
+            errors.append("spec/protocols/split.md: forbidden split promotion fence drift 'cutover_tick - 2' (must be 'cutover_tick - 1').")
+        if "cutover_tick - 1" not in stext:
+            errors.append("spec/protocols/split.md: missing required split promotion fence 'cutover_tick - 1'.")
+
+
+def validate_critical_constants_cross_check(
+    index: SchemaIndex, errors: list[str], root: pathlib.Path = REPO_ROOT
+) -> None:
+    """Cross-check ProtocolLimits across YAML, normative prose, oracle.py, and KiDi default curve table."""
+    def get_const(group: str, name: str) -> Any:
+        tdef = index.types.get(group)
+        if not isinstance(tdef, dict) or tdef.get("kind") != "const_group":
+            return None
+        for entry in tdef.get("values") or []:
+            if entry.get("name") == name:
+                return entry.get("value")
+        return None
+
+    expected_grouped_consts = {
+        "LeaseAndCutoverLimits": {
+            "ARBITER_SELF_FENCE_TICKS": 180,
+            "CONTROLLER_REASSIGN_LEASE_TICKS": 240,
+            "PREPARE_SHADOW_TTL_TICKS": 420,
+            "SPLIT_CUTOVER_TIMEOUT_TICKS": 600,
+            "EVENT_DEDUPE_TTL_TICKS": 3600,
+        },
+        "RudpLimits": {
+            "RUDP_RELIABLE_WINDOW": 32,
+            "COMMIT_ACK_RETRY_TICKS": 180,
+            "RUDP_SENDER_QUEUE_MAX": 1024,
+        },
+        "ProtocolLimits": {
+            "MAX_RETAINED_DATA_EPOCHS": 4,
+            "MAX_ATTACHED_ZONES_PER_HOST": 8,
+            "METRONOME_GAIN_US_PER_TICK": 200,
+            "PRE_PROMOTION_BUFFER_CAP": 1024,
+            "EVENT_DEDUPE_CAPACITY": 8192,
+        },
+    }
+    all_proto_vals: dict[str, Any] = {}
+    for grp_name, cmap in expected_grouped_consts.items():
+        if grp_name in index.types:
+            for cname, expected in cmap.items():
+                actual = get_const(grp_name, cname)
+                all_proto_vals[cname] = actual
+                if actual != expected:
+                    errors.append(
+                        f"Canonical constant drift: {grp_name}::{cname} = {actual!r}, expected {expected!r}."
+                    )
+    sf = all_proto_vals.get("ARBITER_SELF_FENCE_TICKS")
+    rl = all_proto_vals.get("CONTROLLER_REASSIGN_LEASE_TICKS")
+    if _is_strict_int(sf) and _is_strict_int(rl) and not (sf < rl):
+        errors.append(
+            f"Lease fence violation: ARBITER_SELF_FENCE_TICKS ({sf}) MUST be strictly < CONTROLLER_REASSIGN_LEASE_TICKS ({rl})."
+        )
+
+    # Cross-check oracle.py constant assignments
+    oracle_py = root / "tools" / "spec-oracle" / "oracle.py"
+    if oracle_py.exists() and all_proto_vals:
+        otext = oracle_py.read_text(encoding="utf-8")
+        for cname in (
+            "SPLIT_CUTOVER_TIMEOUT_TICKS",
+            "PRE_PROMOTION_BUFFER_CAP",
+            "ARBITER_SELF_FENCE_TICKS",
+            "CONTROLLER_REASSIGN_LEASE_TICKS",
+            "COMMIT_ACK_RETRY_TICKS",
+            "PREPARE_SHADOW_TTL_TICKS",
+            "EVENT_DEDUPE_CAPACITY",
+            "EVENT_DEDUPE_TTL_TICKS",
+            "RUDP_RELIABLE_WINDOW",
+            "RUDP_SENDER_QUEUE_MAX",
+            "MAX_RETAINED_DATA_EPOCHS",
+            "MAX_ATTACHED_ZONES_PER_HOST",
+        ):
+            yval = all_proto_vals.get(cname)
+            m = re.search(rf"^{cname}\s*=\s*(\d+)\b", otext, re.MULTILINE)
+            if yval is not None and (not m or int(m.group(1)) != yval):
+                errors.append(
+                    f"tools/spec-oracle/oracle.py: constant {cname} = {m.group(1) if m else None!r} != YAML {yval}."
+                )
+
+    # Cross-check ADR-0006 RUDP window/queue & metronome.md gain
+    adr6 = root / "spec" / "decisions" / "0006-transport-and-spec-versioning.md"
+    if adr6.exists():
+        a6text = adr6.read_text(encoding="utf-8")
+        for cname, expected in (("RUDP_RELIABLE_WINDOW", 32), ("RUDP_SENDER_QUEUE_MAX", 1024)):
+            if f"`{cname} = {expected}`" not in a6text:
+                errors.append(f"spec/decisions/0006-transport-and-spec-versioning.md: missing `{cname} = {expected}`.")
+
+    metro_md = root / "spec" / "engine" / "spatial-arbiter" / "metronome.md"
+    if metro_md.exists():
+        mtext = metro_md.read_text(encoding="utf-8")
+        gain_val = all_proto_vals.get("METRONOME_GAIN_US_PER_TICK") or 200
+        if not re.search(rf"`METRONOME_GAIN_US_PER_TICK`\s*\|\s*`{gain_val}`", mtext):
+            errors.append(f"spec/engine/spatial-arbiter/metronome.md: METRONOME_GAIN_US_PER_TICK table value != {gain_val}.")
+        sf_v = sf if sf is not None else 180
+        rl_v = rl if rl is not None else 240
+        if f"`ARBITER_SELF_FENCE_TICKS = {sf_v}`" not in mtext or f"`CONTROLLER_REASSIGN_LEASE_TICKS = {rl_v}`" not in mtext:
+            errors.append("spec/engine/spatial-arbiter/metronome.md: missing canonical self-fence / reassign lease constants.")
+
+    # Cross-check prose max_len mentions against YAML schema declarations
+    prose_max_len_checks = [
+        ("spec/protocols/entity-handoff.md", "EntitySnapshot", "attached_zones"),
+        ("spec/engine/spatial-arbiter/projectiles.md", "EntitySnapshot", "attached_zones"),
+        ("spec/engine/game-plugin/interface.md", "ActionOutcome", "spawn_entities"),
+        ("spec/engine/game-plugin/interface.md", "ActionOutcome", "meta_requests"),
+        ("spec/protocols/split.md", "SplitSnapshot", "ledger_buckets"),
+        ("spec/protocols/merge.md", "MergeSnapshot", "ledger_buckets"),
+    ]
+    for rel_md, rec_name, field_name in prose_max_len_checks:
+        p = root / rel_md
+        if p.exists() and rec_name in index.record_fields and field_name in index.record_fields[rec_name]:
+            expected_cap = index.record_fields[rec_name][field_name].get("max_len")
+            if _is_strict_int(expected_cap):
+                txt = p.read_text(encoding="utf-8")
+                if f"`max_len: {expected_cap}`" not in txt:
+                    errors.append(
+                        f"{rel_md}: missing canonical `max_len: {expected_cap}` for {rec_name}.{field_name}."
+                    )
+
+    # Cross-check KiDi reference curve table in kinematic-dilation.md against conformance/vectors/dilation_curve.json
+    kidi_md = root / "spec" / "engine" / "spatial-arbiter" / "kinematic-dilation.md"
+    dvec_path = root / "conformance" / "vectors" / "dilation_curve.json"
+    if kidi_md.exists() and dvec_path.exists():
+        ktext = kidi_md.read_text(encoding="utf-8")
+        dvec = json.loads(dvec_path.read_text(encoding="utf-8"))
+        curve_map = {
+            c["entity_count"]: c["expected_raw_i64"]
+            for c in dvec.get("curve_cases", [])
+            if c.get("curve_exponent") == 2
+        }
+        row_re = re.compile(r"^\|\s*`(?:<= |>= )?(\d+)`\s*\|\s*`(\d+)`\s*\|")
+        matched_rows = 0
+        for lineno, line in enumerate(ktext.splitlines(), 1):
+            m = row_re.match(line)
+            if not m:
+                continue
+            cnt, raw_val = int(m.group(1)), int(m.group(2))
+            if cnt in curve_map:
+                matched_rows += 1
+                if raw_val != curve_map[cnt]:
+                    errors.append(
+                        f"spec/engine/spatial-arbiter/kinematic-dilation.md:{lineno}: KiDi table for count={cnt} "
+                        f"is {raw_val} != dilation_curve.json {curve_map[cnt]}."
+                    )
+        if matched_rows < 5:
+            errors.append("spec/engine/spatial-arbiter/kinematic-dilation.md: expected >= 5 verifiable KiDi table rows.")
+
+
 def _check_canonical_constants_and_defaults(
     index: SchemaIndex, errors: list[str], root: pathlib.Path = REPO_ROOT
 ) -> None:
@@ -855,6 +1054,9 @@ def _check_canonical_constants_and_defaults(
             if f"`max_len: {dl_cap}`" not in dtext:
                 errors.append(f"spec/engine/meta-platform/event-bus-and-dlq.md: missing `max_len: {dl_cap}` for original_payload.")
 
+    validate_split_fence_and_snapshot_caps(index, errors, root=root)
+    validate_critical_constants_cross_check(index, errors, root=root)
+
 
 def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
     def check_record_field(
@@ -978,16 +1180,19 @@ def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
             check_udp_mtu(chunk_enum, chunk_var)
 
 
-def check_schemas(errors: list[str]) -> SchemaIndex:
+def check_schemas(errors: list[str]) -> tuple[SchemaIndex, int | None]:
     version_file = SPEC_DIR / "VERSION"
     expected_grammar_version = 1
-    if version_file.exists():
+    expected_arpg_schema_version: int | None = None
+    if not version_file.exists():
+        errors.append("spec/VERSION: missing canonical version manifest.")
+    else:
         vdata = yaml.safe_load(version_file.read_text(encoding="utf-8"))
-        expected_grammar_version = int(vdata.get("schema_grammar_version", 1))
+        expected_grammar_version, expected_arpg_schema_version = validate_version_manifest(vdata, errors)
     index = validate_schema_dir(SCHEMAS_DIR, errors, expected_grammar_version=expected_grammar_version)
     for proto in sorted(SCHEMAS_DIR.rglob("*.proto")):
         _extract_proto_messages(proto.read_text(encoding="utf-8"), index.proto_messages)
-    return index
+    return index, expected_arpg_schema_version
 
 
 def _extract_proto_messages(text: str, out: dict[str, set[str]]) -> None:
@@ -1528,6 +1733,7 @@ def validate_sample_abilities_text(
     valid_targeting_modes: set[str] | None = None,
     valid_damage_types: set[str] | None = None,
     valid_damage_type_ids: set[int] | None = None,
+    expected_game_schema_version: int | None = None,
 ) -> None:
     def _forbid_float(s: str) -> Any:
         raise ValueError(f"DET-01 violation: JSON float literal '{s}' is forbidden; use raw q32_32 integer.")
@@ -1544,6 +1750,13 @@ def validate_sample_abilities_text(
     if not isinstance(data, dict):
         errors.append(f"{rel_str}: top-level JSON must be an object.")
         return
+
+    if expected_game_schema_version is not None:
+        actual_gsv = data.get("game_schema_version")
+        if actual_gsv != expected_game_schema_version:
+            errors.append(
+                f"{rel_str}: game_schema_version {actual_gsv!r} != spec/VERSION ARPG game_schema_version {expected_game_schema_version}."
+            )
 
     # Walk all integers in JSON to enforce strict signed i64 bounds
     def _check_int_bounds(node: Any, ctx: str) -> None:
@@ -1712,8 +1925,8 @@ def validate_scenarios_text(rel_str: str, text: str, index: SchemaIndex, errors:
         if rgame not in ALLOWED_SCENARIO_GAMES:
             errors.append(f"{rel_str}: Scenario {sid} invalid requires_game '{rgame}' (allowed: {sorted(ALLOWED_SCENARIO_GAMES)}).")
         tms = s.get("timeout_ms")
-        if not _is_strict_int(tms) or tms <= 0:
-            errors.append(f"{rel_str}: Scenario {sid} must have positive integer 'timeout_ms'.")
+        if not _is_strict_int(tms) or tms < 1000:
+            errors.append(f"{rel_str}: Scenario {sid} must have integer 'timeout_ms' >= 1000.")
         assertions = s.get("assertions")
         if not isinstance(assertions, list) or not assertions or any(not isinstance(a, str) or not a.strip() for a in assertions):
             errors.append(f"{rel_str}: Scenario {sid} must declare at least one non-empty assertion.")
@@ -1736,7 +1949,12 @@ def validate_scenarios_text(rel_str: str, text: str, index: SchemaIndex, errors:
                 errors.append(f"{rel_str}: Scenario {sid} references unknown constant '{tname}::{member}'.")
 
 
-def check_extra_artifacts(index: SchemaIndex, errors: list[str]) -> None:
+def check_extra_artifacts(
+    index: SchemaIndex,
+    errors: list[str],
+    expected_arpg_schema_version: int | None = None,
+    scenarios_path: pathlib.Path | None = None,
+) -> None:
     for proto in sorted(SCHEMAS_DIR.rglob("*.proto")):
         validate_proto_text(proto.relative_to(REPO_ROOT).as_posix(), proto.read_text(encoding="utf-8"), errors)
     for sql in sorted(SCHEMAS_DIR.rglob("*.sql")):
@@ -1757,12 +1975,16 @@ def check_extra_artifacts(index: SchemaIndex, errors: list[str]) -> None:
             valid_targeting_modes=valid_tmodes,
             valid_damage_types=valid_dmg_names,
             valid_damage_type_ids=valid_dmg_ids,
+            expected_game_schema_version=expected_arpg_schema_version,
         )
 
-    scenarios_json = REPO_ROOT / "conformance" / "scenarios" / "scenarios_a_to_t.json"
-    if scenarios_json.exists():
+    scenarios_json = scenarios_path if scenarios_path is not None else (REPO_ROOT / "conformance" / "scenarios" / "scenarios_a_to_t.json")
+    if not scenarios_json.exists():
+        errors.append(f"{scenarios_json.name}: required conformance scenario matrix is missing.")
+    else:
+        rel_scen = scenarios_json.relative_to(REPO_ROOT).as_posix() if scenarios_json.is_relative_to(REPO_ROOT) else str(scenarios_json)
         validate_scenarios_text(
-            scenarios_json.relative_to(REPO_ROOT).as_posix(),
+            rel_scen,
             scenarios_json.read_text(encoding="utf-8"),
             index,
             errors,
@@ -1771,10 +1993,10 @@ def check_extra_artifacts(index: SchemaIndex, errors: list[str]) -> None:
 
 def main() -> int:
     errors: list[str] = []
-    index = check_schemas(errors)
+    index, expected_arpg_schema_version = check_schemas(errors)
     all_gaps, norm_gaps = check_markdown(index, errors)
     check_gaps(all_gaps, norm_gaps, errors)
-    check_extra_artifacts(index, errors)
+    check_extra_artifacts(index, errors, expected_arpg_schema_version=expected_arpg_schema_version)
 
     if errors:
         print(f"spec-check FAILED ({len(errors)} error(s)):", file=sys.stderr)

@@ -3,6 +3,7 @@
   "profile": "arbiter",
   "generated_by": "tools/spec-oracle/oracle.py",
   "prepare_shadow_ttl_ticks": 420,
+  "commit_ack_retry_ticks": 180,
   "rudp_retransmit_timeout_ticks": 180,
   "cases": [
     {
@@ -12,12 +13,15 @@
       "ack_arrival_tick": 606,
       "commit_arrival_tick": 608,
       "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": null,
       "expected": {
         "prepare_expiry_tick": 1027,
         "sender_action": "CommitPromoted",
         "effective_commit_tick": 607,
         "commit_ack_accepted": true,
-        "final_owner": "Receiver"
+        "final_owner": "Receiver",
+        "session_reconnect_required": false
       }
     },
     {
@@ -27,12 +31,15 @@
       "ack_arrival_tick": 847,
       "commit_arrival_tick": 848,
       "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": null,
       "expected": {
         "prepare_expiry_tick": 1027,
         "sender_action": "CommitPromoted",
         "effective_commit_tick": 847,
         "commit_ack_accepted": true,
-        "final_owner": "Receiver"
+        "final_owner": "Receiver",
+        "session_reconnect_required": false
       }
     },
     {
@@ -42,11 +49,14 @@
       "ack_arrival_tick": 848,
       "commit_arrival_tick": null,
       "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": null,
       "expected": {
         "prepare_expiry_tick": 1027,
         "sender_action": "AbortInsufficientLease",
         "commit_ack_accepted": null,
-        "final_owner": "Sender"
+        "final_owner": "Sender",
+        "session_reconnect_required": false
       }
     },
     {
@@ -56,11 +66,14 @@
       "ack_arrival_tick": 847,
       "commit_arrival_tick": 1028,
       "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": null,
       "expected": {
         "prepare_expiry_tick": 1027,
-        "sender_action": "UnfreezeResumeSender",
+        "sender_action": "RolledBackOnReject",
         "commit_ack_accepted": false,
-        "final_owner": "Sender"
+        "final_owner": "Sender",
+        "session_reconnect_required": false
       }
     },
     {
@@ -70,11 +83,14 @@
       "ack_arrival_tick": 606,
       "commit_arrival_tick": 610,
       "receiver_knows_handoff": false,
+      "receiver_alive": true,
+      "retry_recovery_tick": null,
       "expected": {
         "prepare_expiry_tick": 1027,
-        "sender_action": "UnfreezeResumeSender",
+        "sender_action": "RolledBackOnReject",
         "commit_ack_accepted": false,
-        "final_owner": "Sender"
+        "final_owner": "Sender",
+        "session_reconnect_required": false
       }
     },
     {
@@ -84,25 +100,66 @@
       "ack_arrival_tick": null,
       "commit_arrival_tick": null,
       "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": null,
       "expected": {
         "prepare_expiry_tick": 1027,
         "sender_action": "TimeoutNoAck",
         "commit_ack_accepted": null,
-        "final_owner": "Sender"
+        "final_owner": "Sender",
+        "session_reconnect_required": false
       }
     },
     {
-      "name": "commit_lost_awaits_crash_adjudication",
+      "name": "commit_lost_receiver_dead_discarded",
       "source_tick": 605,
       "commit_tick": 607,
       "ack_arrival_tick": 606,
       "commit_arrival_tick": null,
       "receiver_knows_handoff": true,
+      "receiver_alive": false,
+      "retry_recovery_tick": null,
       "expected": {
         "prepare_expiry_tick": 1027,
-        "sender_action": "CommitLostAwaitCrash",
+        "sender_action": "DiscardedOnReceiverCrash",
         "commit_ack_accepted": null,
-        "final_owner": "PendingCrashAdjudication"
+        "final_owner": "Discarded",
+        "session_reconnect_required": true
+      }
+    },
+    {
+      "name": "commit_lost_receiver_alive_recovers_before_expiry",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 606,
+      "commit_arrival_tick": null,
+      "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": 800,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "CommitPromoted",
+        "effective_commit_tick": 607,
+        "commit_ack_accepted": true,
+        "final_owner": "Receiver",
+        "session_reconnect_required": false
+      }
+    },
+    {
+      "name": "commit_lost_receiver_alive_recovers_after_expiry",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 606,
+      "commit_arrival_tick": null,
+      "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": 1050,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "RolledBackOnReject",
+        "commit_ack_accepted": false,
+        "final_owner": "Sender",
+        "session_reconnect_required": false
       }
     }
   ]

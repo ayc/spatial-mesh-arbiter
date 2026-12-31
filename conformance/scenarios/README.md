@@ -19,8 +19,9 @@ To trigger R-Tree splits, handoffs, merges, logout expiry, Ghost propagation, an
 - `max_entities_per_arbiter`: `10`
 - `min_cell_size_meters`: `"20.0"` (`q32_32`)
 - `keyframe_interval_ticks`: `10`
-- `merge_hysteresis_seconds`: `2` (Scenario H)
+- `merge_hysteresis_ticks`: `120` (2s override matching `split-merge.md` naming, Scenario H)
 - `logout_fuse_ticks`: `180` (3s override on `LiveConfig.logout_fuse_ticks`, Scenario L)
+- `orphan_ttl_override_ticks`: `300` (5s orphan session expiry override, Scenario L)
 - `dilation.safe_entity_threshold`: `10` (local Mini-Mesh override)
 - `dilation.critical_entity_threshold`: `30` (local Mini-Mesh override)
 - `dilation.minimum_dilation_factor`: `"0.2"`
@@ -31,8 +32,12 @@ To trigger R-Tree splits, handoffs, merges, logout expiry, Ghost propagation, an
 Implementations running the `mesh` profile MUST expose a local-only (loopback `127.0.0.1`, disabled in production builds) HTTP/JSON test-control and metrics endpoint:
 
 - `GET /metrics/snapshot` — Returns JSON counters & gauges: `current_tick`, `entity_count`, `projectile_count`, `dilation_factor_raw`, `pacing_offset_us`, `data_epoch`, `ledger_overflow_drops`, `merge_overflow_drops`, `queue_full_rejects`, `ghost_updates_received`, `cross_border_opaque_relays_applied`, `active_arbiters`, `bounds`.
-- `POST /test-control/inject` — Deterministic fault injection for Scenarios D, E, F, G, H, L, P, Q, R, S:
-  - `delay_topology_ms`, `drop_sync_heartbeat_for_ms`, `inject_sync_tick_delta`, `override_edge_data_epoch`, `pause_controller_rpc`, `force_crash_after_prepare`, `trigger_merge_hysteresis`, `compress_orphan_ttl_ms`.
+- `POST /test-control/inject` — Deterministic fault injection for Scenarios D, E, F, G, H, L, P, Q, R, S, T:
+  - `delay_topology_ms`, `drop_sync_heartbeat_for_ms`, `inject_sync_tick_delta`, `override_edge_data_epoch`, `pause_controller_rpc`, `force_crash_after_prepare`, `trigger_merge_hysteresis`, `compress_orphan_ttl_ms`
+  - `duplicate_prepare` (Scenario G: inject duplicate/stale `ProjectileHandoffMessage::Prepare` frames)
+  - `replay_relay` (Scenario H: replay delayed `OpaqueRelay` packets within `<= 30` ticks of merge cutover)
+  - `flood_ledger` (Scenario T: flood one `impact_tick` bucket beyond `idempotency_bucket_capacity`)
+  - `trace_impacts` (Scenarios B, G, Q: capture ordered per-`event_id` impact & relay application trace)
 
 ## 4. Swarm Tester Driver (`T4-02` Resolution)
 

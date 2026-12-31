@@ -73,7 +73,7 @@ types:
 
   AuthResult:
     kind: record
-    doc: "Edge-to-Client session bootstrap response."
+    doc: "Edge-to-Client session bootstrap and token-rotation response (tokens empty and expires_in_secs=0 on failure)."
     fields:
       - { name: status, type: AuthStatus }
       - { name: session_id, type: "option<uuid>" }
@@ -81,6 +81,9 @@ types:
       - { name: data_epoch, type: u32 }
       - { name: server_tick, type: u64 }
       - { name: heartbeat_interval_ms, type: u32 }
+      - { name: new_access_token, type: string, max_len: 1024, doc: "UTF-8 compact JWS (RFC 7515) access token minted on auth/refresh; empty on failure." }
+      - { name: new_refresh_token, type: string, max_len: 1024, doc: "Single-use rotating opaque UTF-8 refresh token issued on auth/refresh; empty on failure." }
+      - { name: expires_in_secs, type: u32, doc: "Lifetime of new_access_token in seconds; 0 on failure." }
 
   DeviceTelemetryEnvelope:
     kind: record
@@ -149,6 +152,7 @@ types:
       - { id: 9, name: PayloadTooLarge }
       - { id: 10, name: TopologyMismatch }
       - { id: 11, name: GameRuleRejected }
+      - { id: 12, name: TopologyChanged }
 
   EdgeAck:
     kind: record

@@ -61,15 +61,15 @@ projectile.position = Vec2F(
 
 After motion integration:
 
-- Decrement `fuse_remaining_ticks` using fixed 60Hz saturating subtraction by `1` (`u32_sub_sat`, never scaled by dilation or template counters, `DET-04`). While `fuse_remaining_ticks > 0`, the projectile is **unarmed** and MUST NOT evaluate entity collision hits.
+- **`fuse_remaining_ticks == 0` means no fuse timer:** The projectile is armed immediately on spawn and detonates only on impact, hit-cap exhaustion (`64` hits), or `ttl_ticks` expiry. A fuse timer is armed **iff `fuse_remaining_ticks > 0`** (decremented at fixed 60Hz via `u32_sub_sat`, never scaled by dilation, `DET-04`); while `fuse_remaining_ticks > 0`, the projectile does not evaluate entity collision hits, and it triggers fuse detonation on the exact transition `1 -> 0`.
 - Decrement `ttl_ticks` using fixed 60Hz saturating subtraction by `1`.
-- If a projectile transitions from `fuse_remaining_ticks > 0` to `fuse_remaining_ticks == 0`, it arms immediately and triggers collision or fuse detonation on the current tick.
+- **Spawn speed cap against swept tunneling:** At projectile spawn validation, define `min_dim = min(width, length)` for `CollisionGeometry::Box` and `min_dim = radius` for `CollisionGeometry::Cone`, and reject/clamp any projectile whose `speed_per_tick > 16 * min_dim` so the 16-sample swept cap cannot tunnel.
 
 ### 2.3 Swept Collision Evaluation, Pierce & Area Detonation
 
 For each armed projectile moving along segment `[prev_pos, projectile.position]`, evaluate **swept collision** against candidate targets:
 - **`CollisionGeometry::Circle`:** Exact continuous segment-to-circle closest-point capsule check (`c_pos = clamp(dot(target - prev_pos, seg) / dot(seg, seg), 0, 1)`) with `effective_tol = fx_add_sat(live_config.ghost_anomaly_margin, target.radius)`.
-- **`CollisionGeometry::Cone` and `CollisionGeometry::Box`:** Sample translated swept sub-steps `steps = clamp(ceil_q32(dist / max(min_dim / 2, "0.5")), 1, 16)` uniformly along `[prev_pos, projectile.position]` (`t = i / steps` for `i = 0..=steps`), preventing oriented-box or cone tunneling without rotational degeneracy.
+- **`CollisionGeometry::Cone` and `CollisionGeometry::Box`:** Sample translated swept sub-steps `steps = clamp(ceil_q32(dist / max(min_dim / 2, "0.5")), 1, 16)` uniformly along `[prev_pos, projectile.position]` (`t = i / steps` for `i = 0..=steps`), with `min_dim = min(width, length)` for `Box` and `min_dim = radius` for `Cone`.
 
 Combine matching local targets and Ghost targets, filter out `owner_id`, `is_active == false`, and existing `projectile.hit_entities`, sort candidates in **strictly ascending `EntityId` order** (`DET-02`), and process each candidate:
 
@@ -78,9 +78,9 @@ Combine matching local targets and Ghost targets, filter out `owner_id`, `is_act
    - Increment `projectile.impact_sequence += 1`.
    - If locally owned: invoke `on_projectile_hit(ctx, projectile, victim.core, Some(victim.game_ext), world, recorded_rng)` and apply `ActionOutcome` in ascending `EntityId` order.
    - If border Ghost: derive deterministic `impact_id` (§1.1), reserve `(impact_id, ghost.entity_id)` in [`idempotency-ledger.md`](idempotency-ledger.md), and on `Inserted` invoke `on_projectile_hit(ctx, projectile, ghost_core_view, None, world, recorded_rng)` (suppress on `Duplicate`, fail closed + increment `overflow_drop_count` on `Overflow`), stamping `(event_id = impact_id, target_arbiter_id = ghost.source_arbiter_id, target_id = ghost.entity_id, impact_tick = current_tick)` onto returned `OpaqueRelay` entries transmitted via `RudpChannel::ReliableUnordered` (`NET-03`).
-   - Decrement `pierce_remaining` (`u16_sub_sat(pierce_remaining, 1)`). Stop collecting victims once `pierce_remaining == 0` or `len(projectile.hit_entities) == 64`.
-2. **Area detonation & removal (`detonate_on_impact` / fuse expiry):** When removing a `ProjectileActor` due to wall collision, collision exhaustion (`pierce_remaining == 0`), fuse expiry (`fuse_remaining_ticks == 0`), or `ttl_ticks == 0`:
-   - If removal is triggered by fuse expiry OR `(projectile.detonate_on_impact == true and wall_or_hit_triggered)`, execute the deterministic area detonation sweep across all eligible active local entities + Ghosts in ascending `EntityId` order (invoking `on_projectile_hit` / idempotency-checked `OpaqueRelay` with monotonic `impact_sequence` so retries deduplicate cleanly across boundaries).
+   - Decrement `pierce_remaining` (`u16_sub_sat(pierce_remaining, 1)`). Stop collecting victims once `pierce_remaining == 0` or `len(projectile.hit_entities) == 64`. Reaching `64` recorded hits terminates and removes the projectile immediately after emitting its detonation (if any) so a 65th append can never occur.
+2. **Area detonation & direct-hit dedupe (`detonate_on_impact` / fuse expiry):** When removing a `ProjectileActor` due to wall collision, collision exhaustion (`pierce_remaining == 0` or `len(hit_entities) == 64`), fuse expiry (`1 -> 0` transition), or `ttl_ticks == 0`:
+   - If removal is triggered by fuse `1 -> 0` expiry OR `(projectile.detonate_on_impact == true and wall_or_hit_triggered)`, execute the deterministic area detonation sweep across all eligible active local entities + Ghosts in ascending `EntityId` order, **explicitly excluding directly-struck victims already present in `projectile.hit_entities`** so no victim is hit twice by the same projectile's same-tick impact + AoE detonation.
    - Remove the `ProjectileActor` from the active map immediately afterward.
 
 ---
@@ -138,7 +138,7 @@ function tick_zone(zone, entities_asc, ghosts_asc, current_tick):
 - **Independent pulses:** Hit eligibility is recomputed fresh on every pulse tick. Entering/leaving between pulses produces no missed or cached duplicate hits.
 - **Arming fuse (`fuse_remaining_ticks`):** While `fuse_remaining_ticks > 0`, the zone counts down at 60Hz (`DET-04`) without pulsing; on reaching `0`, its pulse schedule executes immediately.
 - **Cross-boundary zone ownership & handoff (`T3-03` Resolution):**
-  - **Attached zones (`attached_entity: Some(entity_id)`):** Attached `ZoneActor` records transfer **atomically inside `EntitySnapshot.attached_zones`** (`max_len: 8`) whenever the host entity migrates via [`entity-handoff.md`](../../protocols/entity-handoff.md) (or inside `SplitSnapshot.zones` / `MergeSnapshot.zones`). They are never handed off out-of-band.
+  - **Attached zones (`attached_entity: Some(entity_id)`):** Enforce **`MAX_ATTACHED_ZONES_PER_HOST = 8`** deterministically at zone creation time (reject the 9th attached zone on a single host entity so live state is always handoff-transferable; unattached world zones still allow up to `16` per callback). Attached `ZoneActor` records transfer **atomically inside `EntitySnapshot.attached_zones`** (`max_len: 8`) whenever the host entity migrates via [`entity-handoff.md`](../../protocols/entity-handoff.md) (or inside `SplitSnapshot.zones` / `MergeSnapshot.zones`). They are never handed off out-of-band.
   - **Static zones crossing cell seams or split lines:** A static `ZoneActor` is simulated **exclusively by the Arbiter owning `zone.position`** (`NET-02`). Victims residing across an adjacent seam are evaluated against border Ghosts (including Ghosts added automatically along split borders) and applied atomically via `OpaqueRelay` + idempotency ledger deduplication rather than duplicating the `ZoneActor` onto both cells.
 
 ---

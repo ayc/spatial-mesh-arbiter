@@ -2,89 +2,299 @@
   "schema_version": 1,
   "profile": "arbiter",
   "generated_by": "tools/spec-oracle/oracle.py",
+  "split_cutover_timeout_ticks": 600,
+  "pre_promotion_buffer_cap": 1024,
+  "arbiter_self_fence_ticks": 180,
+  "controller_reassign_lease_ticks": 240,
   "split_multipart_wal_cutover_barrier": {
-    "snapshot_tick": 100,
-    "cutover_tick": 103,
-    "wal_parts": [
-      {
-        "tick": 101,
-        "seq_in_tick": 0,
-        "is_tick_final": true
-      },
-      {
-        "tick": 102,
-        "seq_in_tick": 0,
-        "is_tick_final": false
-      }
-    ],
-    "expected_last_applied_before_final_part": 101,
-    "expected_can_promote_at_tick_103_before_final": false,
-    "expected_parent_state_at_tick_103": "CutoverFrozen",
-    "pre_promotion_buffered_proposals": 2,
-    "parent_tokens_charged_during_cutover_frozen": false,
-    "final_wal_part": {
-      "tick": 102,
-      "seq_in_tick": 1,
-      "is_tick_final": true
+    "input": {
+      "snapshot_tick": 100,
+      "cutover_tick": 103,
+      "topology_epoch": 5,
+      "wal_parts_initial": [
+        {
+          "tick": 101,
+          "seq_in_tick": 0,
+          "is_tick_final": true
+        },
+        {
+          "tick": 102,
+          "seq_in_tick": 0,
+          "is_tick_final": false
+        }
+      ],
+      "delayed_final_wal_parts": [
+        {
+          "tick": 102,
+          "seq_in_tick": 1,
+          "is_tick_final": true
+        }
+      ],
+      "wal_delay_ticks": 58,
+      "controller_decision_delay_ticks": 120,
+      "controller_decision": "commit",
+      "buffered_proposal_count": 2
     },
-    "expected_last_applied_after_final_part": 102,
-    "expected_can_promote_after_final_part": true,
-    "expected_child_promotion_msg": "SplitPromoted",
-    "expected_buffered_proposals_replayed_no_double_charge": 2
+    "expected": {
+      "snapshot_tick": 100,
+      "cutover_tick": 103,
+      "topology_epoch": 5,
+      "wal_delay_ticks": 58,
+      "controller_decision_delay_ticks": 120,
+      "controller_decision_input": "commit",
+      "last_applied_before_final_part": 101,
+      "can_promote_before_final": false,
+      "last_applied_after_final_part": 102,
+      "split_promoted_emitted_tick": 161,
+      "parent_self_unfroze": false,
+      "child_simulated_early": false,
+      "parent_tokens_charged_during_cutover_frozen": false,
+      "raft_outcome": "Committed",
+      "control_reply_to_both": "FinalizeSplit",
+      "compensating_epoch": null,
+      "buffered_accepted": 2,
+      "buffered_rejected_queue_full": 0,
+      "buffered_replayed_no_double_charge": 2,
+      "buffered_rejected_topology_changed": 0,
+      "dual_ownership_ticks": 0,
+      "final_owner": "ChildArbiter"
+    }
   },
-  "split_abort_unfreezes_parent": {
-    "cutover_tick": 103,
-    "parent_initial_state": "CutoverFrozen",
-    "trigger": "AbortOrPromotionTimeout",
-    "timeout_ticks": 60,
-    "expected_parent_action": "UnfreezeRollbackToCutoverMinusOne",
-    "expected_final_owner": "ParentArbiter",
-    "expected_entity_loss_or_duplication": false
+  "split_timeout_compensating_abort": {
+    "input": {
+      "snapshot_tick": 100,
+      "cutover_tick": 103,
+      "topology_epoch": 5,
+      "wal_parts_initial": [
+        {
+          "tick": 101,
+          "seq_in_tick": 0,
+          "is_tick_final": true
+        }
+      ],
+      "delayed_final_wal_parts": [],
+      "wal_delay_ticks": 0,
+      "controller_decision_delay_ticks": 0,
+      "controller_decision": "timeout",
+      "buffered_proposal_count": 5
+    },
+    "expected": {
+      "snapshot_tick": 100,
+      "cutover_tick": 103,
+      "topology_epoch": 5,
+      "wal_delay_ticks": 0,
+      "controller_decision_delay_ticks": 0,
+      "controller_decision_input": "timeout",
+      "last_applied_before_final_part": 101,
+      "can_promote_before_final": false,
+      "last_applied_after_final_part": 101,
+      "split_promoted_emitted_tick": null,
+      "parent_self_unfroze": false,
+      "child_simulated_early": false,
+      "parent_tokens_charged_during_cutover_frozen": false,
+      "raft_outcome": "Aborted",
+      "control_reply_to_both": "AbortSplit",
+      "compensating_epoch": 6,
+      "buffered_accepted": 5,
+      "buffered_rejected_queue_full": 0,
+      "buffered_replayed_no_double_charge": 0,
+      "buffered_rejected_topology_changed": 5,
+      "dual_ownership_ticks": 0,
+      "final_owner": "ParentArbiter"
+    }
+  },
+  "split_pre_promotion_buffer_overflow": {
+    "input": {
+      "snapshot_tick": 100,
+      "cutover_tick": 103,
+      "topology_epoch": 5,
+      "wal_parts_initial": [
+        {
+          "tick": 101,
+          "seq_in_tick": 0,
+          "is_tick_final": true
+        }
+      ],
+      "delayed_final_wal_parts": [
+        {
+          "tick": 102,
+          "seq_in_tick": 0,
+          "is_tick_final": true
+        }
+      ],
+      "wal_delay_ticks": 2,
+      "controller_decision_delay_ticks": 1,
+      "controller_decision": "commit",
+      "buffered_proposal_count": 1026
+    },
+    "expected": {
+      "snapshot_tick": 100,
+      "cutover_tick": 103,
+      "topology_epoch": 5,
+      "wal_delay_ticks": 2,
+      "controller_decision_delay_ticks": 1,
+      "controller_decision_input": "commit",
+      "last_applied_before_final_part": 101,
+      "can_promote_before_final": false,
+      "last_applied_after_final_part": 102,
+      "split_promoted_emitted_tick": 105,
+      "parent_self_unfroze": false,
+      "child_simulated_early": false,
+      "parent_tokens_charged_during_cutover_frozen": false,
+      "raft_outcome": "Committed",
+      "control_reply_to_both": "FinalizeSplit",
+      "compensating_epoch": null,
+      "buffered_accepted": 1024,
+      "buffered_rejected_queue_full": 2,
+      "buffered_replayed_no_double_charge": 1024,
+      "buffered_rejected_topology_changed": 0,
+      "dual_ownership_ticks": 0,
+      "final_owner": "ChildArbiter"
+    }
   },
   "merge_pre_cutover_collision_aborts_before_ready": {
-    "absorbing_live_entity_ids": [
-      10,
-      42
-    ],
-    "retiring_snapshot_entity_ids": [
-      42,
-      99
-    ],
-    "expected_collision_entity_ids": [
-      42
-    ],
-    "expected_merge_ready_emitted": false,
-    "expected_abort_emitted": true,
-    "expected_final_retiring_owner": "RetiringArbiter"
+    "input": {
+      "snapshot_tick": 200,
+      "cutover_tick": 202,
+      "topology_epoch": 6,
+      "absorbing_entities": [
+        {
+          "entity_id": 10,
+          "handoff_seq": 1
+        },
+        {
+          "entity_id": 42,
+          "handoff_seq": 3
+        }
+      ],
+      "retiring_entities": [
+        {
+          "entity_id": 42,
+          "handoff_seq": 3
+        },
+        {
+          "entity_id": 99,
+          "handoff_seq": 1
+        }
+      ],
+      "committed_handoff_seqs": {},
+      "attached_zones": [],
+      "static_zones": [],
+      "controller_decision": "commit",
+      "buffered_proposal_count": 3
+    },
+    "expected": {
+      "overlap_entity_ids": [
+        42
+      ],
+      "true_collision_entity_ids": [
+        42
+      ],
+      "reconciled_handoffs": {},
+      "merge_ready_emitted": false,
+      "abort_emitted": true,
+      "raft_outcome": "Aborted",
+      "control_reply_to_both": "AbortMerge",
+      "compensating_epoch": 7,
+      "buffered_rejected_topology_changed": 3,
+      "final_retiring_owner": "RetiringArbiter",
+      "handoffs_paused_at_cutover": false,
+      "ghost_simultaneous_with_authoritative": false,
+      "single_owner_zone_pulse": true,
+      "promoted_entity_ids": [],
+      "transferred_attached_zone_ids": [],
+      "transferred_static_zone_ids": []
+    }
   },
-  "merge_clean_cutover_and_zone_transfer": {
-    "snapshot_tick": 200,
-    "cutover_tick": 202,
-    "absorbing_live_entity_ids": [
-      10,
-      11
-    ],
-    "retiring_entities": [
-      {
-        "entity_id": 55,
-        "edge_udp_endpoint": "10.0.1.3:7100"
-      }
-    ],
-    "attached_zones": [
-      {
-        "zone_id": 9223372045444710401,
-        "attached_entity": 55
-      }
-    ],
-    "static_zones": [
-      {
-        "zone_id": 9223372045444710402,
-        "attached_entity": null,
-        "position_in_retiring_bounds": true
-      }
-    ],
-    "expected_ghost_simultaneous_with_authoritative": false,
-    "expected_single_owner_zone_pulse": true,
-    "expected_promotion_msg": "MergePromoted"
+  "merge_lawful_handoff_crossing_and_zone_transfer": {
+    "input": {
+      "snapshot_tick": 200,
+      "cutover_tick": 202,
+      "topology_epoch": 6,
+      "absorbing_entities": [
+        {
+          "entity_id": 10,
+          "handoff_seq": 1
+        },
+        {
+          "entity_id": 42,
+          "handoff_seq": 4
+        }
+      ],
+      "retiring_entities": [
+        {
+          "entity_id": 42,
+          "handoff_seq": 5
+        },
+        {
+          "entity_id": 55,
+          "handoff_seq": 2
+        }
+      ],
+      "committed_handoff_seqs": {
+        "42": 5
+      },
+      "attached_zones": [
+        {
+          "zone_id": 9223372045444710401,
+          "attached_entity": 55
+        }
+      ],
+      "static_zones": [
+        {
+          "zone_id": 9223372045444710402,
+          "attached_entity": null
+        }
+      ],
+      "controller_decision": "commit",
+      "buffered_proposal_count": 0
+    },
+    "expected": {
+      "overlap_entity_ids": [
+        42
+      ],
+      "true_collision_entity_ids": [],
+      "reconciled_handoffs": {
+        "42": 5
+      },
+      "merge_ready_emitted": true,
+      "abort_emitted": false,
+      "raft_outcome": "Committed",
+      "control_reply_to_both": "FinalizeMerge",
+      "compensating_epoch": null,
+      "buffered_rejected_topology_changed": 0,
+      "final_retiring_owner": "AbsorbingArbiter",
+      "handoffs_paused_at_cutover": true,
+      "ghost_simultaneous_with_authoritative": false,
+      "single_owner_zone_pulse": true,
+      "promoted_entity_ids": [
+        10,
+        42,
+        55
+      ],
+      "transferred_attached_zone_ids": [
+        9223372045444710401
+      ],
+      "transferred_static_zone_ids": [
+        9223372045444710402
+      ]
+    }
+  },
+  "arbiter_heartbeat_lease_self_fence": {
+    "input": {
+      "last_ack_tick": 1000,
+      "self_fence_ticks": 180,
+      "reassign_lease_ticks": 240
+    },
+    "expected": {
+      "last_ack_tick": 1000,
+      "self_fence_ticks": 180,
+      "reassign_lease_ticks": 240,
+      "lease_expires_tick": 1180,
+      "arbiter_self_fenced_at_tick": 1180,
+      "controller_reassigned_at_tick": 1240,
+      "safety_margin_ticks": 60,
+      "dual_active_ticks": 0
+    }
   }
 }

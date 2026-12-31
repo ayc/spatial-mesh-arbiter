@@ -5,6 +5,8 @@
   "horizon": 60,
   "max_future_skew_ticks": 15,
   "bucket_capacity": 3,
+  "event_dedupe_capacity": 8192,
+  "event_dedupe_ttl_ticks": 3600,
   "steps": [
     {
       "op": "try_record",
@@ -93,6 +95,7 @@
   ],
   "merge_overflow_scenario_H_plus_T": {
     "winner_initial_tick": 161,
+    "bucket_capacity": 3,
     "winner_keys": [
       [
         "00000000-0000-4000-8000-000000000011",
@@ -125,6 +128,13 @@
   "merge_preserves_source_saturation_latch": {
     "current_tick": 170,
     "bucket_tick": 170,
+    "bucket_capacity": 3,
+    "entries": [],
+    "source_saturated": true,
+    "unseen_key": [
+      "00000000-0000-4000-8000-000000000070",
+      12
+    ],
     "expected_merge_result": {
       "imported": 0,
       "duplicates": 0,
@@ -137,6 +147,7 @@
   "future_tick_merge_deferral": {
     "import_at_tick": 100,
     "bucket_tick": 103,
+    "bucket_capacity": 3,
     "key": [
       "00000000-0000-4000-8000-000000000099",
       77
@@ -151,36 +162,218 @@
     "replay_after_on_tick_start_103_expected": "Duplicate"
   },
   "entity_handoff_saturation_latch_expiry": {
+    "bucket_capacity": 3,
     "current_tick": 200,
+    "repeat_crossing_tick": 230,
     "entity_id": 55,
     "unrelated_entity_id": 56,
+    "initial_keys": [
+      [
+        "00000000-0000-4000-8000-0000000000aa",
+        55,
+        199
+      ]
+    ],
+    "source_latch_expiry": 260,
+    "repeat_source_latch_expiry": 260,
+    "known_key": [
+      "00000000-0000-4000-8000-0000000000aa",
+      55
+    ],
+    "unknown_key": [
+      "00000000-0000-4000-8000-0000000000bb",
+      55
+    ],
+    "unrelated_key": [
+      "00000000-0000-4000-8000-0000000000bc",
+      56
+    ],
     "expected_import_report": {
       "entity_id": 55,
       "saturation_latch_expires_at_tick": 260,
-      "had_overflow": false
+      "had_overflow": false,
+      "max_overflow_impact_tick": null,
+      "global_latch": false
     },
     "repeat_crossing_report": {
       "entity_id": 55,
       "saturation_latch_expires_at_tick": 260,
-      "had_overflow": false
+      "had_overflow": false,
+      "max_overflow_impact_tick": null,
+      "global_latch": false
     },
     "known_key_expected": "Duplicate",
     "unknown_key_expected": "Overflow",
     "unrelated_entity_expected": "Inserted"
   },
+  "single_entity_overflow_isolation_cases": [
+    {
+      "horizon": 60,
+      "bucket_capacity": 1,
+      "current_tick": 100,
+      "entity_id": 55,
+      "impact_tick": 50,
+      "keys": [
+        [
+          "00000000-0000-4000-8000-000000000201",
+          55,
+          50
+        ],
+        [
+          "00000000-0000-4000-8000-000000000202",
+          55,
+          50
+        ]
+      ],
+      "expected": {
+        "entity_id": 55,
+        "saturation_latch_expires_at_tick": 110,
+        "had_overflow": true,
+        "max_overflow_impact_tick": 50,
+        "global_latch": false
+      }
+    },
+    {
+      "horizon": 60,
+      "bucket_capacity": 1,
+      "current_tick": 100,
+      "entity_id": 55,
+      "impact_tick": 100,
+      "keys": [
+        [
+          "00000000-0000-4000-8000-000000000201",
+          55,
+          100
+        ],
+        [
+          "00000000-0000-4000-8000-000000000202",
+          55,
+          100
+        ]
+      ],
+      "expected": {
+        "entity_id": 55,
+        "saturation_latch_expires_at_tick": 160,
+        "had_overflow": true,
+        "max_overflow_impact_tick": 100,
+        "global_latch": false
+      }
+    },
+    {
+      "horizon": 60,
+      "bucket_capacity": 1,
+      "current_tick": 100,
+      "entity_id": 55,
+      "impact_tick": 101,
+      "keys": [
+        [
+          "00000000-0000-4000-8000-000000000201",
+          55,
+          101
+        ],
+        [
+          "00000000-0000-4000-8000-000000000202",
+          55,
+          101
+        ]
+      ],
+      "expected": {
+        "entity_id": 55,
+        "saturation_latch_expires_at_tick": 161,
+        "had_overflow": true,
+        "max_overflow_impact_tick": 101,
+        "global_latch": false
+      }
+    }
+  ],
+  "event_dedupe_ring_replay": {
+    "capacity": 8192,
+    "ttl_ticks": 3600,
+    "steps": [
+      {
+        "current_tick": 100,
+        "event_id": "99999999-0000-4000-8000-000000000001",
+        "expected": "Inserted"
+      },
+      {
+        "current_tick": 101,
+        "event_id": "99999999-0000-4000-8000-000000000001",
+        "expected": "Duplicate"
+      },
+      {
+        "current_tick": 105,
+        "event_id": "99999999-0000-4000-8000-000000000001",
+        "expected": "Duplicate"
+      },
+      {
+        "current_tick": 3699,
+        "event_id": "99999999-0000-4000-8000-000000000001",
+        "expected": "Duplicate"
+      },
+      {
+        "current_tick": 3700,
+        "event_id": "99999999-0000-4000-8000-000000000001",
+        "expected": "Inserted"
+      }
+    ]
+  },
+  "event_dedupe_ring_capacity_and_ttl": {
+    "capacity": 2,
+    "ttl_ticks": 3600,
+    "steps": [
+      {
+        "current_tick": 100,
+        "event_id": "99999999-0000-4000-8000-000000000011",
+        "expected": "Inserted"
+      },
+      {
+        "current_tick": 101,
+        "event_id": "99999999-0000-4000-8000-000000000012",
+        "expected": "Inserted"
+      },
+      {
+        "current_tick": 105,
+        "event_id": "99999999-0000-4000-8000-000000000013",
+        "expected": "QueueFull"
+      },
+      {
+        "current_tick": 105,
+        "event_id": "99999999-0000-4000-8000-000000000011",
+        "expected": "Duplicate"
+      },
+      {
+        "current_tick": 3700,
+        "event_id": "99999999-0000-4000-8000-000000000013",
+        "expected": "Inserted"
+      }
+    ]
+  },
   "deterministic_id_derivation": {
     "derived_spawn_event_id": "b42b883a-4b94-54d5-b2b0-55ee1c6b9331",
-    "derived_impact_id": "9fca334b-f39c-5b57-a946-f1332b90d828"
+    "derived_impact_id": "9fca334b-f39c-5b57-a946-f1332b90d828",
+    "derived_callback_event_id_entity_10": "293c8dd7-9aee-51ea-89e8-51229305516b",
+    "derived_callback_event_id_entity_11": "92b29ebe-6969-56c8-8a57-5680ad1991ee"
   },
   "future_saturated_entity_handoff_isolation": {
+    "bucket_capacity": 3,
     "import_at_tick": 100,
     "entity_id": 77,
     "unrelated_entity_id": 88,
     "future_impact_tick": 101,
+    "keys": [
+      [
+        "00000000-0000-4000-8000-0000000000cc",
+        77,
+        101
+      ]
+    ],
+    "source_latch_expiry": 161,
     "expected_import_report": {
       "entity_id": 77,
       "saturation_latch_expires_at_tick": 161,
-      "had_overflow": false
+      "had_overflow": false,
+      "max_overflow_impact_tick": null,
+      "global_latch": false
     },
     "retained_key_at_101_expected": "Duplicate",
     "omitted_key_at_101_expected": "Overflow",
@@ -190,6 +383,28 @@
   "bounded_deferred_bucket_cap": {
     "import_at_tick": 100,
     "bucket_tick": 104,
+    "entries": [
+      [
+        "00000000-0000-4000-8000-000000000100",
+        90
+      ],
+      [
+        "00000000-0000-4000-8000-000000000101",
+        91
+      ],
+      [
+        "00000000-0000-4000-8000-000000000102",
+        92
+      ],
+      [
+        "00000000-0000-4000-8000-000000000103",
+        93
+      ],
+      [
+        "00000000-0000-4000-8000-000000000104",
+        94
+      ]
+    ],
     "submitted_keys": 5,
     "bucket_capacity": 3,
     "expected_merge_result": {

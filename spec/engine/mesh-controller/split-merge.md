@@ -71,22 +71,22 @@ Two sibling cells `(A, B)` are eligible to merge when **all** of the following h
 
 ### 4.1 Split (`ControllerCommand::BeginSplit`)
 
-Full cross-process wire states, WAL catch-up, idempotency ledger partitioning, and failure/abort handling are canonical in [`../../protocols/split.md`](../../protocols/split.md). From the Controller's perspective:
+Full cross-process wire states, WAL catch-up, idempotency ledger partitioning, and failure/abort handling are canonical in [`../../protocols/split.md`](../../protocols/split.md). From the Controller's perspective (SOLE irrevocable Raft-persisted decider):
 
 1. Allocate `child_arbiter_id` from the [Warm Pool](warm-pool.md).
 2. Generate unique `split_id: uuid`.
 3. Send `ControllerCommand::BeginSplit { split_id, topology_epoch, child_arbiter_id, child_tcp_endpoint, parent_bounds, child_bounds }` to parent `P` over TCP.
-4. Track split state until readiness (`ArbiterControlMessage::SplitReady`) or abort timeout. On readiness, schedule `cutover_tick`, atomically replace `P.bounds` with `(parent_bounds, child_bounds)` in the R-Tree, increment `topology_epoch`, and broadcast `ControllerCommand::CommitSplit`, `AssignJurisdiction`, and `UpdateNeighbors` to affected nodes.
-5. On abort or timeout, release `child_arbiter_id` back to the Warm Pool via `DrainAndShutdown` and retain `P`'s original bounds unchanged (`NET-02`).
+4. Track split state until readiness (`ArbiterControlMessage::SplitReady`) or abort timeout. On readiness, schedule `cutover_tick`, atomically stage `(parent_bounds, child_bounds)` in the R-Tree, increment `topology_epoch`, broadcast `ControllerCommand::CommitSplit`, `AssignJurisdiction`, and `UpdateNeighbors`, and wait up to `SPLIT_CUTOVER_TIMEOUT_TICKS = 600` (`10s`) for `ArbiterControlMessage::SplitPromoted`.
+5. If `SplitPromoted` arrives before timeout, Raft-commit `Committed` and send `ControllerCommand::FinalizeSplit { split_id, topology_epoch }` to **both** Arbiters. Otherwise, Raft-commit `Aborted`, publish a **compensating `topology_epoch + 1`** restoring `P`'s original bounds, broadcast `UpdateNeighbors` + `TopologyUpdate`, send `ControllerCommand::AbortSplit { split_id, compensating_epoch, reason }` to both Arbiters, and recycle `child_arbiter_id` (`NET-02`).
 
 ### 4.2 Merge (`ControllerCommand::BeginMerge`)
 
-Full cross-process wire states, phase-safe idempotency ledger union, and Ghost-to-Real promotion are canonical in [`../../protocols/merge.md`](../../protocols/merge.md). From the Controller's perspective:
+Full cross-process wire states, phase-safe idempotency ledger union, and Ghost-to-Real promotion are canonical in [`../../protocols/merge.md`](../../protocols/merge.md). From the Controller's perspective (SOLE irrevocable Raft-persisted decider):
 
 1. Generate unique `merge_id: uuid` and compute `merged_bounds = A.bounds ∪ B.bounds`.
 2. Send `ControllerCommand::BeginMerge { merge_id, topology_epoch, absorbing_arbiter_id, absorbing_tcp_endpoint, merged_bounds }` to the retiring Arbiter over TCP.
-3. Track merge state until readiness (`ArbiterControlMessage::MergeReady`) or abort timeout. On readiness, schedule `cutover_tick`, atomically collapse `A` and `B` into `absorbing_arbiter_id` with `merged_bounds`, increment `topology_epoch`, and broadcast `ControllerCommand::CommitMerge` and `UpdateNeighbors` to adjacent cells.
-4. Once the `MAX_EVENT_AGE_TICKS` forwarding drain completes, issue `ControllerCommand::DrainAndShutdown` to the retiring Arbiter to recycle it into the [Warm Pool](warm-pool.md).
+3. Track merge state until readiness (`ArbiterControlMessage::MergeReady`) or abort timeout. On readiness, schedule `cutover_tick`, stage `merged_bounds` under `absorbing_arbiter_id`, increment `topology_epoch`, broadcast `ControllerCommand::CommitMerge` and `UpdateNeighbors`, and wait up to `SPLIT_CUTOVER_TIMEOUT_TICKS = 600` (`10s`) for `ArbiterControlMessage::MergePromoted`.
+4. If `MergePromoted` arrives before timeout, Raft-commit `Committed` and send `ControllerCommand::FinalizeMerge { merge_id, topology_epoch }` to **both** Arbiters; after the `MAX_EVENT_AGE_TICKS` drain, recycle retiring via `ControllerCommand::DrainAndShutdown`. Otherwise, Raft-commit `Aborted`, publish a **compensating `topology_epoch + 1`** restoring pre-merge bounds, broadcast `UpdateNeighbors` + `TopologyUpdate`, and send `ControllerCommand::AbortMerge { merge_id, compensating_epoch, reason }` to both Arbiters.
 
 ---
 

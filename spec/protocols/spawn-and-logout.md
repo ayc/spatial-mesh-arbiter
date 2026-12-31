@@ -13,7 +13,7 @@ The Spawn Handshake bootstraps a client session onto a Spatial Arbiter without p
 
 1. **Client → Edge (`ClientHello`):** Client opens a single binary WebSocket (`../engine/edge-node/wire-protocol.md`) and sends `ClientEnvelope` (`ClientLane::Control`) containing `ClientControlPayload::ClientHello(AuthRequest)` with `account_token`, `client_build`, `protocol_version`, and `resume_session_id: None`.
 2. **Edge → Meta Auth & Token Validation (`T2-04` Resolution):**
-   - `account_token` is an **Ed25519-signed short-lived binary/JWT token** (`3600s` / 1-hour TTL) carrying `(sub: account_id, jti: uuid, iat, exp, key_id)`. Edge verifies the Ed25519 signature locally against cached Meta public JWKS/keys, checks `session:revoked:{jti}` in Redis (or local invalidation broadcast), and enforces single-use rotating `refresh_token` exchange (`ClientControlPayload::AuthRefresh`, `SHA-256`-hashed in Postgres/Redis with `30`-day max chain lifetime; replay of a consumed refresh token revokes the entire chain and disconnects the session).
+   - `account_token` is an **Ed25519-signed short-lived opaque UTF-8 compact JWS (RFC 7515) token** (`3600s` / 1-hour TTL) carrying `(sub: account_id, jti: uuid, iat, exp, key_id)`. Edge verifies the Ed25519 signature locally against cached Meta public JWKS/keys, checks `session:revoked:{jti}` in Redis (or local invalidation broadcast), and enforces single-use rotating `refresh_token` exchange (`ClientControlPayload::AuthRefresh`, returning rotated tokens in `AuthResult.{new_access_token, new_refresh_token, expires_in_secs}`, `SHA-256`-hashed in Postgres/Redis with `30`-day max chain lifetime; replay of a consumed refresh token revokes the entire chain and disconnects the session).
    - Meta enforces login rate limit (`10/min` → `AuthStatus::RateLimited`) and single concurrent session per `account_id` (`AuthStatus::SessionConflict` or prior teardown).
 3. **Meta Off-Tick Entity Construction (`../engine/meta-platform/spawn-handshake.md`):**
    - Meta allocates a fresh generational `EntityId` (never reused without generation increment).
@@ -21,12 +21,12 @@ The Spawn Handshake bootstraps a client session onto a Spatial Arbiter without p
    - Meta queries the Mesh Controller R-Tree (`../engine/mesh-controller/rtree-topology.md`) for the target `arbiter_id` owning `EntityCore.position`.
 4. **Epoch Alignment & Idempotent `SpawnEntity`:**
    - Meta aligns `data_epoch` with the target Arbiter (`RetryableEpochLag` retry if the Arbiter lags by 1 epoch during an active rollout; `data-epoch-rollout.md`).
-   - Meta dispatches `MeshInternalEvent::SpawnEntity { event_id, snapshot: SoftStateSnapshot }` (`entity_id`, `core` initialized with `edge_node_id`, `edge_udp_endpoint`, `session_id`, `last_acked_client_seq = 0`, `handoff_seq = 0`, `logout_fuse_ticks = None`, `game_ext`, `snapshot_tick`, `data_epoch`) to `arbiter_id`. The Arbiter deduplicates `SpawnEntity` via its bounded `EventIdempotencyLedger` under `(event_id, snapshot.entity_id)` (`ADR-0002`, `MAX_EVENT_AGE_TICKS = 60`) plus active `entities.contains_key(&entity_id)` check so redelivery can never resurrect or duplicate an entity.
+   - Meta dispatches `MeshInternalEvent::SpawnEntity { event_id, snapshot: SoftStateSnapshot }` (`entity_id`, `core` initialized with `edge_node_id`, `edge_udp_endpoint`, `session_id`, `last_acked_client_seq = 0`, `handoff_seq = 0`, `logout_fuse_ticks = None`, `pinned_data_epoch = snapshot.data_epoch`, `game_ext`, `snapshot_tick`, `data_epoch`) to `arbiter_id`. The Arbiter deduplicates `SpawnEntity` strictly by `event_id` in its bounded `EventDedupeRing` (`EVENT_DEDUPE_CAPACITY = 8192`, `EVENT_DEDUPE_TTL_TICKS = 3600`, independent of arrival tick) plus active `entities.contains_key(&entity_id)` check so redelivery can never resurrect or duplicate an entity.
 5. **Arbiter Insertion & Session Commit:**
    - Target Arbiter inserts `EntityRecord` into its ascending `EntityId` map at the start of its next 60Hz tick (`DET-02`).
    - Meta writes `SessionMapping { session_id, account_id, entity_id, edge_node_id, arbiter_id, data_epoch, status: SessionStatus::Active, created_tick }`.
 6. **Edge → Client (`AuthResponse` + Initial `WorldSnapshot`):**
-   - Edge sends `EdgeEnvelope::AuthResponse(AuthResult { status: Ok, session_id, entity_id, data_epoch, server_tick, heartbeat_interval_ms })`.
+   - Edge sends `EdgeEnvelope::AuthResponse(AuthResult { status: Ok, session_id, entity_id, data_epoch, server_tick, heartbeat_interval_ms, new_access_token, new_refresh_token, expires_in_secs })`.
    - Arbiter begins streaming `DownstreamPayload::EntityDelta` / `DilationTelemetry` to `EntityCore.edge_udp_endpoint`; Edge Proxy pushes the initial `EdgeEnvelope::WorldSnapshot`.
 
 ---

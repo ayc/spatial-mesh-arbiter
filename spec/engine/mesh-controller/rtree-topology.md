@@ -83,9 +83,11 @@ Active Arbiters send periodic `ArbiterHeartbeat` records ([`envelopes.yaml`](../
 | `data_epoch` | `u32` | Tracks [Data Epoch](data-epoch.md) rollout convergence across the fleet. |
 | `bounds` | `Rect` | Sanity-checked against the Controller's authoritative R-Tree entry. |
 
-### 4.1 Crash Detection
+### 4.1 Heartbeat-Lease Self-Fencing & Crash Detection
 
-After **3 consecutive missed heartbeats** (default ~3 seconds), the Controller declares the Arbiter dead, executes the v1 total-loss recovery sequence from [`ADR-0005`](../../decisions/0005-v1-arbiter-crash-model.md) and [`../../protocols/arbiter-crash.md`](../../protocols/arbiter-crash.md), reassigns the vacated `Rect` to surviving neighbor(s) or a [Warm Pool](warm-pool.md) replacement, broadcasts `AssignJurisdiction` / `UpdateNeighbors`, and publishes `ArbiterCrashedEvent` to `controller.mesh.events` ([`ADR-0002`](../../decisions/0002-event-bus-redpanda.md)).
+Every Arbiter tracks `lease_expires_tick = last_controller_heartbeat_ack_tick + ARBITER_SELF_FENCE_TICKS` (`ARBITER_SELF_FENCE_TICKS = 180`, 3s), renewed strictly by `ControllerCommand::HeartbeatAck`. When `current_tick >= lease_expires_tick`, the isolated Arbiter MUST transition immediately to `SelfFenced` (halt authoritative simulation, stop emitting deltas/hard events/handoffs, reject ingress).
+
+The Controller MUST NOT declare the Arbiter dead or reassign its cell until **`>= CONTROLLER_REASSIGN_LEASE_TICKS` (`240` ticks / 4s, strictly greater than `ARBITER_SELF_FENCE_TICKS` with a 60-tick safety margin)** have elapsed since the last acknowledged heartbeat lease. Once elapsed, it executes the v1 total-loss recovery sequence from [`ADR-0005`](../../decisions/0005-v1-arbiter-crash-model.md) and [`../../protocols/arbiter-crash.md`](../../protocols/arbiter-crash.md), reassigns the vacated `Rect` to surviving neighbor(s) or a [Warm Pool](warm-pool.md) replacement, broadcasts `AssignJurisdiction` / `UpdateNeighbors`, and publishes `ArbiterCrashedEvent` to `controller.mesh.events` ([`ADR-0002`](../../decisions/0002-event-bus-redpanda.md)).
 
 ---
 
@@ -105,6 +107,6 @@ If the R-Tree query matches zero Arbiters due to an out-of-world coordinate, the
 If the Controller cluster loses quorum or becomes temporarily unreachable:
 
 1. Active Arbiters **freeze** their current `bounds` and `neighbors`; no splits, merges, or crash reassignments occur.
-2. Pure 60Hz simulation continues uninterrupted inside frozen cells; overloaded cells shed pressure smoothly through [Kinematic Dilation](../spatial-arbiter/kinematic-dilation.md).
+2. If unreachability reaches `ARBITER_SELF_FENCE_TICKS = 180` (`3s`) without a `ControllerCommand::HeartbeatAck`, the isolated Arbiter MUST enter `SelfFenced` (halting authoritative simulation, deltas, hard events, and handoffs, and rejecting ingress) until re-admitted or terminated — eliminating split-brain replacement.
 3. New `GlobalEventRequest` escalations fail closed with `ActionFailed` until connectivity returns.
 4. Control-plane SLA target: Recovery Time Objective (RTO) **< 10 seconds** (standard leader elections complete in 2–5 seconds).

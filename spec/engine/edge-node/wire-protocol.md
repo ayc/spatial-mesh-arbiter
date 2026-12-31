@@ -96,11 +96,12 @@ Edge validates every incoming `ClientEnvelope` in strict order:
 | `PayloadTooLarge` | `9` | Frame exceeds `MAX_CLIENT_WS_FRAME_BYTES`. |
 | `TopologyMismatch` | `10` | Proposal targeted an expired split/merge `topology_epoch` after forwarding drain expiry. |
 | `GameRuleRejected` | `11` | Game plugin rejected valid wire intent on gameplay rules (`ActionOutcome.rejection`). |
+| `TopologyChanged` | `12` | Pending split, merge, or handoff shadow aborted or node `SelfFenced`; retry against restored owner. |
 
 ---
 
 ## 6. Auth Lifecycle (`T2-04` Resolution)
 
 - Session bootstrap uses `ClientControlPayload::ClientHello(AuthRequest)` → `EdgeEnvelope::AuthResponse(AuthResult)`.
-- `AuthRequest.account_token` MUST be an **Ed25519-signed short-lived JWT/binary token** (`3600s` access TTL, carrying `sub: account_id`, `jti: uuid`, `iat`, `exp`, `key_id`). Edge Nodes verify signatures locally against cached Meta Ed25519 public JWKS/keys and check `session:revoked:{jti}` in Redis / pushed invalidations.
-- Mid-session expiry triggers `EdgeEnvelope::AuthRefreshRequired { expires_in_ms }` and expects `ClientControlPayload::AuthRefresh { refresh_token }`. Refresh tokens are single-use rotating opaque tokens (`SHA-256`-hashed in Postgres/Redis, `604800s` / 7-day token TTL, `30`-day max chain lifetime from login); presenting an already-consumed refresh token immediately revokes the token family and disconnects the session.
+- `AuthRequest.account_token` and `AuthResult.new_access_token` MUST be **Ed25519-signed short-lived opaque UTF-8 compact JWS (RFC 7515) bytes** (`3600s` access TTL, carrying `sub: account_id`, `jti: uuid`, `iat`, `exp`, `key_id`). Edge Nodes verify signatures locally against cached Meta Ed25519 public JWKS/keys and check `session:revoked:{jti}` in Redis / pushed invalidations.
+- Mid-session expiry triggers `EdgeEnvelope::AuthRefreshRequired { expires_in_ms }` and expects `ClientControlPayload::AuthRefresh { refresh_token }`, answered by `AuthResult { new_access_token, new_refresh_token, expires_in_secs, ... }` (all empty / `0` on failure). Refresh tokens are single-use rotating opaque UTF-8 tokens (`SHA-256`-hashed in Postgres/Redis, `604800s` / 7-day token TTL, `30`-day max chain lifetime from login); presenting an already-consumed refresh token immediately revokes the token family and disconnects the session.

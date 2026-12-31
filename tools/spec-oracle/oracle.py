@@ -25,6 +25,7 @@ import re
 import struct
 import sys
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -34,7 +35,9 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCHEMAS_DIR = REPO_ROOT / "spec" / "schemas"
 VECTORS_DIR = REPO_ROOT / "conformance" / "vectors"
 VERSION_FILE = REPO_ROOT / "spec" / "VERSION"
-WIRE_VERSION = int(yaml.safe_load(VERSION_FILE.read_text(encoding="utf-8"))["wire_protocol_version"])
+VERSION_DATA = yaml.safe_load(VERSION_FILE.read_text(encoding="utf-8"))
+SPEC_VERSION = str(VERSION_DATA["spec_version"])
+WIRE_VERSION = int(VERSION_DATA["wire_protocol_version"])
 
 I64_MIN = -(1 << 63)
 I64_MAX = (1 << 63) - 1
@@ -44,7 +47,12 @@ ONE = 1 << 32
 PI_Q32 = 13493037705
 HALF_PI_Q32 = 6746518852
 TWO_PI_Q32 = 26986075409
-ARPG_GAME_SCHEMA_VERSION = 2
+ARPG_GAME_SCHEMA_VERSION = int((VERSION_DATA.get("game_schema_versions") or {}).get("arpg", 2))
+SPLIT_CUTOVER_TIMEOUT_TICKS = 600
+PRE_PROMOTION_BUFFER_CAP = 1024
+ARBITER_SELF_FENCE_TICKS = 180
+CONTROLLER_REASSIGN_LEASE_TICKS = 240
+COMMIT_ACK_RETRY_TICKS = 180
 PREPARE_SHADOW_TTL_TICKS = 420
 RUDP_RETRANSMIT_TIMEOUT_TICKS = 180
 RUDP_RELIABLE_WINDOW = 32
@@ -53,6 +61,10 @@ RUDP_INITIAL_RTO_TICKS = 3
 RUDP_MAX_RTO_TICKS = 30
 MAX_EVENT_AGE_TICKS = 60
 MAX_FUTURE_SKEW_TICKS = 15
+EVENT_DEDUPE_CAPACITY = 8192
+EVENT_DEDUPE_TTL_TICKS = 3600
+MAX_RETAINED_DATA_EPOCHS = 4
+MAX_ATTACHED_ZONES_PER_HOST = 8
 FRAME_BUDGET_US = 16666
 SYNC_HEARTBEAT_INTERVAL_TICKS = 6  # 10 Hz canonical cadence (metronome.md §3)
 
@@ -251,12 +263,13 @@ class LedgerBucket:
         self.entries.clear()
         self.saturated_fail_closed = False
 
-    def try_insert(self, key: tuple[str, int]) -> str:
+    def try_insert(self, key: tuple[str, int], latch_on_overflow: bool = True) -> str:
         # Duplicate check ALWAYS precedes capacity/saturation rejection.
         if key in self.entries:
             return "Duplicate"
         if self.saturated_fail_closed or len(self.entries) >= self.capacity:
-            self.saturated_fail_closed = True
+            if latch_on_overflow:
+                self.saturated_fail_closed = True
             return "Overflow"
         self.entries.add(key)
         return "Inserted"
@@ -317,6 +330,7 @@ class IdempotencyLedger:
         bucket_tick: int,
         entries: list[tuple[str, int]],
         source_saturated: bool = False,
+        latch_on_overflow: bool = True,
     ) -> dict[str, Any]:
         # Bounded future-tick guard: stage into per-tick bounded deferred bucket (<=15 ticks, <=capacity each)
         if bucket_tick > current_tick:
@@ -326,7 +340,7 @@ class IdempotencyLedger:
             assert len(self.deferred_buckets) <= MAX_FUTURE_SKEW_TICKS
             imported = duplicates = overflows = 0
             for key in sorted(entries):
-                res = staged.try_insert(key)
+                res = staged.try_insert(key, latch_on_overflow=latch_on_overflow)
                 if res == "Inserted":
                     imported += 1
                 elif res == "Duplicate":
@@ -348,7 +362,7 @@ class IdempotencyLedger:
         bucket = self.buckets[bucket_tick % self.horizon]
         imported = duplicates = overflows = 0
         for key in sorted(entries):
-            res = bucket.try_insert(key)
+            res = bucket.try_insert(key, latch_on_overflow=latch_on_overflow)
             if res == "Inserted":
                 imported += 1
             elif res == "Duplicate":
@@ -373,31 +387,91 @@ class IdempotencyLedger:
         keys: list[tuple[str, int, int]],
         saturation_latch_expires_at_tick: int | None = None,
     ) -> dict[str, Any]:
-        """Import EntitySnapshot.recent_ledger_keys + isolated per-entity saturation latch (idempotency-ledger.md §4)."""
+        """Import EntitySnapshot.recent_ledger_keys + strictly isolated per-entity saturation latch (idempotency-ledger.md §4)."""
         by_tick: dict[int, list[tuple[str, int]]] = {}
-        max_valid_tick = current_tick
         for eid, tid, itick in keys:
-            if itick <= current_tick + MAX_FUTURE_SKEW_TICKS and (itick > current_tick or (current_tick - itick) < self.horizon):
-                if itick > max_valid_tick:
-                    max_valid_tick = itick
             by_tick.setdefault(itick, []).append((eid, tid))
         had_overflow = False
+        max_overflow_impact_tick: int | None = None
+        global_latch_after = False
         for itick in sorted(by_tick):
-            rep = self.merge_bucket_snapshot(current_tick, itick, by_tick[itick], source_saturated=False)
+            rep = self.merge_bucket_snapshot(
+                current_tick,
+                itick,
+                by_tick[itick],
+                source_saturated=False,
+                latch_on_overflow=False,
+            )
             if rep["overflows"] > 0:
                 had_overflow = True
+                if max_overflow_impact_tick is None or itick > max_overflow_impact_tick:
+                    max_overflow_impact_tick = itick
+            if rep["saturated"]:
+                global_latch_after = True
         latch_expiry: int | None = self.entity_saturation_latches.get(entity_id)
         if saturation_latch_expires_at_tick is not None and saturation_latch_expires_at_tick > current_tick:
             latch_expiry = max(latch_expiry or 0, saturation_latch_expires_at_tick)
-        if had_overflow:
-            latch_expiry = max(latch_expiry or 0, max_valid_tick + self.horizon)
+        if max_overflow_impact_tick is not None:
+            latch_expiry = max(latch_expiry or 0, max_overflow_impact_tick + self.horizon)
         if latch_expiry is not None:
             self.entity_saturation_latches[entity_id] = latch_expiry
         return {
             "entity_id": entity_id,
             "saturation_latch_expires_at_tick": latch_expiry,
             "had_overflow": had_overflow,
+            "max_overflow_impact_tick": max_overflow_impact_tick,
+            "global_latch": global_latch_after,
         }
+
+
+class EventDedupeRing:
+    """Dedicated bounded O(1) dedupe ring keyed strictly by event_id independent of arrival tick."""
+
+    def __init__(
+        self,
+        capacity: int = EVENT_DEDUPE_CAPACITY,
+        ttl_ticks: int = EVENT_DEDUPE_TTL_TICKS,
+    ) -> None:
+        self.capacity = capacity
+        self.ttl_ticks = ttl_ticks
+        self.entries: OrderedDict[str, int] = OrderedDict()
+
+    def evict_expired(self, current_tick: int) -> int:
+        evicted = 0
+        while self.entries:
+            oldest_id, recorded_tick = next(iter(self.entries.items()))
+            if current_tick >= recorded_tick + self.ttl_ticks:
+                self.entries.popitem(last=False)
+                evicted += 1
+            else:
+                break
+        return evicted
+
+    def try_record(self, current_tick: int, event_id: str) -> str:
+        self.evict_expired(current_tick)
+        if event_id in self.entries:
+            return "Duplicate"
+        if len(self.entries) >= self.capacity:
+            return "QueueFull"
+        self.entries[event_id] = current_tick
+        return "Inserted"
+
+
+def derive_callback_event_id(
+    domain_tag: bytes, entity_id: int, arbiter_id: int, current_tick: int, local_seq: int
+) -> str:
+    """Collision-free UUIDv5 derivation for engine-initiated callbacks without an external proposal UUID."""
+    origin_bytes = struct.pack("<Q", entity_id) + (b"\x00" * 8)
+    raw = (
+        b"SMA-EVT-V1"
+        + domain_tag
+        + origin_bytes
+        + struct.pack("<IQI", arbiter_id, current_tick, local_seq)
+    )
+    digest = bytearray(hashlib.sha256(raw).digest()[:16])
+    digest[6] = (digest[6] & 0x0F) | 0x50
+    digest[8] = (digest[8] & 0x3F) | 0x80
+    return str(uuid.UUID(bytes=bytes(digest)))
 
 
 def derive_event_id(
@@ -1065,11 +1139,46 @@ def build_rudp_datagram(
     return prefix + tag + payload, tag
 
 
+class RudpReceiveWindow:
+    """Bounded per-(sender_id, channel) receiver validation: strict monotonic ch=0, 64-bit bitmap ch=1."""
+
+    def __init__(self) -> None:
+        self.highest_unreliable_seq: dict[int, int] = {}
+        self.reliable_state: dict[int, tuple[int, int]] = {}  # sender_id -> (highest_seq, 64-bit mask)
+
+    def accept_unreliable(self, sender_id: int, seq: int) -> None:
+        if seq == 0:
+            raise WireDecodeError("MalformedFrame", "unreliable sequence must be >= 1")
+        highest = self.highest_unreliable_seq.get(sender_id, 0)
+        if seq <= highest:
+            raise WireDecodeError("ReplaySeq", f"stale unreliable seq {seq} <= {highest} on sender={sender_id}")
+        self.highest_unreliable_seq[sender_id] = seq
+
+    def accept_reliable(self, sender_id: int, seq: int) -> None:
+        if seq == 0:
+            raise WireDecodeError("MalformedFrame", "reliable data sequence must be >= 1")
+        highest, mask = self.reliable_state.get(sender_id, (0, 0))
+        if seq > highest:
+            shift = seq - highest
+            if shift >= 64:
+                mask = 1
+            else:
+                mask = ((mask << shift) | 1) & ((1 << 64) - 1)
+            self.reliable_state[sender_id] = (seq, mask)
+            return
+        delta = highest - seq
+        if delta >= 64:
+            raise WireDecodeError("ReplaySeq", f"too-old reliable seq {seq} (highest={highest}) on sender={sender_id}")
+        if (mask >> delta) & 1:
+            raise WireDecodeError("ReplaySeq", f"duplicate reliable seq {seq} on sender={sender_id}")
+        self.reliable_state[sender_id] = (highest, mask | (1 << delta))
+
+
 def verify_rudp_datagram(
     keys_by_epoch: dict[int, bytes],
     raw: bytes,
     valid_msg_types: set[int],
-    seen_seqs: set[tuple[int, int, int]] | None = None,
+    rcv_window: RudpReceiveWindow | None = None,
     expected_wire_version: int = WIRE_VERSION,
 ) -> tuple[dict[str, int], int, bytes]:
     """Authenticate and validate a 63-byte-header RUDP datagram + 8-byte ADR-0004 envelope."""
@@ -1089,11 +1198,6 @@ def verify_rudp_datagram(
     expected_tag = hmac.new(key, prefix + envelope, hashlib.sha256).digest()
     if not hmac.compare_digest(tag, expected_tag):
         raise WireDecodeError("BadHmac", "HMAC-SHA256 tag mismatch")
-    if seen_seqs is not None:
-        seq_key = (sender_id, channel, seq)
-        if seq_key in seen_seqs:
-            raise WireDecodeError("ReplaySeq", f"duplicate sequence {seq} on sender={sender_id} ch={channel}")
-        seen_seqs.add(seq_key)
     env_ver, msg_type, payload_len = struct.unpack("<HHI", envelope[:8])
     if env_ver != expected_wire_version:
         raise WireDecodeError("UnsupportedVersion", f"envelope wire_version {env_ver} != {expected_wire_version}")
@@ -1102,14 +1206,19 @@ def verify_rudp_datagram(
     payload = envelope[8:]
     if len(payload) != payload_len:
         raise WireDecodeError("MalformedFrame", f"payload_len {payload_len} != actual {len(payload)}")
-    # ADR-0006 §2.2: RUDP_ACK_ONLY (0) MUST use channel=1, seq>=1, and empty payload.
+    # ADR-0006 §2.2: RUDP_ACK_ONLY (0) is a non-windowed control frame: channel=1, seq=0, empty payload.
     if msg_type == 0:
         if channel != 1:
             raise WireDecodeError("MalformedFrame", f"RUDP_ACK_ONLY must use channel=1 (got {channel})")
-        if seq == 0:
-            raise WireDecodeError("MalformedFrame", "RUDP_ACK_ONLY sequence must be >= 1")
+        if seq != 0:
+            raise WireDecodeError("MalformedFrame", f"RUDP_ACK_ONLY must use seq=0 (got {seq})")
         if payload != b"":
             raise WireDecodeError("MalformedFrame", f"RUDP_ACK_ONLY must have empty payload (got {len(payload)} bytes)")
+    elif rcv_window is not None:
+        if channel == 0:
+            rcv_window.accept_unreliable(sender_id, seq)
+        else:
+            rcv_window.accept_reliable(sender_id, seq)
     header = {
         "wire_version": wire_version,
         "channel": channel,
@@ -1228,6 +1337,173 @@ def swept_circle_overlaps_point(
     return circle_overlaps_point(cx, cy, radius, px, py, tol)
 
 
+def _swept_substeps(p0x: int, p0y: int, p1x: int, p1y: int, min_dim: int) -> int:
+    dist = fx_hypot_floor(fx_sub_sat(p1x, p0x), fx_sub_sat(p1y, p0y))
+    half_min = max(fx_div_trunc_sat(min_dim, fx_from_i32(2)), fx_parse_decimal("0.5"))
+    raw_steps = fx_div_trunc_sat(dist, half_min)
+    whole = raw_steps >> 32
+    if raw_steps & (ONE - 1):
+        whole += 1
+    return min(max(whole, 1), 16)
+
+
+def validate_projectile_speed(speed_per_tick: int, min_dim: int) -> bool:
+    return min_dim > 0 and speed_per_tick <= fx_mul_floor_sat(fx_from_i32(16), min_dim)
+
+
+def swept_cone_overlaps_point(
+    p0x: int, p0y: int, p1x: int, p1y: int,
+    radius: int, angle_deg: int, dir_x: int, dir_y: int,
+    px: int, py: int, tol: int = 0,
+) -> bool:
+    steps = _swept_substeps(p0x, p0y, p1x, p1y, radius)
+    dx = fx_sub_sat(p1x, p0x)
+    dy = fx_sub_sat(p1y, p0y)
+    for i in range(steps + 1):
+        t = fx_div_trunc_sat(fx_from_i32(i), fx_from_i32(steps))
+        ox = fx_add_sat(p0x, fx_mul_floor_sat(dx, t))
+        oy = fx_add_sat(p0y, fx_mul_floor_sat(dy, t))
+        if cone_overlaps_point(ox, oy, radius, angle_deg, dir_x, dir_y, px, py, tol):
+            return True
+    return False
+
+
+def swept_box_overlaps_point(
+    p0x: int, p0y: int, p1x: int, p1y: int,
+    width: int, length: int, rotation_rad: int,
+    px: int, py: int, tol: int = 0,
+) -> bool:
+    min_dim = min(width, length)
+    steps = _swept_substeps(p0x, p0y, p1x, p1y, min_dim)
+    dx = fx_sub_sat(p1x, p0x)
+    dy = fx_sub_sat(p1y, p0y)
+    for i in range(steps + 1):
+        t = fx_div_trunc_sat(fx_from_i32(i), fx_from_i32(steps))
+        ox = fx_add_sat(p0x, fx_mul_floor_sat(dx, t))
+        oy = fx_add_sat(p0y, fx_mul_floor_sat(dy, t))
+        if rotated_box_overlaps_point(ox, oy, width, length, rotation_rad, px, py, tol):
+            return True
+    return False
+
+
+def simulate_projectile_tick(
+    *,
+    fuse_remaining_ticks: int,
+    ttl_ticks: int,
+    pierce_remaining: int,
+    detonate_on_impact: bool,
+    hit_entities: list[int],
+    direct_candidates_asc: list[int],
+    aoe_candidates_asc: list[int],
+    wall_hit: bool = False,
+) -> dict[str, Any]:
+    """Model projectiles.md §2.2-§2.3: fuse==0 means no fuse timer, 64-hit termination, direct+AoE dedupe."""
+    fuse_fired = False
+    next_fuse = fuse_remaining_ticks
+    if fuse_remaining_ticks > 0:
+        next_fuse = fuse_remaining_ticks - 1
+        if next_fuse == 0:
+            fuse_fired = True
+    next_ttl = max(0, ttl_ticks - 1)
+    armed = (fuse_remaining_ticks == 0) or fuse_fired
+    recorded = sorted(set(hit_entities))
+    direct_hits: list[int] = []
+    next_pierce = pierce_remaining
+    hit_cap_reached = False
+    if armed and not fuse_fired:
+        for vid in sorted(set(direct_candidates_asc)):
+            if vid in recorded:
+                continue
+            if len(recorded) >= 64:
+                hit_cap_reached = True
+                break
+            recorded.append(vid)
+            recorded.sort()
+            direct_hits.append(vid)
+            next_pierce = max(0, next_pierce - 1)
+            if len(recorded) >= 64:
+                hit_cap_reached = True
+                break
+            if next_pierce == 0:
+                break
+    wall_or_hit_triggered = wall_hit or bool(direct_hits) or hit_cap_reached
+    removed = fuse_fired or wall_hit or hit_cap_reached or (bool(direct_hits) and next_pierce == 0) or (next_ttl == 0)
+    aoe_hits: list[int] = []
+    if removed and (fuse_fired or (detonate_on_impact and wall_or_hit_triggered)):
+        excluded = set(recorded)
+        for vid in sorted(set(aoe_candidates_asc)):
+            if vid not in excluded:
+                aoe_hits.append(vid)
+    return {
+        "fuse_remaining_after": next_fuse,
+        "ttl_after": next_ttl,
+        "pierce_after": next_pierce,
+        "armed": armed,
+        "fuse_fired": fuse_fired,
+        "direct_hits": direct_hits,
+        "aoe_hits": aoe_hits,
+        "hit_entities_count": len(recorded),
+        "removed": removed,
+    }
+
+
+def tick_zone_step(
+    *,
+    attached_entity: int | None,
+    host_active: bool,
+    pulse_interval_ticks: int,
+    ticks_until_next_pulse: int,
+    fuse_remaining_ticks: int,
+    remaining_duration_ticks: int,
+) -> dict[str, Any]:
+    """Model projectiles.md §3.2 zone fuse, exact P-tick cadence, duration expiry, and host loss."""
+    if attached_entity is not None and not host_active:
+        return {
+            "status": "RemoveZone", "pulsed": False,
+            "fuse_remaining_after": fuse_remaining_ticks,
+            "ticks_until_next_pulse_after": ticks_until_next_pulse,
+            "remaining_duration_after": 0,
+        }
+    if remaining_duration_ticks == 0:
+        return {
+            "status": "RemoveZone", "pulsed": False,
+            "fuse_remaining_after": fuse_remaining_ticks,
+            "ticks_until_next_pulse_after": ticks_until_next_pulse,
+            "remaining_duration_after": 0,
+        }
+    rem = remaining_duration_ticks - 1
+    fuse = fuse_remaining_ticks
+    if fuse > 0:
+        fuse -= 1
+        if fuse > 0:
+            return {
+                "status": "RemoveZone" if rem == 0 else "KeepZone", "pulsed": False,
+                "fuse_remaining_after": fuse,
+                "ticks_until_next_pulse_after": ticks_until_next_pulse,
+                "remaining_duration_after": rem,
+            }
+    wait = ticks_until_next_pulse
+    if wait > 0:
+        wait -= 1
+        return {
+            "status": "RemoveZone" if rem == 0 else "KeepZone", "pulsed": False,
+            "fuse_remaining_after": fuse,
+            "ticks_until_next_pulse_after": wait,
+            "remaining_duration_after": rem,
+        }
+    next_wait = pulse_interval_ticks - 1 if pulse_interval_ticks > 0 else 0
+    return {
+        "status": "RemoveZone" if rem == 0 else "KeepZone", "pulsed": True,
+        "fuse_remaining_after": fuse,
+        "ticks_until_next_pulse_after": next_wait,
+        "remaining_duration_after": rem,
+    }
+
+
+def validate_attach_zone(existing_attached_count: int) -> str:
+    return "Accepted" if existing_attached_count < MAX_ATTACHED_ZONES_PER_HOST else "RejectedMaxAttachedZones"
+
+
 def homing_steer_step(
     vx: int, vy: int, px: int, py: int, tx: int, ty: int, max_turn_rate_rad_per_tick: int
 ) -> tuple[int, int]:
@@ -1259,8 +1535,10 @@ def simulate_handoff_lease(
     ack_arrival_tick: int | None,
     commit_arrival_tick: int | None,
     receiver_knows_handoff: bool = True,
+    receiver_alive: bool = True,
+    retry_recovery_tick: int | None = None,
 ) -> dict[str, Any]:
-    """Model entity-handoff.md §3 / projectile-handoff.md §3 (420-tick lease + 180-tick remaining-lease + CommitAck rollback)."""
+    """Model entity-handoff.md §3 / projectile-handoff.md §3 with terminal ADR-0005 receiver-crash disposition."""
     prepare_expiry_tick = commit_tick + PREPARE_SHADOW_TTL_TICKS
     if ack_arrival_tick is None:
         return {
@@ -1268,28 +1546,35 @@ def simulate_handoff_lease(
             "sender_action": "TimeoutNoAck",
             "commit_ack_accepted": None,
             "final_owner": "Sender",
+            "session_reconnect_required": False,
         }
     send_tick = max(commit_tick, ack_arrival_tick)
-    if send_tick + RUDP_RETRANSMIT_TIMEOUT_TICKS > prepare_expiry_tick:
+    if send_tick + COMMIT_ACK_RETRY_TICKS > prepare_expiry_tick:
         return {
             "prepare_expiry_tick": prepare_expiry_tick,
             "sender_action": "AbortInsufficientLease",
             "commit_ack_accepted": None,
             "final_owner": "Sender",
+            "session_reconnect_required": False,
         }
-    if commit_arrival_tick is None:
+    effective_arrival = commit_arrival_tick if commit_arrival_tick is not None else retry_recovery_tick
+    if effective_arrival is None:
+        if not receiver_alive:
+            return {
+                "prepare_expiry_tick": prepare_expiry_tick,
+                "sender_action": "DiscardedOnReceiverCrash",
+                "commit_ack_accepted": None,
+                "final_owner": "Discarded",
+                "session_reconnect_required": True,
+            }
+        raise ValueError("alive receiver without commit_arrival_tick must supply retry_recovery_tick for terminal disposition")
+    if (not receiver_knows_handoff) or (effective_arrival > prepare_expiry_tick):
         return {
             "prepare_expiry_tick": prepare_expiry_tick,
-            "sender_action": "CommitLostAwaitCrash",
-            "commit_ack_accepted": None,
-            "final_owner": "PendingCrashAdjudication",
-        }
-    if (not receiver_knows_handoff) or (commit_arrival_tick > prepare_expiry_tick):
-        return {
-            "prepare_expiry_tick": prepare_expiry_tick,
-            "sender_action": "UnfreezeResumeSender",
+            "sender_action": "RolledBackOnReject",
             "commit_ack_accepted": False,
             "final_owner": "Sender",
+            "session_reconnect_required": False,
         }
     return {
         "prepare_expiry_tick": prepare_expiry_tick,
@@ -1297,7 +1582,271 @@ def simulate_handoff_lease(
         "effective_commit_tick": send_tick,
         "commit_ack_accepted": True,
         "final_owner": "Receiver",
+        "session_reconnect_required": False,
     }
+
+
+class SplitMergeSimulator:
+    """Executable 2-Arbiter + single-decider Raft Controller model for Split, Merge, and lease self-fencing."""
+
+    @staticmethod
+    def run_split(
+        *,
+        snapshot_tick: int,
+        cutover_tick: int,
+        topology_epoch: int,
+        wal_parts_initial: list[dict[str, Any]],
+        delayed_final_wal_parts: list[dict[str, Any]],
+        wal_delay_ticks: int,
+        controller_decision_delay_ticks: int,
+        controller_decision: str,
+        buffered_proposal_count: int,
+        buffer_cap: int = PRE_PROMOTION_BUFFER_CAP,
+        cutover_timeout_ticks: int = SPLIT_CUTOVER_TIMEOUT_TICKS,
+    ) -> dict[str, Any]:
+        # Strictly assemble contiguous (tick, seq_in_tick) WAL parts; advance last_applied_tick only on is_tick_final=True
+        last_applied_tick = snapshot_tick
+        expected_tick = snapshot_tick + 1
+        expected_seq = 0
+        staged_parts: dict[tuple[int, int], dict[str, Any]] = {}
+
+        def _ingest(parts: list[dict[str, Any]]) -> None:
+            nonlocal last_applied_tick, expected_tick, expected_seq
+            for p in parts:
+                staged_parts[(p["tick"], p["seq_in_tick"])] = p
+            while (expected_tick, expected_seq) in staged_parts:
+                cur = staged_parts.pop((expected_tick, expected_seq))
+                if cur["is_tick_final"]:
+                    last_applied_tick = expected_tick
+                    expected_tick += 1
+                    expected_seq = 0
+                else:
+                    expected_seq += 1
+
+        _ingest(wal_parts_initial)
+        last_applied_before_final = last_applied_tick
+        parent_state = "CutoverFrozen"
+        child_state = "WaitingFinalWal"
+        parent_tokens_charged = False
+        buffered_accepted = min(buffered_proposal_count, buffer_cap)
+        buffered_rejected_queue_full = max(0, buffered_proposal_count - buffer_cap)
+        can_promote_before_final = (last_applied_tick == cutover_tick - 1)
+        dual_ownership_ticks = 0
+
+        # Advance tick-by-tick through delayed final WAL and delayed Controller decision
+        wal_ready_tick = cutover_tick + wal_delay_ticks
+        decision_tick = wal_ready_tick + controller_decision_delay_ticks
+        split_promoted_emitted_tick: int | None = None
+        parent_self_unfroze = False
+        child_simulated_early = False
+        final_tick = max(decision_tick, cutover_tick + cutover_timeout_ticks) if controller_decision == "timeout" else decision_tick
+        raft_outcome: str | None = None
+        compensating_epoch: int | None = None
+        buffered_replayed = 0
+        buffered_rejected_topology_changed = 0
+        final_owner = "CutoverFrozen"
+
+        for t in range(cutover_tick, final_tick + 1):
+            if t == wal_ready_tick and delayed_final_wal_parts:
+                _ingest(delayed_final_wal_parts)
+            if child_state == "WaitingFinalWal" and last_applied_tick == cutover_tick - 1:
+                child_state = "AwaitingCommitDecision"
+                split_promoted_emitted_tick = t
+            parent_owns_split = parent_state in {"Active", "ActiveRestored"}
+            child_owns_split = child_state == "ActiveOwner"
+            if parent_owns_split and child_owns_split:
+                dual_ownership_ticks += 1
+            if child_state == "ActiveOwner" and raft_outcome is None:
+                child_simulated_early = True
+            if parent_state == "ActiveRestored" and raft_outcome is None:
+                parent_self_unfroze = True
+            if raft_outcome is None:
+                elapsed_wait = t - cutover_tick
+                if controller_decision == "timeout" and elapsed_wait >= cutover_timeout_ticks:
+                    raft_outcome = "Aborted"
+                    compensating_epoch = topology_epoch + 1
+                    parent_state = "ActiveRestored"
+                    child_state = "DiscardedRecycled"
+                    buffered_rejected_topology_changed = buffered_accepted
+                    final_owner = "ParentArbiter"
+                    break
+                if controller_decision == "abort" and t == decision_tick:
+                    raft_outcome = "Aborted"
+                    compensating_epoch = topology_epoch + 1
+                    parent_state = "ActiveRestored"
+                    child_state = "DiscardedRecycled"
+                    buffered_rejected_topology_changed = buffered_accepted
+                    final_owner = "ParentArbiter"
+                    break
+                if controller_decision == "commit" and split_promoted_emitted_tick is not None and t == decision_tick:
+                    if elapsed_wait >= cutover_timeout_ticks:
+                        raft_outcome = "Aborted"
+                        compensating_epoch = topology_epoch + 1
+                        parent_state = "ActiveRestored"
+                        child_state = "DiscardedRecycled"
+                        buffered_rejected_topology_changed = buffered_accepted
+                        final_owner = "ParentArbiter"
+                    else:
+                        raft_outcome = "Committed"
+                        parent_state = "DrainingGhosts"
+                        child_state = "ActiveOwner"
+                        buffered_replayed = buffered_accepted
+                        final_owner = "ChildArbiter"
+                    break
+
+        return {
+            "snapshot_tick": snapshot_tick,
+            "cutover_tick": cutover_tick,
+            "topology_epoch": topology_epoch,
+            "wal_delay_ticks": wal_delay_ticks,
+            "controller_decision_delay_ticks": controller_decision_delay_ticks,
+            "controller_decision_input": controller_decision,
+            "last_applied_before_final_part": last_applied_before_final,
+            "can_promote_before_final": can_promote_before_final,
+            "last_applied_after_final_part": last_applied_tick,
+            "split_promoted_emitted_tick": split_promoted_emitted_tick,
+            "parent_self_unfroze": parent_self_unfroze,
+            "child_simulated_early": child_simulated_early,
+            "parent_tokens_charged_during_cutover_frozen": parent_tokens_charged,
+            "raft_outcome": raft_outcome,
+            "control_reply_to_both": "FinalizeSplit" if raft_outcome == "Committed" else "AbortSplit",
+            "compensating_epoch": compensating_epoch,
+            "buffered_accepted": buffered_accepted,
+            "buffered_rejected_queue_full": buffered_rejected_queue_full,
+            "buffered_replayed_no_double_charge": buffered_replayed,
+            "buffered_rejected_topology_changed": buffered_rejected_topology_changed,
+            "dual_ownership_ticks": dual_ownership_ticks,
+            "final_owner": final_owner,
+        }
+
+    @staticmethod
+    def run_merge(
+        *,
+        snapshot_tick: int,
+        cutover_tick: int,
+        topology_epoch: int,
+        absorbing_entities: list[dict[str, Any]],
+        retiring_entities: list[dict[str, Any]],
+        committed_handoff_seqs: dict[int, int],
+        attached_zones: list[dict[str, Any]],
+        static_zones: list[dict[str, Any]],
+        controller_decision: str = "commit",
+        buffered_proposal_count: int = 0,
+    ) -> dict[str, Any]:
+        # Map entity_id -> record for collision vs lawful handoff reconciliation
+        abs_by_id = {e["entity_id"]: e for e in absorbing_entities}
+        ret_by_id = {e["entity_id"]: e for e in retiring_entities}
+        overlap_ids = sorted(set(abs_by_id) & set(ret_by_id))
+        true_collisions: list[int] = []
+        reconciled_handoffs: dict[int, int] = {}
+        for eid in overlap_ids:
+            if eid in committed_handoff_seqs:
+                winner_seq = max(abs_by_id[eid]["handoff_seq"], ret_by_id[eid]["handoff_seq"])
+                reconciled_handoffs[eid] = winner_seq
+            else:
+                true_collisions.append(eid)
+        if true_collisions:
+            return {
+                "overlap_entity_ids": overlap_ids,
+                "true_collision_entity_ids": true_collisions,
+                "reconciled_handoffs": reconciled_handoffs,
+                "merge_ready_emitted": False,
+                "abort_emitted": True,
+                "raft_outcome": "Aborted",
+                "control_reply_to_both": "AbortMerge",
+                "compensating_epoch": topology_epoch + 1,
+                "buffered_rejected_topology_changed": buffered_proposal_count,
+                "final_retiring_owner": "RetiringArbiter",
+                "handoffs_paused_at_cutover": False,
+                "ghost_simultaneous_with_authoritative": False,
+                "single_owner_zone_pulse": True,
+                "promoted_entity_ids": [],
+                "transferred_attached_zone_ids": [],
+                "transferred_static_zone_ids": [],
+            }
+        # Pause retiring<->absorbing handoffs at cutover_tick; await single-decider Raft outcome
+        if controller_decision != "commit":
+            return {
+                "overlap_entity_ids": overlap_ids,
+                "true_collision_entity_ids": [],
+                "reconciled_handoffs": reconciled_handoffs,
+                "merge_ready_emitted": True,
+                "abort_emitted": True,
+                "raft_outcome": "Aborted",
+                "control_reply_to_both": "AbortMerge",
+                "compensating_epoch": topology_epoch + 1,
+                "buffered_rejected_topology_changed": buffered_proposal_count,
+                "final_retiring_owner": "RetiringArbiter",
+                "handoffs_paused_at_cutover": True,
+                "ghost_simultaneous_with_authoritative": False,
+                "single_owner_zone_pulse": True,
+                "promoted_entity_ids": [],
+                "transferred_attached_zone_ids": [],
+                "transferred_static_zone_ids": [],
+            }
+        merged_entities: dict[int, dict[str, Any]] = dict(abs_by_id)
+        ghosts: set[int] = set(ret_by_id.keys())
+        for eid, rec in sorted(ret_by_id.items()):
+            ghosts.discard(eid)  # Atomic Ghost -> Authoritative promotion in same tick
+            if eid in merged_entities:
+                if rec["handoff_seq"] > merged_entities[eid]["handoff_seq"]:
+                    merged_entities[eid] = rec
+            else:
+                merged_entities[eid] = rec
+        ghost_overlap = bool(ghosts & set(merged_entities.keys()))
+        attached_ids = sorted(z["zone_id"] for z in attached_zones if z["attached_entity"] in merged_entities)
+        static_ids = sorted(z["zone_id"] for z in static_zones if z["attached_entity"] is None)
+        return {
+            "overlap_entity_ids": overlap_ids,
+            "true_collision_entity_ids": [],
+            "reconciled_handoffs": reconciled_handoffs,
+            "merge_ready_emitted": True,
+            "abort_emitted": False,
+            "raft_outcome": "Committed",
+            "control_reply_to_both": "FinalizeMerge",
+            "compensating_epoch": None,
+            "buffered_rejected_topology_changed": 0,
+            "final_retiring_owner": "AbsorbingArbiter",
+            "handoffs_paused_at_cutover": True,
+            "ghost_simultaneous_with_authoritative": ghost_overlap,
+            "single_owner_zone_pulse": True,
+            "promoted_entity_ids": sorted(merged_entities.keys()),
+            "transferred_attached_zone_ids": attached_ids,
+            "transferred_static_zone_ids": static_ids,
+        }
+
+    @staticmethod
+    def run_heartbeat_lease_fence(
+        *,
+        last_ack_tick: int,
+        self_fence_ticks: int = ARBITER_SELF_FENCE_TICKS,
+        reassign_lease_ticks: int = CONTROLLER_REASSIGN_LEASE_TICKS,
+        observe_until_tick: int | None = None,
+    ) -> dict[str, Any]:
+        end_tick = observe_until_tick if observe_until_tick is not None else last_ack_tick + reassign_lease_ticks + 10
+        lease_expires_tick = last_ack_tick + self_fence_ticks
+        arbiter_fenced_at: int | None = None
+        controller_reassigned_at: int | None = None
+        dual_active_ticks = 0
+        for t in range(last_ack_tick, end_tick + 1):
+            arb_active = t < lease_expires_tick
+            if not arb_active and arbiter_fenced_at is None:
+                arbiter_fenced_at = t
+            ctrl_reassigned = (t - last_ack_tick) >= reassign_lease_ticks
+            if ctrl_reassigned and controller_reassigned_at is None:
+                controller_reassigned_at = t
+            if arb_active and ctrl_reassigned:
+                dual_active_ticks += 1
+        return {
+            "last_ack_tick": last_ack_tick,
+            "self_fence_ticks": self_fence_ticks,
+            "reassign_lease_ticks": reassign_lease_ticks,
+            "lease_expires_tick": lease_expires_tick,
+            "arbiter_self_fenced_at_tick": arbiter_fenced_at,
+            "controller_reassigned_at_tick": controller_reassigned_at,
+            "safety_margin_ticks": (controller_reassigned_at - arbiter_fenced_at) if (controller_reassigned_at is not None and arbiter_fenced_at is not None) else None,
+            "dual_active_ticks": dual_active_ticks,
+        }
 
 
 class RudpPeerWindow:
@@ -1314,6 +1863,20 @@ class RudpPeerWindow:
     def send_unreliable(self) -> int:
         self.unreliable_seq += 1
         return self.unreliable_seq
+
+    def send_ack_only(self, ack_seq: int, ack_bits: int) -> dict[str, Any]:
+        """Non-windowed ACK-only control frame (channel=1, seq=0, empty payload); succeeds even when window/queue full."""
+        return {
+            "status": "TransmittedControl",
+            "channel": 1,
+            "seq": 0,
+            "payload_len": 0,
+            "ack_seq": ack_seq,
+            "ack_bits": ack_bits,
+            "reliable_seq_unchanged": self.reliable_seq,
+            "in_flight": len(self.in_flight),
+            "queued": len(self.pending_queue),
+        }
 
     def send_reliable(self, current_tick: int) -> dict[str, Any]:
         next_seq = self.reliable_seq + 1
@@ -1736,12 +2299,12 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         keys=[("00000000-0000-4000-8000-0000000000aa", 55, 199)],
         saturation_latch_expires_at_tick=260,
     )
-    # Repeat boundary crossing without overflow must NOT extend the latch!
+    # Repeat boundary crossing at +30 ticks without overflow must NOT extend the latch (keeps 260, not 270 or 290)!
     sat_repeat = sat_ledger.import_entity_snapshot_keys(
-        current_tick=210,
+        current_tick=230,
         entity_id=55,
         keys=[],
-        saturation_latch_expires_at_tick=255,
+        saturation_latch_expires_at_tick=260,
     )
     assert sat_repeat["saturation_latch_expires_at_tick"] == 260
     sat_known = sat_ledger.try_record(200, 199, "00000000-0000-4000-8000-0000000000aa", 55)
@@ -1749,12 +2312,55 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     sat_unrelated_entity = sat_ledger.try_record(200, 199, "00000000-0000-4000-8000-0000000000bc", 56)
     assert sat_known == "Duplicate" and sat_unknown == "Overflow" and sat_unrelated_entity == "Inserted"
 
+    # Single-entity import overflow isolation (capacity=1, current_tick=100, 2 keys at impact_tick=50, 100, 101)
+    single_overflow_cases = []
+    for itick, expected_exp in ((50, 110), (100, 160), (101, 161)):
+        ov_ledger = IdempotencyLedger(horizon=60, bucket_capacity=1)
+        ov_keys = [
+            ("00000000-0000-4000-8000-000000000201", 55, itick),
+            ("00000000-0000-4000-8000-000000000202", 55, itick),
+        ]
+        ov_rep = ov_ledger.import_entity_snapshot_keys(
+            current_tick=100, entity_id=55, keys=ov_keys, saturation_latch_expires_at_tick=None
+        )
+        assert ov_rep["saturation_latch_expires_at_tick"] == expected_exp, (itick, ov_rep)
+        assert ov_rep["global_latch"] is False, (itick, ov_rep)
+        single_overflow_cases.append({
+            "horizon": 60,
+            "bucket_capacity": 1,
+            "current_tick": 100,
+            "entity_id": 55,
+            "impact_tick": itick,
+            "keys": [[k[0], k[1], k[2]] for k in ov_keys],
+            "expected": ov_rep,
+        })
+
+    # EventDedupeRing multi-tick replay (tick 100 -> 101 -> 105), TTL expiry (3700), and QueueFull fail-closed
+    ed_ring = EventDedupeRing(capacity=EVENT_DEDUPE_CAPACITY, ttl_ticks=EVENT_DEDUPE_TTL_TICKS)
+    ed_evt = "99999999-0000-4000-8000-000000000001"
+    ed_replay_steps = [
+        {"current_tick": t, "event_id": ed_evt, "expected": ed_ring.try_record(t, ed_evt)}
+        for t in (100, 101, 105, 3699, 3700)
+    ]
+    assert [s["expected"] for s in ed_replay_steps] == ["Inserted", "Duplicate", "Duplicate", "Duplicate", "Inserted"]
+
+    ed_small = EventDedupeRing(capacity=2, ttl_ticks=EVENT_DEDUPE_TTL_TICKS)
+    ed_cap_steps = [
+        {"current_tick": 100, "event_id": "99999999-0000-4000-8000-000000000011", "expected": ed_small.try_record(100, "99999999-0000-4000-8000-000000000011")},
+        {"current_tick": 101, "event_id": "99999999-0000-4000-8000-000000000012", "expected": ed_small.try_record(101, "99999999-0000-4000-8000-000000000012")},
+        {"current_tick": 105, "event_id": "99999999-0000-4000-8000-000000000013", "expected": ed_small.try_record(105, "99999999-0000-4000-8000-000000000013")},
+        {"current_tick": 105, "event_id": "99999999-0000-4000-8000-000000000011", "expected": ed_small.try_record(105, "99999999-0000-4000-8000-000000000011")},
+        {"current_tick": 3700, "event_id": "99999999-0000-4000-8000-000000000013", "expected": ed_small.try_record(3700, "99999999-0000-4000-8000-000000000013")},
+    ]
+    assert [s["expected"] for s in ed_cap_steps] == ["Inserted", "Inserted", "QueueFull", "Duplicate", "Inserted"]
+
     # Future saturated entity handoff isolation proof (import at tick 100 for future tick 101, advance to 101 & 161)
     fut_sat_ledger = IdempotencyLedger(horizon=60, bucket_capacity=3)
+    fut_sat_keys = [("00000000-0000-4000-8000-0000000000cc", 77, 101)]
     fut_sat_import = fut_sat_ledger.import_entity_snapshot_keys(
         current_tick=100,
         entity_id=77,
-        keys=[("00000000-0000-4000-8000-0000000000cc", 77, 101)],
+        keys=fut_sat_keys,
         saturation_latch_expires_at_tick=161,
     )
     fut_sat_ledger.on_tick_start(101)
@@ -1770,17 +2376,21 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         b"SPAWN", "88888888-9999-4aaa-8bbb-cccccccccccc", arbiter_id=1, current_tick=600, ordinal=0
     )
     derived_impact_id = derive_impact_id(actor_id=(1 << 63) | (1 << 32) | 5, impact_sequence=2, current_tick=607)
+    derived_cb_evt_a = derive_callback_event_id(b"TICK-ENT", entity_id=10, arbiter_id=1, current_tick=600, local_seq=0)
+    derived_cb_evt_b = derive_callback_event_id(b"TICK-ENT", entity_id=11, arbiter_id=1, current_tick=600, local_seq=0)
     assert uuid.UUID(derived_spawn_evt_id).version == 5
     assert uuid.UUID(derived_impact_id).version == 5
+    assert derived_cb_evt_a != derived_cb_evt_b
 
     # Bounded deferred future bucket cap proof (MEM-01: deferred bucket enforces capacity=3)
     def_cap_ledger = IdempotencyLedger(horizon=60, bucket_capacity=3)
+    def_cap_entries = [
+        (f"00000000-0000-4000-8000-00000000010{i}", 90 + i) for i in range(5)
+    ]
     def_cap_res = def_cap_ledger.merge_bucket_snapshot(
         current_tick=100,
         bucket_tick=104,
-        entries=[
-            (f"00000000-0000-4000-8000-00000000010{i}", 90 + i) for i in range(5)
-        ],
+        entries=def_cap_entries,
     )
     assert def_cap_res["imported"] == 3 and def_cap_res["overflows"] == 2 and def_cap_res["saturated"] is True
     assert len(def_cap_ledger.deferred_buckets[104].entries) == 3
@@ -1794,9 +2404,12 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "horizon": 60,
             "max_future_skew_ticks": MAX_FUTURE_SKEW_TICKS,
             "bucket_capacity": 3,
+            "event_dedupe_capacity": EVENT_DEDUPE_CAPACITY,
+            "event_dedupe_ttl_ticks": EVENT_DEDUPE_TTL_TICKS,
             "steps": steps,
             "merge_overflow_scenario_H_plus_T": {
                 "winner_initial_tick": 161,
+                "bucket_capacity": 3,
                 "winner_keys": [
                     ["00000000-0000-4000-8000-000000000011", 1],
                     ["00000000-0000-4000-8000-000000000012", 2],
@@ -1811,35 +2424,64 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "merge_preserves_source_saturation_latch": {
                 "current_tick": 170,
                 "bucket_tick": 170,
+                "bucket_capacity": 3,
+                "entries": [],
+                "source_saturated": True,
+                "unseen_key": ["00000000-0000-4000-8000-000000000070", 12],
                 "expected_merge_result": src_sat_merge,
                 "unseen_key_expected": src_sat_unseen,
             },
             "future_tick_merge_deferral": {
                 "import_at_tick": 100,
                 "bucket_tick": 103,
+                "bucket_capacity": 3,
                 "key": ["00000000-0000-4000-8000-000000000099", 77],
                 "expected_import_result": fut_merge_res,
                 "replay_after_on_tick_start_103_expected": fut_replay_at_103,
             },
             "entity_handoff_saturation_latch_expiry": {
+                "bucket_capacity": 3,
                 "current_tick": 200,
+                "repeat_crossing_tick": 230,
                 "entity_id": 55,
                 "unrelated_entity_id": 56,
+                "initial_keys": [["00000000-0000-4000-8000-0000000000aa", 55, 199]],
+                "source_latch_expiry": 260,
+                "repeat_source_latch_expiry": 260,
+                "known_key": ["00000000-0000-4000-8000-0000000000aa", 55],
+                "unknown_key": ["00000000-0000-4000-8000-0000000000bb", 55],
+                "unrelated_key": ["00000000-0000-4000-8000-0000000000bc", 56],
                 "expected_import_report": sat_import,
                 "repeat_crossing_report": sat_repeat,
                 "known_key_expected": sat_known,
                 "unknown_key_expected": sat_unknown,
                 "unrelated_entity_expected": sat_unrelated_entity,
             },
+            "single_entity_overflow_isolation_cases": single_overflow_cases,
+            "event_dedupe_ring_replay": {
+                "capacity": EVENT_DEDUPE_CAPACITY,
+                "ttl_ticks": EVENT_DEDUPE_TTL_TICKS,
+                "steps": ed_replay_steps,
+            },
+            "event_dedupe_ring_capacity_and_ttl": {
+                "capacity": 2,
+                "ttl_ticks": EVENT_DEDUPE_TTL_TICKS,
+                "steps": ed_cap_steps,
+            },
             "deterministic_id_derivation": {
                 "derived_spawn_event_id": derived_spawn_evt_id,
                 "derived_impact_id": derived_impact_id,
+                "derived_callback_event_id_entity_10": derived_cb_evt_a,
+                "derived_callback_event_id_entity_11": derived_cb_evt_b,
             },
             "future_saturated_entity_handoff_isolation": {
+                "bucket_capacity": 3,
                 "import_at_tick": 100,
                 "entity_id": 77,
                 "unrelated_entity_id": 88,
                 "future_impact_tick": 101,
+                "keys": [[k[0], k[1], k[2]] for k in fut_sat_keys],
+                "source_latch_expiry": 161,
                 "expected_import_report": fut_sat_import,
                 "retained_key_at_101_expected": fut_sat_retained,
                 "omitted_key_at_101_expected": fut_sat_omitted,
@@ -1849,6 +2491,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "bounded_deferred_bucket_cap": {
                 "import_at_tick": 100,
                 "bucket_tick": 104,
+                "entries": [[k[0], k[1]] for k in def_cap_entries],
                 "submitted_keys": 5,
                 "bucket_capacity": 3,
                 "expected_merge_result": def_cap_res,
@@ -1949,24 +2592,24 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         ack_bits=0x0000_000F,
         payload=ghost_envelope,
     )
-    # RUDP ReliableUnordered ACK-only frame (WireMessageType::RUDP_ACK_ONLY = 0, empty payload)
+    # RUDP non-windowed ACK-only control frame (WireMessageType::RUDP_ACK_ONLY = 0, channel=1, seq=0, empty payload)
     ack_only_msg_type = codec.const_value("WireMessageType", "RUDP_ACK_ONLY")
     ack_only_envelope = wrap_envelope(wire_version=WIRE_VERSION, msg_type=ack_only_msg_type, payload=b"")
     ack_only_datagram, ack_only_tag = build_rudp_datagram(
         key=test_key,
         wire_version=WIRE_VERSION,
-        channel=1,  # ReliableUnordered
+        channel=1,  # ReliableUnordered / CHANNEL_RELIABLE_CONTROL
         auth_epoch=3,
         sender_id=11,
-        seq=12,
+        seq=0,
         ack_seq=44,
         ack_bits=0x0000_0015,
         payload=ack_only_envelope,
     )
-    # Verify both valid RUDP datagrams pass authenticator
-    seen_seqs: set[tuple[int, int, int]] = set()
-    verify_rudp_datagram({2: test_key, 3: test_key}, rudp_datagram, valid_msg_types, seen_seqs)
-    verify_rudp_datagram({2: test_key, 3: test_key}, ack_only_datagram, valid_msg_types, seen_seqs)
+    # Verify both valid RUDP datagrams pass authenticator with bounded sliding receive window
+    rcv_window = RudpReceiveWindow()
+    verify_rudp_datagram({2: test_key, 3: test_key}, rudp_datagram, valid_msg_types, rcv_window)
+    verify_rudp_datagram({2: test_key, 3: test_key}, ack_only_datagram, valid_msg_types, rcv_window)
 
     # Malformed / auth-rejection RUDP datagram vectors
     bad_hmac_raw = rudp_datagram[:31] + bytes([rudp_datagram[31] ^ 0x01]) + rudp_datagram[32:]
@@ -1980,12 +2623,12 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     ack_wrong_ch_dgram, _ = build_rudp_datagram(
         key=test_key, wire_version=WIRE_VERSION, channel=0, auth_epoch=3, sender_id=11, seq=101, ack_seq=44, ack_bits=0, payload=ack_only_envelope
     )
-    ack_zero_seq_dgram, _ = build_rudp_datagram(
-        key=test_key, wire_version=WIRE_VERSION, channel=1, auth_epoch=3, sender_id=11, seq=0, ack_seq=44, ack_bits=0, payload=ack_only_envelope
+    ack_nonzero_seq_dgram, _ = build_rudp_datagram(
+        key=test_key, wire_version=WIRE_VERSION, channel=1, auth_epoch=3, sender_id=11, seq=12, ack_seq=44, ack_bits=0, payload=ack_only_envelope
     )
     ack_nonempty_env = wrap_envelope(wire_version=WIRE_VERSION, msg_type=ack_only_msg_type, payload=b"\x01")
     ack_nonempty_dgram, _ = build_rudp_datagram(
-        key=test_key, wire_version=WIRE_VERSION, channel=1, auth_epoch=3, sender_id=11, seq=14, ack_seq=44, ack_bits=0, payload=ack_nonempty_env
+        key=test_key, wire_version=WIRE_VERSION, channel=1, auth_epoch=3, sender_id=11, seq=0, ack_seq=44, ack_bits=0, payload=ack_nonempty_env
     )
     malformed_rudp_cases = [
         {"name": "rudp_bad_hmac_bit_flip", "hex": bad_hmac_raw.hex(), "expected_error": "BadHmac"},
@@ -1993,12 +2636,12 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         {"name": "rudp_unknown_wire_message_type", "hex": unknown_type_dgram.hex(), "expected_error": "UnknownMessageType"},
         {"name": "rudp_expired_auth_epoch", "hex": expired_epoch_dgram.hex(), "expected_error": "UnknownAuthEpoch"},
         {"name": "rudp_ack_only_wrong_channel", "hex": ack_wrong_ch_dgram.hex(), "expected_error": "MalformedFrame"},
-        {"name": "rudp_ack_only_zero_seq", "hex": ack_zero_seq_dgram.hex(), "expected_error": "MalformedFrame"},
+        {"name": "rudp_ack_only_nonzero_seq", "hex": ack_nonzero_seq_dgram.hex(), "expected_error": "MalformedFrame"},
         {"name": "rudp_ack_only_nonempty_payload", "hex": ack_nonempty_dgram.hex(), "expected_error": "MalformedFrame"},
     ]
     for rmc in malformed_rudp_cases:
         try:
-            verify_rudp_datagram({2: test_key, 3: test_key}, bytes.fromhex(rmc["hex"]), valid_msg_types, seen_seqs)
+            verify_rudp_datagram({2: test_key, 3: test_key}, bytes.fromhex(rmc["hex"]), valid_msg_types, rcv_window)
             raise AssertionError(f"verify_rudp_datagram failed to reject {rmc['name']}")
         except WireDecodeError as exc:
             assert exc.code == rmc["expected_error"], (rmc["name"], exc.code)
@@ -2070,7 +2713,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
                 "channel": 1,
                 "auth_epoch": 3,
                 "sender_id": 11,
-                "seq": 12,
+                "seq": 0,
                 "ack_seq": 44,
                 "ack_bits": 21,
                 "envelope_msg_type": ack_only_msg_type,
@@ -2194,6 +2837,64 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "max_turn_rate_rad_per_tick": rate, "expected_vx": nvx, "expected_vy": nvy,
         })
 
+    swept_cone_cases = [
+        {"p0x": 0, "p0y": 0, "p1x": fx_from_i32(10), "p1y": 0, "radius": fx_from_i32(3), "angle_degrees": fx_from_i32(60), "dir_x": ONE, "dir_y": 0, "px": fx_from_i32(7), "py": fx_parse_decimal("0.5"), "expected": swept_cone_overlaps_point(0, 0, fx_from_i32(10), 0, fx_from_i32(3), fx_from_i32(60), ONE, 0, fx_from_i32(7), fx_parse_decimal("0.5"))},
+        {"p0x": 0, "p0y": 0, "p1x": fx_from_i32(10), "p1y": 0, "radius": fx_from_i32(3), "angle_degrees": fx_from_i32(60), "dir_x": ONE, "dir_y": 0, "px": fx_from_i32(5), "py": fx_from_i32(5), "expected": swept_cone_overlaps_point(0, 0, fx_from_i32(10), 0, fx_from_i32(3), fx_from_i32(60), ONE, 0, fx_from_i32(5), fx_from_i32(5))},
+    ]
+    swept_box_cases = [
+        {"p0x": 0, "p0y": 0, "p1x": fx_from_i32(10), "p1y": 0, "width": fx_from_i32(2), "length": fx_from_i32(4), "rotation_rad": HALF_PI_Q32, "px": fx_from_i32(6), "py": fx_parse_decimal("0.8"), "expected": swept_box_overlaps_point(0, 0, fx_from_i32(10), 0, fx_from_i32(2), fx_from_i32(4), HALF_PI_Q32, fx_from_i32(6), fx_parse_decimal("0.8"))},
+        {"p0x": 0, "p0y": 0, "p1x": fx_from_i32(10), "p1y": 0, "width": fx_from_i32(2), "length": fx_from_i32(4), "rotation_rad": 0, "px": fx_from_i32(5), "py": fx_from_i32(5), "expected": swept_box_overlaps_point(0, 0, fx_from_i32(10), 0, fx_from_i32(2), fx_from_i32(4), 0, fx_from_i32(5), fx_from_i32(5))},
+    ]
+    projectile_speed_cap_cases = [
+        {"shape": "Box", "width": fx_from_i32(2), "length": fx_from_i32(6), "min_dim": fx_from_i32(2), "speed_per_tick": fx_from_i32(32), "expected_valid": validate_projectile_speed(fx_from_i32(32), fx_from_i32(2))},
+        {"shape": "Box", "width": fx_from_i32(2), "length": fx_from_i32(6), "min_dim": fx_from_i32(2), "speed_per_tick": fx_from_i32(33), "expected_valid": validate_projectile_speed(fx_from_i32(33), fx_from_i32(2))},
+        {"shape": "Cone", "radius": fx_parse_decimal("1.5"), "min_dim": fx_parse_decimal("1.5"), "speed_per_tick": fx_from_i32(24), "expected_valid": validate_projectile_speed(fx_from_i32(24), fx_parse_decimal("1.5"))},
+        {"shape": "Cone", "radius": fx_parse_decimal("1.5"), "min_dim": fx_parse_decimal("1.5"), "speed_per_tick": fx_from_i32(25), "expected_valid": validate_projectile_speed(fx_from_i32(25), fx_parse_decimal("1.5"))},
+    ]
+    projectile_tick_cases = [
+        {
+            "name": "zero_fuse_no_fuse_timer_direct_and_aoe_dedupe",
+            "input": {"fuse_remaining_ticks": 0, "ttl_ticks": 30, "pierce_remaining": 1, "detonate_on_impact": True, "hit_entities": [], "direct_candidates_asc": [10], "aoe_candidates_asc": [10, 20, 30], "wall_hit": False},
+            "expected": simulate_projectile_tick(fuse_remaining_ticks=0, ttl_ticks=30, pierce_remaining=1, detonate_on_impact=True, hit_entities=[], direct_candidates_asc=[10], aoe_candidates_asc=[10, 20, 30], wall_hit=False),
+        },
+        {
+            "name": "fuse_1_to_0_triggers_detonation_only",
+            "input": {"fuse_remaining_ticks": 1, "ttl_ticks": 30, "pierce_remaining": 2, "detonate_on_impact": False, "hit_entities": [], "direct_candidates_asc": [10], "aoe_candidates_asc": [10, 20], "wall_hit": False},
+            "expected": simulate_projectile_tick(fuse_remaining_ticks=1, ttl_ticks=30, pierce_remaining=2, detonate_on_impact=False, hit_entities=[], direct_candidates_asc=[10], aoe_candidates_asc=[10, 20], wall_hit=False),
+        },
+        {
+            "name": "hit_cap_64_terminates_immediately",
+            "input": {"fuse_remaining_ticks": 0, "ttl_ticks": 30, "pierce_remaining": 10, "detonate_on_impact": True, "hit_entities": list(range(1, 64)), "direct_candidates_asc": [100, 101], "aoe_candidates_asc": [100, 200], "wall_hit": False},
+            "expected": simulate_projectile_tick(fuse_remaining_ticks=0, ttl_ticks=30, pierce_remaining=10, detonate_on_impact=True, hit_entities=list(range(1, 64)), direct_candidates_asc=[100, 101], aoe_candidates_asc=[100, 200], wall_hit=False),
+        },
+    ]
+    zone_tick_cases = [
+        {
+            "name": "fuse_counts_down_without_pulsing",
+            "input": {"attached_entity": None, "host_active": True, "pulse_interval_ticks": 10, "ticks_until_next_pulse": 0, "fuse_remaining_ticks": 2, "remaining_duration_ticks": 20},
+            "expected": tick_zone_step(attached_entity=None, host_active=True, pulse_interval_ticks=10, ticks_until_next_pulse=0, fuse_remaining_ticks=2, remaining_duration_ticks=20),
+        },
+        {
+            "name": "fuse_hits_zero_and_pulses_with_exact_p_reset",
+            "input": {"attached_entity": None, "host_active": True, "pulse_interval_ticks": 10, "ticks_until_next_pulse": 0, "fuse_remaining_ticks": 1, "remaining_duration_ticks": 20},
+            "expected": tick_zone_step(attached_entity=None, host_active=True, pulse_interval_ticks=10, ticks_until_next_pulse=0, fuse_remaining_ticks=1, remaining_duration_ticks=20),
+        },
+        {
+            "name": "duration_expiry_removes_zone",
+            "input": {"attached_entity": None, "host_active": True, "pulse_interval_ticks": 10, "ticks_until_next_pulse": 5, "fuse_remaining_ticks": 0, "remaining_duration_ticks": 1},
+            "expected": tick_zone_step(attached_entity=None, host_active=True, pulse_interval_ticks=10, ticks_until_next_pulse=5, fuse_remaining_ticks=0, remaining_duration_ticks=1),
+        },
+        {
+            "name": "attached_host_missing_removes_zone",
+            "input": {"attached_entity": 10, "host_active": False, "pulse_interval_ticks": 10, "ticks_until_next_pulse": 0, "fuse_remaining_ticks": 0, "remaining_duration_ticks": 20},
+            "expected": tick_zone_step(attached_entity=10, host_active=False, pulse_interval_ticks=10, ticks_until_next_pulse=0, fuse_remaining_ticks=0, remaining_duration_ticks=20),
+        },
+    ]
+    attached_zone_cap_cases = [
+        {"existing_attached_count": 7, "expected": validate_attach_zone(7)},
+        {"existing_attached_count": 8, "expected": validate_attach_zone(8)},
+    ]
+
     emit(
         "collision_geometry.json",
         {
@@ -2206,6 +2907,13 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "segment_aabb_los_cases": los_cases,
             "soft_separation_cases": sep_push_cases,
             "swept_circle_point_cases": swept_cases,
+            "swept_cone_point_cases": swept_cone_cases,
+            "swept_box_point_cases": swept_box_cases,
+            "projectile_speed_cap_cases": projectile_speed_cap_cases,
+            "projectile_tick_cases": projectile_tick_cases,
+            "zone_tick_cases": zone_tick_cases,
+            "max_attached_zones_per_host": MAX_ATTACHED_ZONES_PER_HOST,
+            "attached_zone_cap_cases": attached_zone_cap_cases,
             "homing_steer_cases": homing_cases,
         },
     )
@@ -2400,6 +3108,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "last_acked_client_seq": 42,
         "handoff_seq": 2,
         "logout_fuse_ticks": None,
+        "pinned_data_epoch": 2,
     }
     sample_core_2 = dict(
         sample_core,
@@ -2475,7 +3184,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "handoff_tick": 605,
         "data_epoch": 2,
         "recent_ledger_keys": [
-            {"event_id": "11111111-2222-4333-8444-555555555555", "target_id": 10, "impact_tick": 604}
+            {"event_id": "11111111-2222-4333-8444-555555555555", "target_id": 10, "impact_tick": 604, "outcome_code": 0}
         ],
         "saturation_latch_expires_at_tick": 668,
     }
@@ -2521,7 +3230,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "payload": client_move_hex,  # Actual canonical 40-byte ClientMovementInput!
     }
     all_client_control_payloads = [
-        {"variant": "ClientHello", "auth": {"account_token": "tok_abc123", "client_build": "0.1.0-alpha.4", "protocol_version": WIRE_VERSION, "resume_session_id": None}},
+        {"variant": "ClientHello", "auth": {"account_token": "tok_abc123", "client_build": SPEC_VERSION, "protocol_version": WIRE_VERSION, "resume_session_id": None}},
         {"variant": "AuthRefresh", "refresh_token": "ref_xyz789"},
         {"variant": "Ping", "client_time_us": 1700000000100000, "seq": 7},
         {"variant": "Telemetry", "report": {"client_seq": 42, "rtt_ms": 28, "jitter_ms": 4, "fps": 60, "packet_loss_permille": 5, "platform_tag": "macos-arm64"}},
@@ -2556,6 +3265,23 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "hard_events": [],
         "downstream_notifications": [],
         "global_event_requests": [],
+        "spawn_entities": [
+            {
+                "entity_id": 30,
+                "archetype_id": 7,
+                "pos": {"x": fx_from_i32(5), "y": fx_from_i32(6)},
+                "vel": {"x": 0, "y": 0},
+                "radius": fx_parse_decimal("0.5"),
+                "ext_payload": "0200cafe",
+            }
+        ],
+        "meta_requests": [
+            {
+                "correlation_id": "99999999-aaaa-4bbb-8ccc-dddddddddddd",
+                "command_type": 1,
+                "payload": "0200beef",
+            }
+        ],
     }
     outcome_rejected_val = {
         "rejection": {"reason_code": 11, "detail": "pulse_on_cooldown"},
@@ -2566,6 +3292,8 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "hard_events": [],
         "downstream_notifications": [],
         "global_event_requests": [],
+        "spawn_entities": [],
+        "meta_requests": [],
     }
     # Cover ALL 8 DownstreamPayload variants!
     all_downstream_payloads = [
@@ -2587,6 +3315,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "variant": "TopologyUpdate",
             "target_entity_id": 10,
             "topology_epoch": 5,
+            "handoff_seq": 2,
             "data_epoch": 2,
             "bounds": sample_bounds,
             "dilation_factor": fx_parse_decimal("0.8"),
@@ -2622,6 +3351,9 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
                 "data_epoch": 2,
                 "server_tick": 600,
                 "heartbeat_interval_ms": 5000,
+                "new_access_token": "eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJhY2MifQ.sig",
+                "new_refresh_token": "rt_v1_0123456789abcdef",
+                "expires_in_secs": 3600,
             },
         },
         {"variant": "AuthRefreshRequired", "expires_in_ms": 30000},
@@ -2704,8 +3436,13 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         {"variant": "CommitMerge", "merge_id": "10000000-0000-4000-8000-000000000002", "topology_epoch": 6, "cutover_tick": 630},
         {"variant": "FinalizeMerge", "merge_id": "10000000-0000-4000-8000-000000000002", "topology_epoch": 6},
         {"variant": "EdgeNodeDead", "event_id": "10000000-0000-4000-8000-000000000015", "edge_node_id": 3, "affected_entities": [10, 20]},
+        {"variant": "AbortSplit", "split_id": "10000000-0000-4000-8000-000000000001", "compensating_epoch": 6, "reason": 1},
+        {"variant": "AbortMerge", "merge_id": "10000000-0000-4000-8000-000000000002", "compensating_epoch": 7, "reason": 1},
+        {"variant": "HandoffStatusResponse", "handoff_id": "44444444-5555-4666-8777-888888888888", "handoff_seq": 1, "peer_arbiter_id": 2, "status": "ReceiverDead"},
+        {"variant": "DataEpochManifestResponse", "epoch": 2, "manifest": {"new_epoch": 2, "asset_uri": "https://cdn.example.invalid/epochs/v2.bin", "sha256": "cc" * 32}},
+        {"variant": "HeartbeatAck", "acked_arbiter_tick": 608, "controller_tick": 609},
     ]
-    # Cover ALL 8 ArbiterControlMessage variants & ALL 2 EdgeControlMessage variants!
+    # Cover ALL 11 ArbiterControlMessage variants & ALL 2 EdgeControlMessage variants!
     all_arbiter_ctrl_msgs = [
         {"variant": "RegisterArbiter", "arbiter_id": 2, "udp_endpoint": "10.0.0.2:7000", "tcp_endpoint": "10.0.0.2:7001", "data_epoch": 2},
         {"variant": "Heartbeat", "heartbeat": sample_arbiter_hb},
@@ -2714,7 +3451,10 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         {"variant": "GlobalEventRequest", "request": sample_global_event_req},
         {"variant": "SplitPromoted", "split_id": "10000000-0000-4000-8000-000000000001", "topology_epoch": 5},
         {"variant": "MergePromoted", "merge_id": "10000000-0000-4000-8000-000000000002", "topology_epoch": 6},
-        {"variant": "UpdateSessionOwner", "entity_id": 10, "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc", "new_arbiter_id": 2, "topology_epoch": 5},
+        {"variant": "UpdateSessionOwner", "entity_id": 10, "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc", "new_arbiter_id": 2, "topology_epoch": 5, "handoff_seq": 2},
+        {"variant": "HandoffStatusQuery", "handoff_id": "44444444-5555-4666-8777-888888888888", "handoff_seq": 1, "peer_arbiter_id": 2},
+        {"variant": "FetchDataEpochManifest", "epoch": 2},
+        {"variant": "DataEpochLoadFailed", "epoch": 3, "reason": 2},
     ]
     all_edge_ctrl_msgs = [
         {"variant": "ClaimSessionRoute", "entity_id": 10, "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc", "edge_node_id": 4, "edge_udp_endpoint": "10.0.1.4:7100", "topology_epoch": 5},
@@ -2722,7 +3462,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     ]
     ledger_bucket_val = {
         "tick_bucket": 605,
-        "entries": [{"event_id": "33333333-4444-4555-8666-777777777777", "target_id": 20}],
+        "entries": [{"event_id": "33333333-4444-4555-8666-777777777777", "target_id": 20, "outcome_code": 0}],
         "saturated_fail_closed": False,
     }
     split_snapshot_val = {
@@ -2755,7 +3495,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "zone_updates": [sample_zone_actor],
         "removed_zones": [],
         "pending_global_events": [],
-        "ledger_entries": [{"event_id": "33333333-4444-4555-8666-777777777777", "target_id": 10, "impact_tick": 608}],
+        "ledger_entries": [{"event_id": "33333333-4444-4555-8666-777777777777", "target_id": 10, "impact_tick": 608, "outcome_code": 0}],
         "saturated_ledger_ticks": [],
         "entity_saturation_latches": [sample_sat_latch],
     }
@@ -3025,7 +3765,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         + codec.encode_type("EntityRecord", {"core": sample_core_2, "game_ext": "0100ccdd"})
         + codec.encode_type("EntityId", 10)
         + codec.encode_type("EntityRecord", {"core": sample_core, "game_ext": "0100aabb"})
-        + struct.pack("<IIIIII", 0, 0, 0, 0, 0, 0)
+        + struct.pack("<IIIIIIII", 0, 0, 0, 0, 0, 0, 0, 0)
     )
     duplicate_key_outcome_bytes = (
         b"\x00"  # rejection = None
@@ -3034,7 +3774,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         + codec.encode_type("EntityRecord", {"core": sample_core, "game_ext": "0100aabb"})
         + codec.encode_type("EntityId", 10)
         + codec.encode_type("EntityRecord", {"core": sample_core, "game_ext": "0100ccdd"})
-        + struct.pack("<IIIIII", 0, 0, 0, 0, 0, 0)
+        + struct.pack("<IIIIIIII", 0, 0, 0, 0, 0, 0, 0, 0)
     )
     invalid_utf8_failed = (
         struct.pack("<B", 3)
@@ -3498,19 +4238,27 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         },
     )
 
-    # M. protocol_handoff.json (lease safety + AbortInsufficientLease + live-receiver CommitAck { accepted: false })
+    # M. protocol_handoff.json (lease safety + AbortInsufficientLease + terminal ADR-0005 receiver-crash disposition)
     handoff_cases = [
-        {"name": "timely_ack_commit_promoted", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": 608, "receiver_knows_handoff": True},
-        {"name": "boundary_exact_lease_commits", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 847, "commit_arrival_tick": 848, "receiver_knows_handoff": True},
-        {"name": "late_ack_aborts_insufficient_lease", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 848, "commit_arrival_tick": None, "receiver_knows_handoff": True},
-        {"name": "expired_shadow_live_receiver_rollback", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 847, "commit_arrival_tick": 1028, "receiver_knows_handoff": True},
-        {"name": "unknown_handoff_live_receiver_rollback", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": 610, "receiver_knows_handoff": False},
-        {"name": "timeout_no_ack", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": None, "commit_arrival_tick": None, "receiver_knows_handoff": True},
-        {"name": "commit_lost_awaits_crash_adjudication", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": None, "receiver_knows_handoff": True},
+        {"name": "timely_ack_commit_promoted", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": 608, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None},
+        {"name": "boundary_exact_lease_commits", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 847, "commit_arrival_tick": 848, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None},
+        {"name": "late_ack_aborts_insufficient_lease", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 848, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None},
+        {"name": "expired_shadow_live_receiver_rollback", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 847, "commit_arrival_tick": 1028, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None},
+        {"name": "unknown_handoff_live_receiver_rollback", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": 610, "receiver_knows_handoff": False, "receiver_alive": True, "retry_recovery_tick": None},
+        {"name": "timeout_no_ack", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": None, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None},
+        {"name": "commit_lost_receiver_dead_discarded", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": False, "retry_recovery_tick": None},
+        {"name": "commit_lost_receiver_alive_recovers_before_expiry", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": 800},
+        {"name": "commit_lost_receiver_alive_recovers_after_expiry", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": 1050},
     ]
     for hc in handoff_cases:
         hc["expected"] = simulate_handoff_lease(
-            hc["source_tick"], hc["commit_tick"], hc["ack_arrival_tick"], hc["commit_arrival_tick"], hc["receiver_knows_handoff"]
+            hc["source_tick"],
+            hc["commit_tick"],
+            hc["ack_arrival_tick"],
+            hc["commit_arrival_tick"],
+            hc["receiver_knows_handoff"],
+            hc["receiver_alive"],
+            hc["retry_recovery_tick"],
         )
     emit(
         "protocol_handoff.json",
@@ -3519,68 +4267,175 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "profile": "arbiter",
             "generated_by": "tools/spec-oracle/oracle.py",
             "prepare_shadow_ttl_ticks": PREPARE_SHADOW_TTL_TICKS,
+            "commit_ack_retry_ticks": COMMIT_ACK_RETRY_TICKS,
             "rudp_retransmit_timeout_ticks": RUDP_RETRANSMIT_TIMEOUT_TICKS,
             "cases": handoff_cases,
         },
     )
 
-    # N. protocol_split_merge.json (multi-part WAL cutover barrier, CutoverFrozen rollback, pre-cutover Merge collision, Zones)
+    # N. protocol_split_merge.json (100% computed by executable SplitMergeSimulator — zero fake literal outputs!)
+    split_delayed_commit = SplitMergeSimulator.run_split(
+        snapshot_tick=100,
+        cutover_tick=103,
+        topology_epoch=5,
+        wal_parts_initial=[
+            {"tick": 101, "seq_in_tick": 0, "is_tick_final": True},
+            {"tick": 102, "seq_in_tick": 0, "is_tick_final": False},
+        ],
+        delayed_final_wal_parts=[
+            {"tick": 102, "seq_in_tick": 1, "is_tick_final": True},
+        ],
+        wal_delay_ticks=58,
+        controller_decision_delay_ticks=120,
+        controller_decision="commit",
+        buffered_proposal_count=2,
+    )
+    split_timeout_abort = SplitMergeSimulator.run_split(
+        snapshot_tick=100,
+        cutover_tick=103,
+        topology_epoch=5,
+        wal_parts_initial=[{"tick": 101, "seq_in_tick": 0, "is_tick_final": True}],
+        delayed_final_wal_parts=[],
+        wal_delay_ticks=0,
+        controller_decision_delay_ticks=0,
+        controller_decision="timeout",
+        buffered_proposal_count=5,
+    )
+    split_buffer_overflow = SplitMergeSimulator.run_split(
+        snapshot_tick=100,
+        cutover_tick=103,
+        topology_epoch=5,
+        wal_parts_initial=[{"tick": 101, "seq_in_tick": 0, "is_tick_final": True}],
+        delayed_final_wal_parts=[{"tick": 102, "seq_in_tick": 0, "is_tick_final": True}],
+        wal_delay_ticks=2,
+        controller_decision_delay_ticks=1,
+        controller_decision="commit",
+        buffered_proposal_count=1026,
+    )
+    merge_true_collision = SplitMergeSimulator.run_merge(
+        snapshot_tick=200,
+        cutover_tick=202,
+        topology_epoch=6,
+        absorbing_entities=[{"entity_id": 10, "handoff_seq": 1}, {"entity_id": 42, "handoff_seq": 3}],
+        retiring_entities=[{"entity_id": 42, "handoff_seq": 3}, {"entity_id": 99, "handoff_seq": 1}],
+        committed_handoff_seqs={},
+        attached_zones=[],
+        static_zones=[],
+        controller_decision="commit",
+        buffered_proposal_count=3,
+    )
+    merge_lawful_crossing = SplitMergeSimulator.run_merge(
+        snapshot_tick=200,
+        cutover_tick=202,
+        topology_epoch=6,
+        absorbing_entities=[{"entity_id": 10, "handoff_seq": 1}, {"entity_id": 42, "handoff_seq": 4}],
+        retiring_entities=[{"entity_id": 42, "handoff_seq": 5}, {"entity_id": 55, "handoff_seq": 2}],
+        committed_handoff_seqs={42: 5},
+        attached_zones=[{"zone_id": (1 << 63) | (2 << 32) | 1, "attached_entity": 55}],
+        static_zones=[{"zone_id": (1 << 63) | (2 << 32) | 2, "attached_entity": None}],
+        controller_decision="commit",
+        buffered_proposal_count=0,
+    )
+    lease_fence_proof = SplitMergeSimulator.run_heartbeat_lease_fence(last_ack_tick=1000)
     emit(
         "protocol_split_merge.json",
         {
             "schema_version": 1,
             "profile": "arbiter",
             "generated_by": "tools/spec-oracle/oracle.py",
+            "split_cutover_timeout_ticks": SPLIT_CUTOVER_TIMEOUT_TICKS,
+            "pre_promotion_buffer_cap": PRE_PROMOTION_BUFFER_CAP,
+            "arbiter_self_fence_ticks": ARBITER_SELF_FENCE_TICKS,
+            "controller_reassign_lease_ticks": CONTROLLER_REASSIGN_LEASE_TICKS,
             "split_multipart_wal_cutover_barrier": {
-                "snapshot_tick": 100,
-                "cutover_tick": 103,
-                "wal_parts": [
-                    {"tick": 101, "seq_in_tick": 0, "is_tick_final": True},
-                    {"tick": 102, "seq_in_tick": 0, "is_tick_final": False},
-                ],
-                "expected_last_applied_before_final_part": 101,
-                "expected_can_promote_at_tick_103_before_final": False,
-                "expected_parent_state_at_tick_103": "CutoverFrozen",
-                "pre_promotion_buffered_proposals": 2,
-                "parent_tokens_charged_during_cutover_frozen": False,
-                "final_wal_part": {"tick": 102, "seq_in_tick": 1, "is_tick_final": True},
-                "expected_last_applied_after_final_part": 102,
-                "expected_can_promote_after_final_part": True,
-                "expected_child_promotion_msg": "SplitPromoted",
-                "expected_buffered_proposals_replayed_no_double_charge": 2,
+                "input": {
+                    "snapshot_tick": 100,
+                    "cutover_tick": 103,
+                    "topology_epoch": 5,
+                    "wal_parts_initial": [
+                        {"tick": 101, "seq_in_tick": 0, "is_tick_final": True},
+                        {"tick": 102, "seq_in_tick": 0, "is_tick_final": False},
+                    ],
+                    "delayed_final_wal_parts": [
+                        {"tick": 102, "seq_in_tick": 1, "is_tick_final": True},
+                    ],
+                    "wal_delay_ticks": 58,
+                    "controller_decision_delay_ticks": 120,
+                    "controller_decision": "commit",
+                    "buffered_proposal_count": 2,
+                },
+                "expected": split_delayed_commit,
             },
-            "split_abort_unfreezes_parent": {
-                "cutover_tick": 103,
-                "parent_initial_state": "CutoverFrozen",
-                "trigger": "AbortOrPromotionTimeout",
-                "timeout_ticks": MAX_EVENT_AGE_TICKS,
-                "expected_parent_action": "UnfreezeRollbackToCutoverMinusOne",
-                "expected_final_owner": "ParentArbiter",
-                "expected_entity_loss_or_duplication": False,
+            "split_timeout_compensating_abort": {
+                "input": {
+                    "snapshot_tick": 100,
+                    "cutover_tick": 103,
+                    "topology_epoch": 5,
+                    "wal_parts_initial": [{"tick": 101, "seq_in_tick": 0, "is_tick_final": True}],
+                    "delayed_final_wal_parts": [],
+                    "wal_delay_ticks": 0,
+                    "controller_decision_delay_ticks": 0,
+                    "controller_decision": "timeout",
+                    "buffered_proposal_count": 5,
+                },
+                "expected": split_timeout_abort,
+            },
+            "split_pre_promotion_buffer_overflow": {
+                "input": {
+                    "snapshot_tick": 100,
+                    "cutover_tick": 103,
+                    "topology_epoch": 5,
+                    "wal_parts_initial": [{"tick": 101, "seq_in_tick": 0, "is_tick_final": True}],
+                    "delayed_final_wal_parts": [{"tick": 102, "seq_in_tick": 0, "is_tick_final": True}],
+                    "wal_delay_ticks": 2,
+                    "controller_decision_delay_ticks": 1,
+                    "controller_decision": "commit",
+                    "buffered_proposal_count": 1026,
+                },
+                "expected": split_buffer_overflow,
             },
             "merge_pre_cutover_collision_aborts_before_ready": {
-                "absorbing_live_entity_ids": [10, 42],
-                "retiring_snapshot_entity_ids": [42, 99],
-                "expected_collision_entity_ids": [42],
-                "expected_merge_ready_emitted": False,
-                "expected_abort_emitted": True,
-                "expected_final_retiring_owner": "RetiringArbiter",
+                "input": {
+                    "snapshot_tick": 200,
+                    "cutover_tick": 202,
+                    "topology_epoch": 6,
+                    "absorbing_entities": [{"entity_id": 10, "handoff_seq": 1}, {"entity_id": 42, "handoff_seq": 3}],
+                    "retiring_entities": [{"entity_id": 42, "handoff_seq": 3}, {"entity_id": 99, "handoff_seq": 1}],
+                    "committed_handoff_seqs": {},
+                    "attached_zones": [],
+                    "static_zones": [],
+                    "controller_decision": "commit",
+                    "buffered_proposal_count": 3,
+                },
+                "expected": merge_true_collision,
             },
-            "merge_clean_cutover_and_zone_transfer": {
-                "snapshot_tick": 200,
-                "cutover_tick": 202,
-                "absorbing_live_entity_ids": [10, 11],
-                "retiring_entities": [{"entity_id": 55, "edge_udp_endpoint": "10.0.1.3:7100"}],
-                "attached_zones": [{"zone_id": (1 << 63) | (2 << 32) | 1, "attached_entity": 55}],
-                "static_zones": [{"zone_id": (1 << 63) | (2 << 32) | 2, "attached_entity": None, "position_in_retiring_bounds": True}],
-                "expected_ghost_simultaneous_with_authoritative": False,
-                "expected_single_owner_zone_pulse": True,
-                "expected_promotion_msg": "MergePromoted",
+            "merge_lawful_handoff_crossing_and_zone_transfer": {
+                "input": {
+                    "snapshot_tick": 200,
+                    "cutover_tick": 202,
+                    "topology_epoch": 6,
+                    "absorbing_entities": [{"entity_id": 10, "handoff_seq": 1}, {"entity_id": 42, "handoff_seq": 4}],
+                    "retiring_entities": [{"entity_id": 42, "handoff_seq": 5}, {"entity_id": 55, "handoff_seq": 2}],
+                    "committed_handoff_seqs": {"42": 5},
+                    "attached_zones": [{"zone_id": (1 << 63) | (2 << 32) | 1, "attached_entity": 55}],
+                    "static_zones": [{"zone_id": (1 << 63) | (2 << 32) | 2, "attached_entity": None}],
+                    "controller_decision": "commit",
+                    "buffered_proposal_count": 0,
+                },
+                "expected": merge_lawful_crossing,
+            },
+            "arbiter_heartbeat_lease_self_fence": {
+                "input": {
+                    "last_ack_tick": 1000,
+                    "self_fence_ticks": ARBITER_SELF_FENCE_TICKS,
+                    "reassign_lease_ticks": CONTROLLER_REASSIGN_LEASE_TICKS,
+                },
+                "expected": lease_fence_proof,
             },
         },
     )
 
-    # O. rudp_window.json (ADR-0006 ch 0/1 seq isolation, window=32, queue_max=1024, ack_bits, RTO backoff, ACK_ONLY)
+    # O. rudp_window.json (ADR-0006 ch 0/1 seq isolation, window=32, queue_max=1024, ack_bits, RTO backoff, non-windowed ACK_ONLY seq=0)
     rwin = RudpPeerWindow()
     unrel_seqs = [rwin.send_unreliable(), rwin.send_unreliable()]
     tx_res = [rwin.send_reliable(100) for _ in range(32)]
@@ -3601,6 +4456,30 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         assert qcap_win.send_reliable(1)["status"] == "WindowFullQueued"
     qfull_res = qcap_win.send_reliable(1)
     assert qfull_res["status"] == "QueueFull"
+    ack_only_full = qcap_win.send_ack_only(ack_seq=10, ack_bits=0b101)
+    assert ack_only_full["status"] == "TransmittedControl" and ack_only_full["seq"] == 0
+
+    # Strict monotonic unreliable receiver validation (10 -> 9 -> 0 -> 10)
+    unrel_rcv = RudpReceiveWindow()
+    unrel_rcv_trace = []
+    for s in (10, 9, 0, 10, 11):
+        try:
+            unrel_rcv.accept_unreliable(sender_id=1, seq=s)
+            unrel_rcv_trace.append({"seq": s, "expected": "Accepted"})
+        except WireDecodeError as exc:
+            unrel_rcv_trace.append({"seq": s, "expected": exc.code})
+    assert [x["expected"] for x in unrel_rcv_trace] == ["Accepted", "ReplaySeq", "MalformedFrame", "ReplaySeq", "Accepted"]
+
+    # Bounded 64-bit reliable sliding receive window
+    rel_rcv = RudpReceiveWindow()
+    rel_rcv_trace = []
+    for s in (10, 8, 8, 70, 5):
+        try:
+            rel_rcv.accept_reliable(sender_id=1, seq=s)
+            rel_rcv_trace.append({"seq": s, "expected": "Accepted"})
+        except WireDecodeError as exc:
+            rel_rcv_trace.append({"seq": s, "expected": exc.code})
+    assert [x["expected"] for x in rel_rcv_trace] == ["Accepted", "Accepted", "ReplaySeq", "Accepted", "ReplaySeq"]
 
     rto_schedule = []
     cur_rto = RUDP_INITIAL_RTO_TICKS
@@ -3625,8 +4504,11 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "selective_ack_leaving_seq1_unacked": sel_ack,
             "head_ack_seq1_promotes_seq33": head_ack,
             "sender_queue_full_backpressure": qfull_res,
+            "ack_only_when_window_and_queue_full": ack_only_full,
+            "unreliable_monotonic_validation": unrel_rcv_trace,
+            "reliable_sliding_receive_window": rel_rcv_trace,
             "exponential_rto_schedule_ticks": rto_schedule,
-            "ack_only_invariants": {"channel": 1, "min_seq": 1, "payload_len": 0},
+            "ack_only_invariants": {"channel": 1, "seq": 0, "payload_len": 0},
         },
     )
 

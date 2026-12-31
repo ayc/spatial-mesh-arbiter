@@ -409,6 +409,344 @@
       "expected": true
     }
   ],
+  "swept_cone_point_cases": [
+    {
+      "p0x": 0,
+      "p0y": 0,
+      "p1x": 42949672960,
+      "p1y": 0,
+      "radius": 12884901888,
+      "angle_degrees": 257698037760,
+      "dir_x": 4294967296,
+      "dir_y": 0,
+      "px": 30064771072,
+      "py": 2147483648,
+      "expected": true
+    },
+    {
+      "p0x": 0,
+      "p0y": 0,
+      "p1x": 42949672960,
+      "p1y": 0,
+      "radius": 12884901888,
+      "angle_degrees": 257698037760,
+      "dir_x": 4294967296,
+      "dir_y": 0,
+      "px": 21474836480,
+      "py": 21474836480,
+      "expected": false
+    }
+  ],
+  "swept_box_point_cases": [
+    {
+      "p0x": 0,
+      "p0y": 0,
+      "p1x": 42949672960,
+      "p1y": 0,
+      "width": 8589934592,
+      "length": 17179869184,
+      "rotation_rad": 6746518852,
+      "px": 25769803776,
+      "py": 3435973837,
+      "expected": true
+    },
+    {
+      "p0x": 0,
+      "p0y": 0,
+      "p1x": 42949672960,
+      "p1y": 0,
+      "width": 8589934592,
+      "length": 17179869184,
+      "rotation_rad": 0,
+      "px": 21474836480,
+      "py": 21474836480,
+      "expected": false
+    }
+  ],
+  "projectile_speed_cap_cases": [
+    {
+      "shape": "Box",
+      "width": 8589934592,
+      "length": 25769803776,
+      "min_dim": 8589934592,
+      "speed_per_tick": 137438953472,
+      "expected_valid": true
+    },
+    {
+      "shape": "Box",
+      "width": 8589934592,
+      "length": 25769803776,
+      "min_dim": 8589934592,
+      "speed_per_tick": 141733920768,
+      "expected_valid": false
+    },
+    {
+      "shape": "Cone",
+      "radius": 6442450944,
+      "min_dim": 6442450944,
+      "speed_per_tick": 103079215104,
+      "expected_valid": true
+    },
+    {
+      "shape": "Cone",
+      "radius": 6442450944,
+      "min_dim": 6442450944,
+      "speed_per_tick": 107374182400,
+      "expected_valid": false
+    }
+  ],
+  "projectile_tick_cases": [
+    {
+      "name": "zero_fuse_no_fuse_timer_direct_and_aoe_dedupe",
+      "input": {
+        "fuse_remaining_ticks": 0,
+        "ttl_ticks": 30,
+        "pierce_remaining": 1,
+        "detonate_on_impact": true,
+        "hit_entities": [],
+        "direct_candidates_asc": [
+          10
+        ],
+        "aoe_candidates_asc": [
+          10,
+          20,
+          30
+        ],
+        "wall_hit": false
+      },
+      "expected": {
+        "fuse_remaining_after": 0,
+        "ttl_after": 29,
+        "pierce_after": 0,
+        "armed": true,
+        "fuse_fired": false,
+        "direct_hits": [
+          10
+        ],
+        "aoe_hits": [
+          20,
+          30
+        ],
+        "hit_entities_count": 1,
+        "removed": true
+      }
+    },
+    {
+      "name": "fuse_1_to_0_triggers_detonation_only",
+      "input": {
+        "fuse_remaining_ticks": 1,
+        "ttl_ticks": 30,
+        "pierce_remaining": 2,
+        "detonate_on_impact": false,
+        "hit_entities": [],
+        "direct_candidates_asc": [
+          10
+        ],
+        "aoe_candidates_asc": [
+          10,
+          20
+        ],
+        "wall_hit": false
+      },
+      "expected": {
+        "fuse_remaining_after": 0,
+        "ttl_after": 29,
+        "pierce_after": 2,
+        "armed": true,
+        "fuse_fired": true,
+        "direct_hits": [],
+        "aoe_hits": [
+          10,
+          20
+        ],
+        "hit_entities_count": 0,
+        "removed": true
+      }
+    },
+    {
+      "name": "hit_cap_64_terminates_immediately",
+      "input": {
+        "fuse_remaining_ticks": 0,
+        "ttl_ticks": 30,
+        "pierce_remaining": 10,
+        "detonate_on_impact": true,
+        "hit_entities": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30,
+          31,
+          32,
+          33,
+          34,
+          35,
+          36,
+          37,
+          38,
+          39,
+          40,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51,
+          52,
+          53,
+          54,
+          55,
+          56,
+          57,
+          58,
+          59,
+          60,
+          61,
+          62,
+          63
+        ],
+        "direct_candidates_asc": [
+          100,
+          101
+        ],
+        "aoe_candidates_asc": [
+          100,
+          200
+        ],
+        "wall_hit": false
+      },
+      "expected": {
+        "fuse_remaining_after": 0,
+        "ttl_after": 29,
+        "pierce_after": 9,
+        "armed": true,
+        "fuse_fired": false,
+        "direct_hits": [
+          100
+        ],
+        "aoe_hits": [
+          200
+        ],
+        "hit_entities_count": 64,
+        "removed": true
+      }
+    }
+  ],
+  "zone_tick_cases": [
+    {
+      "name": "fuse_counts_down_without_pulsing",
+      "input": {
+        "attached_entity": null,
+        "host_active": true,
+        "pulse_interval_ticks": 10,
+        "ticks_until_next_pulse": 0,
+        "fuse_remaining_ticks": 2,
+        "remaining_duration_ticks": 20
+      },
+      "expected": {
+        "status": "KeepZone",
+        "pulsed": false,
+        "fuse_remaining_after": 1,
+        "ticks_until_next_pulse_after": 0,
+        "remaining_duration_after": 19
+      }
+    },
+    {
+      "name": "fuse_hits_zero_and_pulses_with_exact_p_reset",
+      "input": {
+        "attached_entity": null,
+        "host_active": true,
+        "pulse_interval_ticks": 10,
+        "ticks_until_next_pulse": 0,
+        "fuse_remaining_ticks": 1,
+        "remaining_duration_ticks": 20
+      },
+      "expected": {
+        "status": "KeepZone",
+        "pulsed": true,
+        "fuse_remaining_after": 0,
+        "ticks_until_next_pulse_after": 9,
+        "remaining_duration_after": 19
+      }
+    },
+    {
+      "name": "duration_expiry_removes_zone",
+      "input": {
+        "attached_entity": null,
+        "host_active": true,
+        "pulse_interval_ticks": 10,
+        "ticks_until_next_pulse": 5,
+        "fuse_remaining_ticks": 0,
+        "remaining_duration_ticks": 1
+      },
+      "expected": {
+        "status": "RemoveZone",
+        "pulsed": false,
+        "fuse_remaining_after": 0,
+        "ticks_until_next_pulse_after": 4,
+        "remaining_duration_after": 0
+      }
+    },
+    {
+      "name": "attached_host_missing_removes_zone",
+      "input": {
+        "attached_entity": 10,
+        "host_active": false,
+        "pulse_interval_ticks": 10,
+        "ticks_until_next_pulse": 0,
+        "fuse_remaining_ticks": 0,
+        "remaining_duration_ticks": 20
+      },
+      "expected": {
+        "status": "RemoveZone",
+        "pulsed": false,
+        "fuse_remaining_after": 0,
+        "ticks_until_next_pulse_after": 0,
+        "remaining_duration_after": 0
+      }
+    }
+  ],
+  "max_attached_zones_per_host": 8,
+  "attached_zone_cap_cases": [
+    {
+      "existing_attached_count": 7,
+      "expected": "Accepted"
+    },
+    {
+      "existing_attached_count": 8,
+      "expected": "RejectedMaxAttachedZones"
+    }
+  ],
   "homing_steer_cases": [
     {
       "name": "within_turn_budget_snaps",

@@ -18,7 +18,7 @@ This specification resolves both `T2-03` (operator/CD trigger, transport URIs, c
 ## 2. Authenticated Trigger & `DataEpochManifest` (`T2-03`)
 
 1. **Authorized operator / CD trigger:** Only an authenticated operator CLI or CI/CD control-plane client presenting valid operator credentials (mTLS / signed admin token) may initiate a new Data Epoch on the Mesh Controller.
-2. **Monotonic & sequential rollout rule:** The Controller MUST reject any requested `new_epoch <= current_data_epoch` (duplicate/rollback triggers require publishing a new strictly higher `new_epoch` pointing at the desired prior artifact) and MUST allow **at most one active Data Epoch rollout in flight at a time** (rejecting overlapping `PrepareDataEpoch` triggers until the active rollout converges or aborts, ensuring `previous_active_epoch` always covers all in-flight pinned actors).
+2. **Monotonic, sequential & retention-capped rollout rule:** The Controller MUST reject any requested `new_epoch <= current_data_epoch` (duplicate/rollback triggers require publishing a new strictly higher `new_epoch` pointing at the desired prior artifact), MUST allow **at most one active Data Epoch rollout in flight at a time**, and MUST reject `PrepareDataEpoch` with `EpochRetentionFull` if all **`MAX_RETAINED_DATA_EPOCHS = 4`** retained epoch slots on any active Arbiter remain pinned (nonzero refcount).
 3. **Manifest record (`envelopes.yaml`):** The Controller broadcasts `ControllerCommand::PrepareDataEpoch { manifest }` over TCP to every `Allocated` and `Ready` Arbiter:
 
 | Field | Type | Constraint |
@@ -69,15 +69,15 @@ At **Step 1** of every 60Hz tick ([`tick-loop.md`](../spatial-arbiter/tick-loop.
 
 1. **Atomic pointer/handle swap:** Replace the active epoch handle (`current_data_epoch`, `LiveConfig`, and parsed immutable game-asset handle) atomically at the tick boundary. In-flight ticks never observe a partially swapped configuration.
 2. **Heartbeat confirmation:** The next `ArbiterHeartbeat` reports the updated `data_epoch` back to the Mesh Controller so rollout convergence is observable across the fleet.
-3. **Safe fallback on failure:** If fetching, checksum verification, or parsing fails after retries exhaust, the Arbiter **MUST retain the previous active `data_epoch`** unchanged, log/emit a `data_epoch_prepare_failed` event/metric, and continue simulating at 60Hz without crash or pause.
-4. **Epoch-pinned opaque game payloads & CDN fallback:**
-   - Every `ActionProposal`, `ProjectileActor`, `ZoneActor`, `GlobalEventRequest`, and `GlobalEventEnvelope` carries its originating `data_epoch: u32`.
+3. **Safe fallback on failure:** If fetching, checksum verification, or parsing fails after retries exhaust, the Arbiter **MUST retain the previous active `data_epoch`** unchanged, send `ArbiterControlMessage::DataEpochLoadFailed { epoch, reason }`, emit a `data_epoch_prepare_failed` event/metric, and continue simulating at 60Hz without crash or pause.
+4. **Epoch-pinned opaque game payloads & on-demand manifest fetch:**
+   - Every `EntityCore` (`pinned_data_epoch`), `ActionProposal`, `ProjectileActor`, `ZoneActor`, `GlobalEventRequest`, and `GlobalEventEnvelope` carries its originating `data_epoch: u32`.
    - Proposals with `proposal.data_epoch < current_data_epoch` fail closed with `ActionFailed` (`RejectReason::DataEpochMismatch`); newer proposals buffer up to `MAX_EVENT_AGE_TICKS` per [`../spatial-arbiter/ingress-and-buckets.md`](../spatial-arbiter/ingress-and-buckets.md) §4.
-   - Scheduled `GlobalEventEnvelope` entries execute under their pinned `data_epoch` using the active bundle or a reference-counted retained old-epoch handle (`§5`, [`global-events.md`](global-events.md) §2.3); if an Arbiter reboots/joins missing a historical CDN artifact, it fetches the content-addressed manifest on demand off-tick (`NO-IO-01`) or falls back safely if unavailable.
+   - Scheduled `GlobalEventEnvelope` entries execute under their pinned `data_epoch` using the active bundle or any retained handle in the bounded `MAX_RETAINED_DATA_EPOCHS = 4` table (§5, [`global-events.md`](global-events.md) §2.3); if an Arbiter reboots/joins missing a historical artifact, it sends `ArbiterControlMessage::FetchDataEpochManifest { epoch }`, receives `ControllerCommand::DataEpochManifestResponse { epoch, manifest }`, and fetches/verifies it off-tick (`NO-IO-01`), rejecting via `DataEpochLoadFailed` if unavailable or invalid.
    - Game-template assets inside the bundle remain opaque bytes to the engine core (`BOUND-01`); only the linked game template interprets its versioned internal payload schema (`game_schema_version`).
 
 ---
 
-## 5. Mandatory Reference-Counted Old-Epoch Retention
+## 5. Bounded Reference-Counted Old-Epoch Retention (`MAX_RETAINED_DATA_EPOCHS = 4`)
 
-After swapping from `previous_active_epoch` to `new_epoch` (even across non-consecutive numeric jumps such as `5 -> 7`), an Arbiter **MUST** maintain a bounded reference-counted epoch table retaining read-only handles for every older `data_epoch` still referenced by any live `ProjectileActor`, `ZoneActor`, `pending_global_events` entry, or active `SoftStateSnapshot` / game-plugin pinned actor until all referencing actors/events complete or expire, then release zero-ref handles off-tick (never deallocating large bundles inside `tick()`).
+After swapping from `previous_active_epoch` to `new_epoch` (even across non-consecutive numeric jumps such as `5 -> 7`), an Arbiter **MUST** maintain a bounded reference-counted epoch table capped at **`MAX_RETAINED_DATA_EPOCHS = 4`** retaining read-only handles for every older `data_epoch` still referenced by any live `EntityCore.pinned_data_epoch`, `ProjectileActor`, `ZoneActor`, `pending_global_events` entry, or active `SoftStateSnapshot` until all referencing actors/events complete or expire, then release zero-ref handles off-tick (never deallocating large bundles inside `tick()`). If all `4` slots are pinned, the Controller rejects new `PrepareDataEpoch` rollouts with `EpochRetentionFull`.
