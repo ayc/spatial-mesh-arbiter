@@ -1,0 +1,241 @@
+schema_version: 1
+namespace: templates.arpg.stats
+imports:
+  - ../../engine/primitives.yaml
+
+types:
+  PrimaryAttributes:
+    kind: record
+    doc: "Character's 12 Minor Attributes grouped across Body, Mind, Soul, and Fate (signed i32 for buff/debuff math; base allocations in 01-rpg-mechanics.md are non-negative u16)."
+    fields:
+      - { name: vigor, type: i32 }
+      - { name: agility, type: i32 }
+      - { name: endurance, type: i32 }
+      - { name: intellect, type: i32 }
+      - { name: perception, type: i32 }
+      - { name: willpower, type: i32 }
+      - { name: spirit, type: i32 }
+      - { name: attunement, type: i32 }
+      - { name: resolve, type: i32 }
+      - { name: fortune, type: i32 }
+      - { name: presence, type: i32 }
+      - { name: cunning, type: i32 }
+
+  SecondaryAttributes:
+    kind: record
+    doc: "Discoverable hidden secondary attributes in Q32.32 pushed alongside compiled primary-derived stats (01-rpg-mechanics.md §1.3)."
+    fields:
+      - { name: momentum, type: q32_32 }
+      - { name: poise, type: q32_32 }
+      - { name: echo, type: q32_32 }
+      - { name: affinity, type: q32_32 }
+      - { name: synchrony, type: q32_32 }
+
+  OffensiveCondition:
+    kind: enum
+    tag_type: u8
+    doc: "Attacker-owned conditional multiplier evaluated during Phase 2 resolution on the target owner."
+    variants:
+      - id: 0
+        name: MultiplyDamageIfTargetHpBelow
+        fields:
+          - { name: threshold_pct, type: q32_32 }
+          - { name: multiplier, type: q32_32 }
+      - id: 1
+        name: MultiplyDamageIfTargetMaxHpGreater
+        fields:
+          - { name: attacker_max_hp, type: i64 }
+          - { name: mult_per_1000, type: q32_32 }
+      - id: 2
+        name: AddDamageTargetMaxHpPct
+        fields:
+          - { name: pct_as_damage, type: q32_32 }
+          - { name: damage_type, type: u8 }
+
+  OffenseField:
+    kind: enum
+    tag_type: u8
+    doc: "Strongly typed field selector for offensive stat modifiers."
+    variants:
+      - { id: 0, name: GlobalDamageMultiplier }
+      - { id: 1, name: PhysicalDamageMultiplier }
+      - { id: 2, name: SpellDamageMultiplier }
+      - { id: 3, name: ElementalDamageMultiplier }
+      - { id: 4, name: CritChance }
+      - { id: 5, name: CritMultiplier }
+      - { id: 6, name: ArmorPenetrationPct }
+      - { id: 7, name: ArmorPenetrationFlat }
+      - { id: 8, name: AttackSpeed }
+      - { id: 9, name: CooldownReduction }
+      - { id: 10, name: LifestealPct }
+      - { id: 11, name: SpellVampPct }
+      - { id: 12, name: StatusEffectDuration }
+      - { id: 13, name: AoeRadiusMultiplier }
+      - { id: 14, name: ProjectileSpeedMultiplier }
+      - { id: 15, name: ProcChanceMultiplier }
+      - { id: 16, name: DebuffBonusDamage }
+      - { id: 17, name: AmbushDamageMultiplier }
+      - { id: 18, name: CounterAttackChance }
+
+  DefenseField:
+    kind: enum
+    tag_type: u8
+    doc: "Strongly typed field selector for defensive stat modifiers."
+    variants:
+      - id: 0
+        name: Resistance
+        fields:
+          - { name: damage_type, type: u8 }
+      - { id: 1, name: EvasionRating }
+      - { id: 2, name: BlockChance }
+      - { id: 3, name: BlockEffectiveness }
+      - { id: 4, name: ThornsDamage }
+      - { id: 5, name: DamageReductionPct }
+      - { id: 6, name: HealingReceivedMultiplier }
+      - { id: 7, name: StatusEffectResistance }
+      - { id: 8, name: CurseResistance }
+      - { id: 9, name: Poise }
+
+  CoreField:
+    kind: enum
+    tag_type: u8
+    doc: "Strongly typed field selector for core vital/physics stat modifiers."
+    variants:
+      - { id: 0, name: MoveSpeed }
+      - { id: 1, name: Weight }
+      - { id: 2, name: TimeScale }
+      - { id: 3, name: MaxHpBonus }
+      - { id: 4, name: MaxResourceBonus }
+      - { id: 5, name: HpRegenPerTick }
+      - { id: 6, name: ResourceRegenPerTick }
+
+  StatModifierOp:
+    kind: enum
+    tag_type: u8
+    doc: "Layering operation applied when evaluating effective stats over immutable base stats."
+    variants:
+      - { id: 0, name: FlatAdd }
+      - { id: 1, name: Multiplicative }
+      - { id: 2, name: Override }
+
+  StatModifierTarget:
+    kind: enum
+    tag_type: u8
+    doc: "Target domain selector for a single stat modifier entry."
+    variants:
+      - id: 0
+        name: Offense
+        fields:
+          - { name: field, type: OffenseField }
+      - id: 1
+        name: Defense
+        fields:
+          - { name: field, type: DefenseField }
+      - id: 2
+        name: Core
+        fields:
+          - { name: field, type: CoreField }
+      - id: 3
+        name: AddConditional
+        fields:
+          - { name: conditional, type: OffensiveCondition }
+
+  StatModifier:
+    kind: record
+    doc: "Non-mutating buff/debuff modifier layered over base stats at evaluation time (01-rpg-mechanics.md §2.3)."
+    fields:
+      - { name: op, type: StatModifierOp }
+      - { name: target, type: StatModifierTarget }
+      - { name: value, type: q32_32 }
+
+  OffensiveStats:
+    kind: record
+    doc: "Immutable Meta-compiled base offensive stats carried inside ArpgEntityExt and snapshotted at cast time."
+    fields:
+      - { name: global_damage_multiplier, type: q32_32, default: "1.0" }
+      - { name: physical_damage_multiplier, type: q32_32, default: "1.0" }
+      - { name: spell_damage_multiplier, type: q32_32, default: "1.0" }
+      - { name: elemental_damage_multiplier, type: q32_32, default: "1.0" }
+      - { name: crit_chance, type: q32_32, default: "0.0" }
+      - { name: crit_multiplier, type: q32_32, default: "1.5" }
+      - { name: armor_penetration_pct, type: q32_32, default: "0.0" }
+      - { name: armor_penetration_flat, type: q32_32, default: "0.0" }
+      - { name: attack_speed, type: q32_32, default: "1.0" }
+      - { name: cooldown_reduction, type: q32_32, default: "0.0" }
+      - { name: lifesteal_pct, type: q32_32, default: "0.0" }
+      - { name: spell_vamp_pct, type: q32_32, default: "0.0" }
+      - { name: status_effect_duration, type: q32_32, default: "1.0" }
+      - { name: aoe_radius_multiplier, type: q32_32, default: "1.0" }
+      - { name: projectile_speed_multiplier, type: q32_32, default: "1.0" }
+      - { name: proc_chance_multiplier, type: q32_32, default: "1.0" }
+      - { name: debuff_bonus_damage, type: q32_32, default: "0.0" }
+      - { name: ambush_damage_multiplier, type: q32_32, default: "1.0" }
+      - { name: counter_attack_chance, type: q32_32, default: "0.0" }
+      - { name: conversion_table, type: "array<q32_32, 16>", doc: "Elemental damage conversion fractions indexed by DamageType discriminant." }
+      - { name: conditionals, type: "vec<OffensiveCondition>", max_len: 16 }
+
+  DefensiveStats:
+    kind: record
+    doc: "Meta-compiled base defensive stats evaluated during Phase 2 hit mitigation."
+    fields:
+      - { name: resistances, type: "array<q32_32, 16>", doc: "Per-element resistance values indexed by DamageType discriminant." }
+      - { name: evasion_rating, type: q32_32, default: "0.0" }
+      - { name: block_chance, type: q32_32, default: "0.0" }
+      - { name: block_effectiveness, type: q32_32, default: "0.5" }
+      - { name: thorns_damage, type: i64, default: 0 }
+      - { name: damage_reduction_pct, type: q32_32, default: "0.0" }
+      - { name: healing_received_multiplier, type: q32_32, default: "1.0" }
+      - { name: status_effect_resistance, type: q32_32, default: "0.0" }
+      - { name: curse_resistance, type: q32_32, default: "0.0" }
+      - { name: poise, type: q32_32, default: "0.0" }
+
+  StatusEffectKind:
+    kind: enum
+    tag_type: u8
+    doc: "Category tag governing status effect stacking, cleansing, and UI presentation."
+    variants:
+      - { id: 0, name: Buff }
+      - { id: 1, name: Debuff }
+      - { id: 2, name: DamageOverTime }
+      - { id: 3, name: HealOverTime }
+      - { id: 4, name: CrowdControl }
+      - { id: 5, name: Stun }
+      - { id: 6, name: Slow }
+      - { id: 7, name: Stealth }
+      - { id: 8, name: Aura }
+      - { id: 9, name: Curse }
+      - { id: 10, name: Trigger }
+
+  ActiveStatusEffect:
+    kind: record
+    doc: "Runtime buff/debuff attached to an ARPG entity, pinned to the data_epoch under which it was applied."
+    fields:
+      - { name: effect_id, type: u16 }
+      - { name: kind, type: StatusEffectKind }
+      - { name: caster_id, type: EntityId }
+      - { name: remaining_ticks, type: u32 }
+      - { name: next_pulse_tick, type: u64 }
+      - { name: data_epoch, type: u32 }
+      - { name: stacks, type: u16 }
+      - { name: modifiers, type: "vec<StatModifier>", max_len: 16 }
+      - { name: pulse_payload, type: "option<bytes>", max_len: 512, doc: "Opaque encoded CombatContext for periodic DoT/HoT pulses." }
+
+  ArpgEntityExt:
+    kind: record
+    doc: "Opaque ARPG game extension carried inside engine EntityRecord.game_ext (ADR-0003 §6.1)."
+    fields:
+      - { name: hp, type: i64 }
+      - { name: max_hp, type: i64 }
+      - { name: resource, type: i64 }
+      - { name: max_resource, type: i64 }
+      - { name: level, type: u16 }
+      - { name: faction_id, type: u16 }
+      - { name: is_dead, type: bool }
+      - { name: offensive, type: OffensiveStats }
+      - { name: defensive, type: DefensiveStats }
+      - { name: active_effects, type: "vec<ActiveStatusEffect>", max_len: 64 }
+      - { name: cooldowns, type: "ordered_map<u32, u64>", max_len: 64, doc: "Map from ability_id to absolute tick when cooldown expires." }
+      - { name: secondary, type: SecondaryAttributes }
+      - { name: is_invulnerable, type: bool, default: false }
+      - { name: resurrect_window_ticks, type: "option<u32>" }
+      - { name: logout_fuse_ticks, type: "option<u32>" }

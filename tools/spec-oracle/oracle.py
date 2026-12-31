@@ -1331,7 +1331,152 @@ def generate_all() -> None:
         + "\n",
         encoding="utf-8",
     )
-    print("spec-oracle: generated 10 conformance vector files in conformance/vectors/.")
+
+    # K. wire_frames/arpg_frames.json (canonical LE round-trip for ARPG template schemas)
+    arpg_ext_val = {
+        "hp": 1000,
+        "max_hp": 1200,
+        "resource": 250,
+        "max_resource": 300,
+        "level": 42,
+        "faction_id": 1,
+        "is_dead": False,
+        "offensive": {
+            "global_damage_multiplier": ONE,
+            "physical_damage_multiplier": fx_parse_decimal("1.25"),
+            "spell_damage_multiplier": ONE,
+            "elemental_damage_multiplier": ONE,
+            "crit_chance": fx_parse_decimal("0.15"),
+            "crit_multiplier": fx_parse_decimal("1.5"),
+            "armor_penetration_pct": 0,
+            "armor_penetration_flat": 0,
+            "attack_speed": ONE,
+            "cooldown_reduction": fx_parse_decimal("0.1"),
+            "lifesteal_pct": fx_parse_decimal("0.05"),
+            "spell_vamp_pct": 0,
+            "status_effect_duration": ONE,
+            "aoe_radius_multiplier": ONE,
+            "projectile_speed_multiplier": ONE,
+            "proc_chance_multiplier": ONE,
+            "debuff_bonus_damage": 0,
+            "ambush_damage_multiplier": ONE,
+            "counter_attack_chance": 0,
+            "conversion_table": [0] * 16,
+            "conditionals": [
+                {
+                    "variant": "MultiplyDamageIfTargetHpBelow",
+                    "threshold_pct": fx_parse_decimal("0.3"),
+                    "multiplier": fx_parse_decimal("1.5"),
+                }
+            ],
+        },
+        "defensive": {
+            "resistances": [fx_parse_decimal("0.2")] + [0] * 15,
+            "evasion_rating": fx_parse_decimal("10.0"),
+            "block_chance": fx_parse_decimal("0.1"),
+            "block_effectiveness": fx_parse_decimal("0.5"),
+            "thorns_damage": 15,
+            "damage_reduction_pct": fx_parse_decimal("0.05"),
+            "healing_received_multiplier": ONE,
+            "status_effect_resistance": 0,
+            "curse_resistance": 0,
+            "poise": fx_parse_decimal("50.0"),
+        },
+        "active_effects": [],
+        "cooldowns": [[101, 1500], [202, 1800]],
+        "secondary": {
+            "momentum": fx_parse_decimal("0.25"),
+            "poise": fx_parse_decimal("50.0"),
+            "echo": 0,
+            "affinity": fx_parse_decimal("1.0"),
+            "synchrony": 0,
+        },
+        "is_invulnerable": False,
+        "resurrect_window_ticks": None,
+        "logout_fuse_ticks": 600,
+    }
+    arpg_ext_bytes = codec.encode_type("ArpgEntityExt", arpg_ext_val)
+    assert codec.decode_strict("ArpgEntityExt", arpg_ext_bytes) == arpg_ext_val
+
+    arpg_cast_val = {
+        "variant": "GroundTargeted",
+        "destination": {"x": fx_parse_decimal("42.5"), "y": fx_parse_decimal("-10.25")},
+        "ability_id": 1001,
+    }
+    arpg_cast_bytes = codec.encode_type("AbilityCastPayload", arpg_cast_val)
+    assert codec.decode_strict("AbilityCastPayload", arpg_cast_bytes) == arpg_cast_val
+
+    arpg_meta_val = {
+        "variant": "LfgEnqueue",
+        "activity": {"variant": "Dungeon", "dungeon_id": 7},
+        "role": "Tank",
+    }
+    arpg_meta_bytes = codec.encode_type("ArpgMetaRequest", arpg_meta_val)
+    assert codec.decode_strict("ArpgMetaRequest", arpg_meta_bytes) == arpg_meta_val
+
+    arpg_hard_val = {
+        "variant": "PendingTransactionResult",
+        "tx_id": "22222222-3333-4444-8555-666666666666",
+        "character_id": "77777777-8888-4999-8aaa-bbbbbbbbbbbb",
+        "status": "Confirmed",
+        "reason": "ok",
+    }
+    arpg_hard_bytes = codec.encode_type("ArpgHardEvent", arpg_hard_val)
+    assert codec.decode_strict("ArpgHardEvent", arpg_hard_bytes) == arpg_hard_val
+
+    arpg_malformed = [
+        {
+            "name": "arpg_hard_event_unknown_discriminant",
+            "type": "ArpgHardEvent",
+            "hex": struct.pack("<H", 999).hex(),
+            "expected_error": "MalformedFrame",
+        },
+        {
+            "name": "arpg_hard_event_oversized_reason",
+            "type": "ArpgHardEvent",
+            "hex": (
+                struct.pack("<H", 7)
+                + uuid.UUID("22222222-3333-4444-8555-666666666666").bytes
+                + uuid.UUID("77777777-8888-4999-8aaa-bbbbbbbbbbbb").bytes
+                + struct.pack("<BI", 0, 129)
+                + (b"a" * 129)
+            ).hex(),
+            "expected_error": "MalformedFrame",
+        },
+        {
+            "name": "arpg_ability_cast_unknown_variant",
+            "type": "AbilityCastPayload",
+            "hex": "09",
+            "expected_error": "MalformedFrame",
+        },
+    ]
+    for mc in arpg_malformed:
+        try:
+            codec.decode_strict(mc["type"], bytes.fromhex(mc["hex"]))
+            raise AssertionError(f"oracle failed to reject {mc['name']}")
+        except WireDecodeError as exc:
+            assert exc.code == mc["expected_error"], (mc["name"], exc.code)
+
+    (VECTORS_DIR / "wire_frames" / "arpg_frames.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "profile": "arpg",
+                "generated_by": "tools/spec-oracle/oracle.py",
+                "valid_records": [
+                    {"type": "ArpgEntityExt", "value": arpg_ext_val, "hex": arpg_ext_bytes.hex()},
+                    {"type": "AbilityCastPayload", "value": arpg_cast_val, "hex": arpg_cast_bytes.hex()},
+                    {"type": "ArpgMetaRequest", "value": arpg_meta_val, "hex": arpg_meta_bytes.hex()},
+                    {"type": "ArpgHardEvent", "value": arpg_hard_val, "hex": arpg_hard_bytes.hex()},
+                ],
+                "malformed_records": arpg_malformed,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print("spec-oracle: generated 11 conformance vector files in conformance/vectors/.")
 
 
 def main() -> int:

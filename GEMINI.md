@@ -2,4 +2,4 @@
 
 **STOP — Read [AGENTS.md](AGENTS.md) first.**
 
-`AGENTS.md` is the single canonical entrypoint for all agents (Gemini, Claude, Codex, Cursor). Do not rely on legacy architecture summaries or files under `docs/` unless `spec/MIGRATION_LEDGER.md` explicitly lists that subsystem as still `FROZEN` and unmigrated.
+`AGENTS.md` is the single canonical entrypoint for all agents (Gemini, Claude, Codex, Cursor). Legacy `docs/` has been retired at 100% migration coverage (`spec/MIGRATION_LEDGER.md`); use `spec/`, `conformance/`, and `reference/` exclusively.

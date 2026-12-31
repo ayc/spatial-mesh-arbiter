@@ -1,0 +1,156 @@
+schema_version: 1
+namespace: templates.arpg.abilities
+imports:
+  - ../../engine/primitives.yaml
+  - ./stats.yaml
+
+types:
+  DamageType:
+    kind: enum
+    tag_type: u8
+    doc: "Canonical ARPG damage type discriminants matching 02-ability-framework.md Appendix."
+    variants:
+      - { id: 0, name: Slashing }
+      - { id: 1, name: Piercing }
+      - { id: 2, name: Crushing }
+      - { id: 3, name: Fire }
+      - { id: 4, name: Cold }
+      - { id: 5, name: Lightning }
+      - { id: 6, name: Poison }
+      - { id: 7, name: Holy }
+      - { id: 8, name: Shadow }
+      - { id: 99, name: TrueDamage, doc: "Unmitigable damage bypassing armor and resistances." }
+      - { id: 100, name: Healing, doc: "Adds to HP instead of subtracting." }
+
+  DamageOrigin:
+    kind: enum
+    tag_type: u8
+    doc: "Origin classification preventing infinite recursive reactive proc chains."
+    variants:
+      - { id: 0, name: DirectCast }
+      - { id: 1, name: ReactiveProc }
+      - { id: 2, name: PeriodicEffect }
+      - { id: 3, name: Environmental }
+
+  TargetingMode:
+    kind: enum
+    tag_type: u8
+    doc: "Ability targeting and delivery archetype."
+    variants:
+      - { id: 0, name: SelfTarget }
+      - { id: 1, name: TargetedEntity }
+      - { id: 2, name: GroundPoint }
+      - { id: 3, name: DirectionalProjectile }
+      - { id: 4, name: StationaryZone }
+      - { id: 5, name: AttachedAura }
+
+  SpellData:
+    kind: record
+    doc: "Epoch-versioned ARPG ability/spell definition using exact Q32.32 fixed-point and integer fields (DET-01)."
+    fields:
+      - { name: ability_id, type: u32 }
+      - { name: data_epoch, type: u32 }
+      - { name: targeting_mode, type: TargetingMode }
+      - { name: max_range, type: q32_32 }
+      - { name: base_damage, type: q32_32 }
+      - { name: damage_type, type: DamageType }
+      - { name: knockback_force, type: q32_32 }
+      - { name: armor_penetration_pct, type: q32_32 }
+      - { name: armor_penetration_flat, type: q32_32 }
+      - { name: resource_cost, type: i64 }
+      - { name: cooldown_ticks, type: u64 }
+      - { name: cast_time_ticks, type: u32 }
+      - { name: geometry, type: CollisionGeometry }
+      - { name: status_effect_id, type: "option<u16>" }
+      - { name: projectile_speed, type: q32_32 }
+      - { name: lifetime_ticks, type: u32 }
+      - { name: fuse_ticks, type: u32 }
+      - { name: pierce, type: u16 }
+      - { name: homing, type: bool }
+      - { name: pulse_interval_ticks, type: "option<u32>" }
+      - { name: duration_ticks, type: "option<u32>" }
+      - { name: target_filters, type: "vec<u16>", max_len: 16 }
+
+  CombatContext:
+    kind: record
+    doc: "Epoch-pinned cross-boundary combat payload finalized at Phase 1 Pre-Roll for Phase 2 target mitigation."
+    fields:
+      - { name: data_epoch, type: u32 }
+      - { name: attacker_id, type: EntityId }
+      - { name: ability_id, type: u32 }
+      - { name: offensive_snapshot, type: OffensiveStats }
+      - { name: base_damage, type: q32_32 }
+      - { name: damage_type, type: DamageType }
+      - { name: crit_roll_seed, type: u64 }
+      - { name: knockback_force, type: q32_32 }
+      - { name: armor_penetration_pct, type: q32_32 }
+      - { name: armor_penetration_flat, type: q32_32 }
+      - { name: is_critical_strike, type: bool }
+      - { name: status_effect_id, type: "option<u16>" }
+      - { name: damage_origin, type: DamageOrigin }
+      - { name: proc_depth, type: u8 }
+      - { name: conditionals, type: "vec<OffensiveCondition>", max_len: 4 }
+
+  AbilityCastPayload:
+    kind: enum
+    tag_type: u8
+    doc: "ARPG simulation intent payloads carried opaquely inside EngineAction::GameIntent."
+    variants:
+      - id: 0
+        name: Targeted
+        fields:
+          - { name: target_id, type: EntityId }
+          - { name: ability_id, type: u32 }
+      - id: 1
+        name: GroundTargeted
+        fields:
+          - { name: destination, type: Vec2F }
+          - { name: ability_id, type: u32 }
+      - id: 2
+        name: SpawnProjectile
+        fields:
+          - { name: direction, type: Vec2F }
+          - { name: target_id, type: "option<EntityId>" }
+          - { name: ability_id, type: u32 }
+      - id: 3
+        name: UseConsumable
+        fields:
+          - { name: item_id, type: u32 }
+      - id: 4
+        name: Interact
+        fields:
+          - { name: target_entity, type: EntityId }
+      - id: 5
+        name: InternalPreparedHit
+        doc: "Internal-only prepared hit for reactive procs such as Thorns; rejected from client ingress."
+        fields:
+          - { name: target_id, type: EntityId }
+          - { name: context, type: CombatContext }
+
+  ArpgProjectilePayload:
+    kind: record
+    doc: "Opaque game_payload packed inside engine ProjectileActor.game_payload (ADR-0003 §6.2)."
+    fields:
+      - { name: context, type: CombatContext }
+      - { name: cascade_ability_id, type: "option<u32>" }
+      - { name: target_filters, type: "vec<u16>", max_len: 16 }
+
+  ArpgZonePayload:
+    kind: record
+    doc: "Opaque game_payload packed inside engine ZoneActor.game_payload."
+    fields:
+      - { name: context, type: CombatContext }
+      - { name: apply_on_enter, type: bool }
+      - { name: refresh_effect, type: bool }
+      - { name: target_filters, type: "vec<u16>", max_len: 16 }
+
+  ArpgGlobalEventPayload:
+    kind: record
+    doc: "Opaque payload packed inside engine GlobalEventRequest/GlobalEventEnvelope (ADR-0003 §6.3)."
+    fields:
+      - { name: ability_id, type: u32 }
+      - { name: caster_id, type: EntityId }
+      - { name: context, type: CombatContext }
+      - { name: pulse_interval_ticks, type: "option<u32>" }
+      - { name: duration_ticks, type: "option<u32>" }
+      - { name: target_filters, type: "vec<u16>", max_len: 16 }

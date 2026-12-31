@@ -1,0 +1,71 @@
+schema_version: 1
+namespace: templates.arpg.intents
+
+types:
+  ArpgIntentId:
+    kind: const_group
+    type: u16
+    doc: "ARPG template client intent IDs allocated >= 256 (0x0100) per ADR-0003 §4. Engine intents (movement 0x0001, logout 0x0002, ping 0x0010, pong 0x0011, telemetry 0x0012) are owned by engine.client_wire.EngineIntentId."
+    values:
+      # --- Simulation / Combat / World (0x0110 - 0x011F) ---
+      - { name: ABILITY_CAST_TARGETED, value: 272, doc: "0x0110 - ability.cast_targeted (legacy 0110)" }
+      - { name: ABILITY_CAST_GROUND_TARGETED, value: 273, doc: "0x0111 - ability.cast_ground_targeted (legacy 0111)" }
+      - { name: ABILITY_CAST_DIRECTIONAL_PROJECTILE, value: 274, doc: "0x0112 - ability.cast_directional_projectile (legacy 0112)" }
+      - { name: ITEM_USE_CONSUMABLE, value: 275, doc: "0x0113 - item.use_consumable (legacy 0113)" }
+      - { name: WORLD_INTERACT_ENTITY, value: 276, doc: "0x0114 - world.interact_entity (legacy 0114)" }
+      - { name: LOOT_CLAIM_WORLD_DROP, value: 277, doc: "0x0115 - loot.claim_world_drop" }
+      - { name: ABILITY_CANCEL_CAST, value: 278, doc: "0x0116 - ability.cancel_cast" }
+      - { name: RESURRECT_ACCEPT, value: 279, doc: "0x0117 - lifecycle.resurrect_accept" }
+
+      # --- Meta / Chat (0x0300 - 0x030F) ---
+      - { name: META_SEND_CHAT_MESSAGE, value: 768, doc: "0x0300 - meta.send_chat_message (legacy 0300)" }
+      - { name: META_JOIN_CHANNEL, value: 769, doc: "0x0301 - meta.join_channel" }
+      - { name: META_LEAVE_CHANNEL, value: 770, doc: "0x0302 - meta.leave_channel" }
+
+      # --- Meta / Inventory (0x0310 - 0x032F) ---
+      - { name: META_MOVE_INVENTORY_ITEM, value: 784, doc: "0x0310 - meta.move_inventory_item (legacy 0301)" }
+      - { name: META_EQUIP_ITEM, value: 785, doc: "0x0311 - meta.equip_item" }
+      - { name: META_UNEQUIP_ITEM, value: 786, doc: "0x0312 - meta.unequip_item" }
+      - { name: META_INSPECT_ITEM, value: 787, doc: "0x0313 - meta.inspect_item" }
+      - { name: META_REPAIR_ITEM, value: 788, doc: "0x0314 - meta.repair_item" }
+      - { name: META_REPAIR_ALL_ITEMS, value: 789, doc: "0x0315 - meta.repair_all_items" }
+
+      # --- Meta / Loot (0x0330 - 0x033F) ---
+      - { name: META_LOOT_VOTE, value: 816, doc: "0x0330 - meta.loot_vote" }
+      - { name: META_ASSIGN_LOOT, value: 817, doc: "0x0331 - meta.assign_loot" }
+
+      # --- Meta / Party (0x0340 - 0x034F) ---
+      - { name: META_INVITE_TO_PARTY, value: 832, doc: "0x0340 - meta.invite_to_party (legacy 0302)" }
+      - { name: META_RESPOND_TO_PARTY_INVITE, value: 833, doc: "0x0341 - meta.respond_to_party_invite" }
+      - { name: META_LEAVE_PARTY, value: 834, doc: "0x0342 - meta.leave_party" }
+      - { name: META_KICK_FROM_PARTY, value: 835, doc: "0x0343 - meta.kick_from_party" }
+      - { name: META_PROMOTE_PARTY_LEADER, value: 836, doc: "0x0344 - meta.promote_party_leader" }
+      - { name: META_SET_PARTY_LOOT_MODE, value: 837, doc: "0x0345 - meta.set_party_loot_mode" }
+      - { name: META_SET_PARTY_ROLE, value: 838, doc: "0x0346 - meta.set_party_role" }
+
+      # --- Meta / Guild (0x0350 - 0x036F) ---
+      - { name: META_CREATE_GUILD, value: 848, doc: "0x0350 - meta.create_guild" }
+      - { name: META_INVITE_TO_GUILD, value: 849, doc: "0x0351 - meta.invite_to_guild" }
+      - { name: META_RESPOND_TO_GUILD_INVITE, value: 850, doc: "0x0352 - meta.respond_to_guild_invite" }
+      - { name: META_LEAVE_GUILD, value: 851, doc: "0x0353 - meta.leave_guild" }
+      - { name: META_KICK_FROM_GUILD, value: 852, doc: "0x0354 - meta.kick_from_guild" }
+      - { name: META_SET_GUILD_RANK, value: 853, doc: "0x0355 - meta.set_guild_rank" }
+      - { name: META_SET_GUILD_RANK_PERMISSIONS, value: 854, doc: "0x0356 - meta.set_guild_rank_permissions" }
+      - { name: META_GUILD_BANK_DEPOSIT, value: 855, doc: "0x0357 - meta.guild_bank_deposit" }
+      - { name: META_GUILD_BANK_WITHDRAW, value: 856, doc: "0x0358 - meta.guild_bank_withdraw" }
+      - { name: META_SET_GUILD_MOTD, value: 857, doc: "0x0359 - meta.set_guild_motd" }
+      - { name: META_DISBAND_GUILD, value: 858, doc: "0x035A - meta.disband_guild" }
+
+      # --- Meta / Friends (0x0370 - 0x037F) ---
+      - { name: META_SEND_FRIEND_REQUEST, value: 880, doc: "0x0370 - meta.send_friend_request" }
+      - { name: META_RESPOND_TO_FRIEND_REQUEST, value: 881, doc: "0x0371 - meta.respond_to_friend_request" }
+      - { name: META_REMOVE_FRIEND, value: 882, doc: "0x0372 - meta.remove_friend" }
+
+      # --- Meta / Moderation (0x0380 - 0x038F) ---
+      - { name: META_BLOCK_PLAYER, value: 896, doc: "0x0380 - meta.block_player" }
+      - { name: META_UNBLOCK_PLAYER, value: 897, doc: "0x0381 - meta.unblock_player" }
+      - { name: META_REPORT_PLAYER, value: 898, doc: "0x0382 - meta.report_player" }
+
+      # --- Meta / LFG (0x0390 - 0x039F) ---
+      - { name: META_LFG_ENQUEUE, value: 912, doc: "0x0390 - meta.lfg_enqueue" }
+      - { name: META_LFG_DEQUEUE, value: 913, doc: "0x0391 - meta.lfg_dequeue" }

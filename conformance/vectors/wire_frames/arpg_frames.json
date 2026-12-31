@@ -1,0 +1,171 @@
+{
+  "schema_version": 1,
+  "profile": "arpg",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "valid_records": [
+    {
+      "type": "ArpgEntityExt",
+      "value": {
+        "hp": 1000,
+        "max_hp": 1200,
+        "resource": 250,
+        "max_resource": 300,
+        "level": 42,
+        "faction_id": 1,
+        "is_dead": false,
+        "offensive": {
+          "global_damage_multiplier": 4294967296,
+          "physical_damage_multiplier": 5368709120,
+          "spell_damage_multiplier": 4294967296,
+          "elemental_damage_multiplier": 4294967296,
+          "crit_chance": 644245094,
+          "crit_multiplier": 6442450944,
+          "armor_penetration_pct": 0,
+          "armor_penetration_flat": 0,
+          "attack_speed": 4294967296,
+          "cooldown_reduction": 429496730,
+          "lifesteal_pct": 214748365,
+          "spell_vamp_pct": 0,
+          "status_effect_duration": 4294967296,
+          "aoe_radius_multiplier": 4294967296,
+          "projectile_speed_multiplier": 4294967296,
+          "proc_chance_multiplier": 4294967296,
+          "debuff_bonus_damage": 0,
+          "ambush_damage_multiplier": 4294967296,
+          "counter_attack_chance": 0,
+          "conversion_table": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "conditionals": [
+            {
+              "variant": "MultiplyDamageIfTargetHpBelow",
+              "threshold_pct": 1288490189,
+              "multiplier": 6442450944
+            }
+          ]
+        },
+        "defensive": {
+          "resistances": [
+            858993459,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "evasion_rating": 42949672960,
+          "block_chance": 429496730,
+          "block_effectiveness": 2147483648,
+          "thorns_damage": 15,
+          "damage_reduction_pct": 214748365,
+          "healing_received_multiplier": 4294967296,
+          "status_effect_resistance": 0,
+          "curse_resistance": 0,
+          "poise": 214748364800
+        },
+        "active_effects": [],
+        "cooldowns": [
+          [
+            101,
+            1500
+          ],
+          [
+            202,
+            1800
+          ]
+        ],
+        "secondary": {
+          "momentum": 1073741824,
+          "poise": 214748364800,
+          "echo": 0,
+          "affinity": 4294967296,
+          "synchrony": 0
+        },
+        "is_invulnerable": false,
+        "resurrect_window_ticks": null,
+        "logout_fuse_ticks": 600
+      },
+      "hex": "e803000000000000b004000000000000fa000000000000002c010000000000002a000100000000000001000000000000400100000000000000010000000000000001000000666666260000000000000080010000000000000000000000000000000000000000000000010000009a99991900000000cdcccc0c000000000000000000000000000000000100000000000000010000000000000001000000000000000100000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000cdcccc4c0000000000000080010000003333333300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a0000009a9999190000000000000080000000000f00000000000000cdcccc0c000000000000000001000000000000000000000000000000000000000000000032000000000000000200000065000000dc05000000000000ca00000008070000000000000000004000000000000000003200000000000000000000000000000001000000000000000000000000000158020000"
+    },
+    {
+      "type": "AbilityCastPayload",
+      "value": {
+        "variant": "GroundTargeted",
+        "destination": {
+          "x": 182536110080,
+          "y": -44023414784
+        },
+        "ability_id": 1001
+      },
+      "hex": "01000000802a000000000000c0f5ffffffe9030000"
+    },
+    {
+      "type": "ArpgMetaRequest",
+      "value": {
+        "variant": "LfgEnqueue",
+        "activity": {
+          "variant": "Dungeon",
+          "dungeon_id": 7
+        },
+        "role": "Tank"
+      },
+      "hex": "230000070000"
+    },
+    {
+      "type": "ArpgHardEvent",
+      "value": {
+        "variant": "PendingTransactionResult",
+        "tx_id": "22222222-3333-4444-8555-666666666666",
+        "character_id": "77777777-8888-4999-8aaa-bbbbbbbbbbbb",
+        "status": "Confirmed",
+        "reason": "ok"
+      },
+      "hex": "07002222222233334444855566666666666677777777888849998aaabbbbbbbbbbbb00020000006f6b"
+    }
+  ],
+  "malformed_records": [
+    {
+      "name": "arpg_hard_event_unknown_discriminant",
+      "type": "ArpgHardEvent",
+      "hex": "e703",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "arpg_hard_event_oversized_reason",
+      "type": "ArpgHardEvent",
+      "hex": "07002222222233334444855566666666666677777777888849998aaabbbbbbbbbbbb0081000000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "arpg_ability_cast_unknown_variant",
+      "type": "AbilityCastPayload",
+      "hex": "09",
+      "expected_error": "MalformedFrame"
+    }
+  ]
+}
