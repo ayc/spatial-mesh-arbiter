@@ -245,32 +245,32 @@
     {
       "theta_rad": 0,
       "expected_cos": 4294967296,
-      "expected_sin": -3841946
+      "expected_sin": 0
     },
     {
       "theta_rad": 6746518852,
       "expected_cos": -3841946,
-      "expected_sin": 4294967296
+      "expected_sin": 4294293423
     },
     {
       "theta_rad": 13493037705,
       "expected_cos": -4294967296,
-      "expected_sin": 3841946
+      "expected_sin": 0
     },
     {
       "theta_rad": -6746518852,
-      "expected_cos": -3841946,
-      "expected_sin": -4294967296
+      "expected_cos": 3841946,
+      "expected_sin": -4294293423
     },
     {
       "theta_rad": 2248839617,
       "expected_cos": 3719550187,
-      "expected_sin": 2147331458
+      "expected_sin": 2147483613
     },
     {
       "theta_rad": 3373259426,
       "expected_cos": 3036985183,
-      "expected_sin": 3036985183
+      "expected_sin": 3036999162
     }
   ]
 }

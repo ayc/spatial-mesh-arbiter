@@ -27,8 +27,8 @@ Each registered Arbiter ID resides in exactly one Controller-tracked state:
 ### 2.1 Registration Handshake (`-> Ready`)
 
 1. An idle Arbiter process boots, loads the active baseline assets (matching `current_data_epoch` and current `auth_epoch`), and binds its UDP and TCP endpoints.
-2. It opens a framed TCP control connection to the Mesh Controller ([`ADR-0006`](../../decisions/0006-transport-and-spec-versioning.md)) and advertises its routable endpoints.
-3. The Controller assigns a unique `arbiter_id: u32` (never reused while any prior session or Ghost reference may exist) and appends it to the **`Ready`** Warm Pool.
+2. It opens a framed TCP control connection to the Mesh Controller ([`ADR-0006`](../../decisions/0006-transport-and-spec-versioning.md)) and sends `ArbiterControlMessage::RegisterArbiter { arbiter_id, udp_endpoint, tcp_endpoint, data_epoch }` (`WireMessageType::ARBITER_CONTROL_MESSAGE`) advertising its routable endpoints.
+3. The Controller validates/assigns a unique `arbiter_id: u32` (never reused while any prior session or Ghost reference may exist) and appends it to the **`Ready`** Warm Pool.
 
 ---
 
@@ -39,7 +39,7 @@ When [`split-merge.md`](split-merge.md) requests a child Arbiter for `BeginSplit
 1. Pop one `arbiter_id` from the `Ready` pool in deterministic FIFO order (or lowest `arbiter_id` for reproducible tests).
 2. Transition its registry state from `Ready` to `Allocated`.
 3. Deliver current `auth_epoch` key material (`RotateAuthKey` if needed), `LiveConfig` (`UpdateLiveConfig`), and initial `DataEpochManifest` (`PrepareDataEpoch` if behind `current_data_epoch`).
-4. For splits, issue `ControllerCommand::BeginSplit` to the parent naming `child_arbiter_id` and `child_tcp_endpoint` ([`../../protocols/split.md`](../../protocols/split.md)). For empty-region assignment or crash replacement, send `ControllerCommand::AssignJurisdiction` directly.
+4. For splits, issue `ControllerCommand::BeginSplit` to the parent naming `child_arbiter_id` and `child_tcp_endpoint` ([`../../protocols/split.md`](../../protocols/split.md)). For empty-region assignment or crash replacement, send `ControllerCommand::AssignJurisdiction { topology_epoch, start_tick, bounds, neighbors }` directly so the fresh Arbiter bootstraps its initial `current_tick = start_tick` before starting metronome pacing ([`../spatial-arbiter/metronome.md`](../spatial-arbiter/metronome.md) §4.0).
 5. **Latency target:** Allocation completes purely via in-memory Controller state transition and local TCP commands (**sub-second**, zero scheduler cold-start delay).
 
 ---

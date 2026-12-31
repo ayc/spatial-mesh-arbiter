@@ -21,8 +21,8 @@ Ring radii are hot-reloadable `q32_32` parameters in [`spec/schemas/engine/confi
 
 | Ring | Threshold (`LiveConfig`) | Default | Subjects Included | Emission Cadence |
 | :--- | :--- | :--- | :--- | :--- |
-| **Inner (Combat) Ring** | `distance <= combat_radius` | `"40.0"` m | Owned entities + border Ghosts | Delta every tick when state changes, plus keyframe on `keyframe_interval_ticks`. |
-| **Outer (Visible) Ring** | `combat_radius < distance <= visible_radius` | `"120.0"` m | Owned entities + border Ghosts | Keyframe cadence only (`current_tick % live_config.keyframe_interval_ticks == 0`, default `30` ticks = 2Hz). |
+| **Inner (Combat) Ring** | `distance <= combat_radius` | `"45.0"` m | Owned entities + border Ghosts | Delta every tick when state changes, plus keyframe on `keyframe_interval_ticks`. |
+| **Outer (Visible) Ring** | `combat_radius < distance <= visible_radius` | `"120.0"` m | Owned entities + border Ghosts | Keyframe cadence only (`current_tick % live_config.keyframe_interval_ticks == 0`, default `10` ticks = 6Hz). |
 | **Beyond Visible** | `distance > visible_radius` | `> "120.0"` m | Excluded | Emit `DownstreamPayload::EntityDespawn` if the subject was present in the observer's previous visible set. |
 
 Distance uses `fx_hypot_floor(subject.position.x - observer.position.x, subject.position.y - observer.position.y)` (`ADR-0001`).
@@ -47,7 +47,7 @@ Normative constraints:
 
 - **Purity (`NO-IO-01`, `DET-03`):** MUST depend solely on `(subject_id, observer_id, subject_ext)`.
 - **Self-visibility:** When `subject_id == observer_id`, game templates typically return full `subject_ext` so the client can reconcile private state (for example, local resource bars or cooldown timers).
-- **Third-party redaction:** For `subject_id != observer_id`, templates MAY omit or truncate private bytes; the engine never inspects the returned byte sequence beyond enforcing schema `max_len` (`4096` bytes for `DownstreamPayload::EntityDelta`, `2048` bytes for client-bound `EntityDeltaSnapshot`).
+- **Third-party redaction:** For `subject_id != observer_id`, templates MAY omit or truncate private bytes; the engine never inspects the returned byte sequence beyond enforcing schema `max_len` (`4096` bytes for both `DownstreamPayload::EntityDelta.game_ext_delta` and client-bound `EntityDeltaSnapshot.game_ext_delta`, so full self-views such as ARPG's `3622`-byte `ArpgEntityExt` serialize without truncation).
 - **Ghost subjects:** Border Ghosts carry no `game_ext` bytes; `game_ext_delta` is empty (`len == 0`) for Ghost-only delta updates.
 
 ---
@@ -56,19 +56,23 @@ Normative constraints:
 
 High-frequency client snapshots represent 2D positions and velocities as quantized `NetVec2` records containing two signed `i32` `NetCoord` fields ([`primitives.yaml`](../../schemas/engine/primitives.yaml)), cutting wire coordinate size in half compared to raw `Vec2F` (`q32_32`).
 
-Using a shard-constant positive integer quantization scale `NET_COORD_SCALE` (ticks of sub-meter resolution per unit, e.g., `100` for centimeter precision or power-of-two `256` for exact bit-shift scaling):
+Using the canonical quantization constants in `WireQuantization` ([`primitives.yaml`](../../schemas/engine/primitives.yaml)): `NET_COORD_SCALE = 100` (centimeter resolution for `NetCoord` / `NetVec2`) and `FACING_QUANTIZED_SCALE = 10000` (0.0001-radian resolution for `EntityDeltaSnapshot.facing_quantized`):
 
 ```text
-function quantize_coord(v: q32_32, scale: i32) -> NetCoord:
-    scaled = fx_mul_floor_sat(v, fx_from_i32(scale))
+function quantize_coord(v: q32_32) -> NetCoord:
+    scaled = fx_mul_floor_sat(v, fx_from_i32(WireQuantization.NET_COORD_SCALE))
     return clamp(fx_to_i32_floor(scaled), i32::MIN, i32::MAX)
 
-function dequantize_coord(c: NetCoord, scale: i32) -> q32_32:
-    return fx_div_trunc_sat(fx_from_i32(c), fx_from_i32(scale))
+function dequantize_coord(c: NetCoord) -> q32_32:
+    return fx_div_trunc_sat(fx_from_i32(c), fx_from_i32(WireQuantization.NET_COORD_SCALE))
+
+function quantize_facing(rad: q32_32) -> i32:
+    scaled = fx_mul_floor_sat(rad, fx_from_i32(WireQuantization.FACING_QUANTIZED_SCALE))
+    return clamp(fx_to_i32_floor(scaled), i32::MIN, i32::MAX)
 ```
 
 - **No floating point (`DET-01`):** Quantization and dequantization MUST use exact `ADR-0001` fixed-point operators.
-- **Shard consistency:** Edge Nodes, Arbiters, and clients in a shard MUST agree on the exact same `NET_COORD_SCALE` (versioned alongside `wire_protocol_version` / `data_epoch`).
+- **Shard consistency:** All conforming Edge Nodes, Arbiters, and clients MUST use `WireQuantization.NET_COORD_SCALE = 100` and `WireQuantization.FACING_QUANTIZED_SCALE = 10000`.
 - **Authoritative precision preserved:** Quantization applies strictly to client-bound wire snapshots (`EntityDeltaSnapshot`). Intra-mesh state (`EntityCore`, `GhostUpdate`, handoff snapshots, and `DownstreamPayload::EntityDelta.core`) retains full `q32_32` precision unless down-converted by the Edge Node for the WebSocket hop.
 
 ---
@@ -77,12 +81,12 @@ function dequantize_coord(c: NetCoord, scale: i32) -> q32_32:
 
 ### 5.1 `DownstreamPayload::EntityDelta`
 
-Emitted from Arbiter to Edge Node ([`envelopes.yaml`](../../schemas/engine/envelopes.yaml)) for each subject entering or remaining inside the observer's interest rings:
+Emitted from Arbiter to Edge Node ([`envelopes.yaml`](../../schemas/engine/envelopes.yaml)) tagged with `observer_entity_id` (enabling multi-tenant Edge routing) for each subject entering or remaining inside the observer's interest rings:
 
 - **Inner ring:** Emit whenever kinematics (`position`, `velocity`, `facing`, `is_active`, `movement_class`) or `filtered_bytes` changed since the last emission to that observer, OR on keyframe ticks (`current_tick % keyframe_interval_ticks == 0`).
 - **Outer ring:** Emit only on keyframe ticks (or immediately on first entry into the ring so clients never wait a full keyframe interval for initial visibility).
 - **Observer bootstrap:** On initial spawn or session reconnect, emit full `EntityDelta` records for all subjects inside `visible_radius` before switching to incremental cadence.
-- **Edge projection:** The Edge Node converts incoming `DownstreamPayload::EntityDelta` frames into quantized `EntityDeltaSnapshot` entries inside `EdgeEnvelope::WorldSnapshot` (max `512` entities, `256` despawned IDs per frame, total WebSocket frame `<= 65536` bytes per [`ADR-0006`](../../decisions/0006-transport-and-spec-versioning.md)).
+- **Edge projection & byte-budgeted batching:** The Edge Node routes each `EntityDelta` to the Proxy Actor owning `observer_entity_id` and converts entries into quantized `EntityDeltaSnapshot` frames inside `EdgeEnvelope::WorldSnapshot` (max `512` entities, `256` despawned IDs per frame, and strictly **byte-budgeted** so the serialized WebSocket frame never exceeds `65536` bytes per [`ADR-0006`](../../decisions/0006-transport-and-spec-versioning.md); overflow entities emit in subsequent `WorldSnapshot` frames with the same `server_tick` or defer to the next tick per §6).
 
 ### 5.2 `DownstreamPayload::EntityDespawn`
 

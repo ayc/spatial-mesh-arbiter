@@ -73,11 +73,11 @@ At **Step 1** of every 60Hz tick ([`tick-loop.md`](../spatial-arbiter/tick-loop.
 4. **Epoch-pinned opaque game payloads:**
    - Every `ActionProposal`, `ProjectileActor`, `ZoneActor`, `GlobalEventRequest`, and `GlobalEventEnvelope` carries its originating `data_epoch: u32`.
    - Proposals with `proposal.data_epoch < current_data_epoch` fail closed with `ActionFailed` (`RejectReason::DataEpochMismatch`); newer proposals buffer up to `MAX_EVENT_AGE_TICKS` per [`../spatial-arbiter/ingress-and-buckets.md`](../spatial-arbiter/ingress-and-buckets.md) §4.
-   - Scheduled `GlobalEventEnvelope` entries wait until `current_data_epoch` matches their pinned `data_epoch` ([`global-events.md`](global-events.md) §2.3).
+   - Scheduled `GlobalEventEnvelope` entries execute under their pinned `data_epoch` using the active bundle or the retained previous-epoch handle (`§5`, [`global-events.md`](global-events.md) §2.3).
    - Game-template assets inside the bundle remain opaque bytes to the engine core (`BOUND-01`); only the linked game template interprets its versioned internal payload schema (`game_schema_version`).
 
 ---
 
-## 5. Graceful Old-Epoch Retention
+## 5. Mandatory Graceful Old-Epoch Retention
 
-After swapping to `new_epoch`, an Arbiter MAY retain the read-only previous epoch handle briefly until all in-flight pinned projectiles, zones, or pending global events referencing `new_epoch - 1` complete or expire, then release the old handle off-tick (no heavy deallocation spikes inside `tick()`).
+After swapping to `new_epoch`, an Arbiter **MUST** retain the read-only previous epoch handle (`new_epoch - 1`) until all in-flight pinned `ProjectileActor`, `ZoneActor`, `ActiveStatusEffect`, and `pending_global_events` entries referencing `new_epoch - 1` complete or expire (bounded by the deployment's maximum actor/event horizon), then release the old handle off-tick (no heavy deallocation spikes inside `tick()`). This guarantees that a global event or projectile scheduled immediately before an epoch swap executes cleanly under its pinned epoch without stalling or wedging.

@@ -206,6 +206,19 @@ types:
       - { id: 9, name: Curse }
       - { id: 10, name: Trigger }
 
+  ArpgDotPulsePayload:
+    kind: record
+    doc: "Compact periodic DoT/HoT pulse snapshot embedded inside ActiveStatusEffect.pulse_payload (46 bytes + 2B version prefix = 48 B <= 64 B cap)."
+    fields:
+      - { name: ability_id, type: u32 }
+      - { name: base_damage, type: i64 }
+      - { name: damage_type_id, type: u8 }
+      - { name: caster_damage_multiplier, type: q32_32 }
+      - { name: armor_penetration_pct, type: q32_32 }
+      - { name: armor_penetration_flat, type: i64 }
+      - { name: is_crit, type: bool }
+      - { name: crit_multiplier, type: q32_32 }
+
   ActiveStatusEffect:
     kind: record
     doc: "Runtime buff/debuff attached to an ARPG entity, pinned to the data_epoch under which it was applied."
@@ -218,11 +231,11 @@ types:
       - { name: data_epoch, type: u32 }
       - { name: stacks, type: u16 }
       - { name: modifiers, type: "vec<StatModifier>", max_len: 4 }
-      - { name: pulse_payload, type: "option<bytes>", max_len: 64, doc: "Compact encoded periodic pulse parameters (ability/power summary) bounded so ArpgEntityExt strictly fits EntityRecord.game_ext (4096 B)." }
+      - { name: pulse_payload, type: "option<bytes>", max_len: 64, doc: "Encoded ArpgDotPulsePayload (48 B incl. 2B version prefix <= 64 B cap)." }
 
   ArpgEntityExt:
     kind: record
-    doc: "Opaque ARPG game extension carried inside engine EntityRecord.game_ext (ADR-0003 §6.1). Worst-case encoded size with 2-byte game_schema_version prefix is 3586 bytes <= 4096 bytes."
+    doc: "Opaque ARPG game extension carried inside engine EntityRecord.game_ext (ADR-0003 §6.1). Exact worst-case encoded size with 2-byte game_schema_version prefix is 3622 bytes <= 4096 bytes."
     fields:
       - { name: hp, type: i64 }
       - { name: max_hp, type: i64 }
@@ -242,7 +255,7 @@ types:
 
   ArpgEntityDelta:
     kind: record
-    doc: "Compact observer-replicated ARPG state projection returned by filter_ext_for_observer for EntityDeltaSnapshot.game_ext_delta (worst-case <= 128 bytes << 2048 B cap)."
+    doc: "Compact observer-replicated ARPG state projection returned by filter_ext_for_observer for remote observers (exact worst-case 68 bytes incl. 2B version prefix; self-view may send full ArpgEntityExt <= 3622 B inside 4096 B EntityDeltaSnapshot.game_ext_delta)."
     fields:
       - { name: hp, type: i64 }
       - { name: max_hp, type: i64 }

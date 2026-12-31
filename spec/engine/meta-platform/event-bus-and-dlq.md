@@ -47,10 +47,11 @@ Silent dropping of unprocessable Event Bus records is forbidden (`MEM-02`, `ADR-
 
 - `event_id: uuid` — Original `HardEventRecord.event_id` (or synthetic UUID if undecodable).
 - `source_topic: string` (`max_len: 128`) — Origin topic name.
+- `source_partition: i32`, `source_offset: i64` — Exact broker partition and offset coordinates (`ADR-0002` §2.4).
 - `consumer_service: string` (`max_len: 64`) — Failing consumer group/service identifier.
 - `attempt_count: u16` — Number of processing attempts prior to quarantine.
 - `error_code: u16`, `error_message: string` (`max_len: 256`), `failed_unix_us: u64`.
-- `original_payload: bytes` (`max_len: 16384`) — Exact raw failing record bytes for deterministic offline triage and replay.
+- `original_payload: bytes` (`max_len: 40960`) — Exact raw failing record bytes (sized to carry worst-case `HardEventRecord` and `ArbiterCrashedEvent` frames) for deterministic offline triage and replay.
 
 ### 4.1 Open Policy Gap
 

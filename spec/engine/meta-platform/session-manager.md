@@ -15,14 +15,14 @@ The Meta Platform's Session Manager maintains the canonical active-session regis
 | :--- | :--- | :--- |
 | `session_id` | `uuid` | Unique active network session identifier. |
 | `account_id` | `uuid` | Authenticated persistent account identity (never trusted from client input). |
-| `entity_id` | `EntityId` | Authoritative 64-bit generational simulation ID (`[32-bit index \| 32-bit generation]`). |
+| `entity_id` | `EntityId` | Authoritative 64-bit generational simulation ID (`[0 \| 31-bit index \| 32-bit generation]`). |
 | `edge_node_id` | `u32` | Hosting Edge Node (`EdgeNodeRegistration`) or AI Node (`AiNodeRegistration`). |
 | `arbiter_id` | `u32` | Current authoritative Spatial Arbiter owning `entity_id`. |
 | `data_epoch` | `u32` | Immutable asset/balance dictionary version active for the session. |
 
-### 1.1 Single-Allocator `EntityId` Rule
+### 1.1 Single-Allocator Persistent `EntityId` Rule
 
-Meta Platform is the **sole allocator** of `EntityId` values (`BOUND-01`). Spatial Arbiters never mint `EntityId` values locally:
+Meta Platform is the **sole allocator** of persistent player and NPC `EntityId` values (`BOUND-01`, bit `63 == 0`). Spatial Arbiters never mint persistent `EntityId` values locally (ephemeral `ProjectileActor` and `ZoneActor` IDs use the disjoint Arbiter-scoped bit-space `(1 << 63) | ((u64(arbiter_id) & 0x7FFF_FFFF) << 32) | u64(local_seq)` per [`primitives.yaml`](../../schemas/engine/primitives.yaml)):
 
 - Newly allocated slot indices start at `generation = 1`.
 - Reusing a despawned slot index MUST increment `generation` prior to reassignment to prevent delayed-packet ABA aliasing.

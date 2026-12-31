@@ -37,8 +37,8 @@ Unlike Spatial Arbiters, Edge Nodes hold **no authoritative simulation state**. 
    - The new Edge Node verifies the credential with Meta Session Manager.
    - Because `SessionMapping` is marked `Orphaned` for `prior_session_id` (and `account_id` matches), Meta skips live-owner conflict checks, atomically updates `SessionMapping.edge_node_id` to the new Edge Node's ID, clears the `Orphaned` flag, and returns `(entity_id, arbiter_id, data_epoch)`.
 4. **Arbiter Downstream Route Switch:**
-   - The new Edge Node registers its authenticated `MeshAuthHeader` endpoint (`NET-03`) with `arbiter_id` to claim downstream routing for `entity_id`.
-   - The Arbiter cancels the entity's active logout fuse, atomically swaps the entity's downstream target to the new Edge Node's `udp_endpoint`, and pushes a full `DownstreamPayload::EntityDelta` + `DilationTelemetry` + topology state bootstrap.
+   - The new Edge Node sends `EdgeControlMessage::ClaimSessionRoute { entity_id, session_id, edge_node_id, topology_epoch }` (`WireMessageType::EDGE_CONTROL_MESSAGE`, `RudpChannel::ReliableUnordered`, authenticated with `MeshAuthHeader`, `NET-03`) to `arbiter_id` to claim downstream routing for `entity_id`.
+   - The Arbiter cancels the entity's active logout fuse, atomically swaps the entity's downstream target to the new Edge Node's `udp_endpoint`, and pushes a full `DownstreamPayload::EntityDelta` + `DilationTelemetry` + `TopologyUpdate` bootstrap.
 5. **Proxy Reconstruction & Resumption:**
    - The new Edge Proxy Actor ensures `data_epoch` assets are loaded (`data-epoch-rollout.md`), initializes its 60Hz prediction state (`../engine/edge-node/prediction-rollback.md`), resets per-session anti-cheat accumulators cleanly, and emits `EdgeEnvelope::AuthResponse(AuthResult { status: Ok, ... })` followed by the bootstrap `EdgeEnvelope::WorldSnapshot`.
 

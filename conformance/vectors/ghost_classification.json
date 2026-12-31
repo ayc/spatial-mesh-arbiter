@@ -53,6 +53,7 @@
       "new_vy": 0,
       "source_tick": 101,
       "movement_class": "Normal",
+      "obstacles": [],
       "expected_result": "AcceptHealthy"
     },
     {
@@ -67,6 +68,7 @@
       "new_vy": 0,
       "source_tick": 110,
       "movement_class": "Normal",
+      "obstacles": [],
       "expected_result": "AcceptHealthy"
     },
     {
@@ -81,6 +83,7 @@
       "new_vy": 0,
       "source_tick": 101,
       "movement_class": "Normal",
+      "obstacles": [],
       "expected_result": "DegradeGhost"
     },
     {
@@ -89,13 +92,36 @@
       "last_vx": 77309411328,
       "last_vy": 0,
       "last_tick": 100,
-      "new_x": 6442450944,
+      "new_x": 12884901888,
       "new_y": 0,
       "new_vx": 77309411328,
       "new_vy": 0,
       "source_tick": 101,
       "movement_class": "HighSpeed",
+      "obstacles": [],
       "expected_result": "AcceptHealthy"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 77309411328,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 12884901888,
+      "new_y": 0,
+      "new_vx": 77309411328,
+      "new_vy": 0,
+      "source_tick": 101,
+      "movement_class": "HighSpeed",
+      "obstacles": [
+        [
+          4294967296,
+          -8589934592,
+          8589934592,
+          8589934592
+        ]
+      ],
+      "expected_result": "DegradeGhost"
     },
     {
       "last_x": 0,
@@ -109,6 +135,14 @@
       "new_vy": 0,
       "source_tick": 101,
       "movement_class": "Teleport",
+      "obstacles": [
+        [
+          4294967296,
+          -8589934592,
+          8589934592,
+          8589934592
+        ]
+      ],
       "expected_result": "AcceptSnap"
     }
   ]

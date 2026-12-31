@@ -25,7 +25,7 @@ height = fx_sub_sat(bounds.max.y, bounds.min.y)
 can_split = (width >= 2 * min_cell_size) or (height >= 2 * min_cell_size)
 ```
 
-- `min_cell_size` is configured at shard boot (typically equal to `LiveConfig.combat_radius`, default `"40.0"` m) so standard local interactions remain within one neighbor hop (`TTL=1`).
+- `min_cell_size` is configured at shard boot (default `"40.0"` m, matching `LiveConfig.max_spell_range = "40.0"` m, strictly less than `LiveConfig.combat_radius = "45.0"` m) so standard local interactions remain within one neighbor hop (`TTL=1`).
 - **Hard floor (also enforced under sustained dilation, `T3-08`):** The Controller MUST **never** split a cell along an axis whose resulting child dimension would fall below `min_cell_size`. When a cell reaches `min_cell_size` on both axes and remains overloaded, the Arbiter absorbs load via [Kinematic Dilation](../spatial-arbiter/kinematic-dilation.md) and soft-collision separation rather than subdividing further.
 
 ---
@@ -75,8 +75,8 @@ Full cross-process wire states, WAL catch-up, idempotency ledger partitioning, a
 
 1. Allocate `child_arbiter_id` from the [Warm Pool](warm-pool.md).
 2. Generate unique `split_id: uuid`.
-3. Send `ControllerCommand::BeginSplit { split_id, child_arbiter_id, child_tcp_endpoint, parent_bounds, child_bounds }` to parent `P` over TCP.
-4. Track split state until completion (or abort timeout). On commit, atomically replace `P.bounds` with `(parent_bounds, child_bounds)` in the R-Tree, increment the topology epoch, and broadcast `AssignJurisdiction` / `UpdateNeighbors` to affected neighbors.
+3. Send `ControllerCommand::BeginSplit { split_id, topology_epoch, child_arbiter_id, child_tcp_endpoint, parent_bounds, child_bounds }` to parent `P` over TCP.
+4. Track split state until readiness (`ArbiterControlMessage::SplitReady`) or abort timeout. On readiness, schedule `cutover_tick`, atomically replace `P.bounds` with `(parent_bounds, child_bounds)` in the R-Tree, increment `topology_epoch`, and broadcast `ControllerCommand::CommitSplit`, `AssignJurisdiction`, and `UpdateNeighbors` to affected nodes.
 5. On abort or timeout, release `child_arbiter_id` back to the Warm Pool via `DrainAndShutdown` and retain `P`'s original bounds unchanged (`NET-02`).
 
 ### 4.2 Merge (`ControllerCommand::BeginMerge`)
@@ -84,8 +84,8 @@ Full cross-process wire states, WAL catch-up, idempotency ledger partitioning, a
 Full cross-process wire states, phase-safe idempotency ledger union, and Ghost-to-Real promotion are canonical in [`../../protocols/merge.md`](../../protocols/merge.md). From the Controller's perspective:
 
 1. Generate unique `merge_id: uuid` and compute `merged_bounds = A.bounds ∪ B.bounds`.
-2. Send `ControllerCommand::BeginMerge { merge_id, absorbing_arbiter_id, absorbing_tcp_endpoint, merged_bounds }` to the retiring Arbiter over TCP.
-3. Track merge state until drain completion (or abort timeout). On commit, atomically collapse `A` and `B` into `absorbing_arbiter_id` with `merged_bounds`, increment the topology epoch, and broadcast `UpdateNeighbors` to adjacent cells.
+2. Send `ControllerCommand::BeginMerge { merge_id, topology_epoch, absorbing_arbiter_id, absorbing_tcp_endpoint, merged_bounds }` to the retiring Arbiter over TCP.
+3. Track merge state until readiness (`ArbiterControlMessage::MergeReady`) or abort timeout. On readiness, schedule `cutover_tick`, atomically collapse `A` and `B` into `absorbing_arbiter_id` with `merged_bounds`, increment `topology_epoch`, and broadcast `ControllerCommand::CommitMerge` and `UpdateNeighbors` to adjacent cells.
 4. Once the `MAX_EVENT_AGE_TICKS` forwarding drain completes, issue `ControllerCommand::DrainAndShutdown` to the retiring Arbiter to recycle it into the [Warm Pool](warm-pool.md).
 
 ---

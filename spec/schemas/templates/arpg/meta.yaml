@@ -83,7 +83,7 @@ types:
 
   InventorySlot:
     kind: record
-    doc: "Lightweight inventory slot summary for bag, equipment, and guild bank listings."
+    doc: "Lightweight inventory slot summary for bag, equipment, and guild bank listings (instance_id is a positive 63-bit ID in [0, i64::MAX] for SQL BIGINT parity)."
     fields:
       - { name: slot, type: u8 }
       - { name: base_item_id, type: u16 }
@@ -184,7 +184,7 @@ types:
 
   GuildSnapshot:
     kind: record
-    doc: "Guild roster, ranks, settings, and bank tab snapshot."
+    doc: "Guild roster, ranks, settings, and bank tab snapshot (bounded so worst-case GuildSync fits <= 65000 B EdgeEnvelope::MetaResponse.payload)."
     fields:
       - { name: guild_id, type: uuid }
       - { name: guild_name, type: string, max_len: 64 }
@@ -192,8 +192,8 @@ types:
       - { name: motd, type: string, max_len: 256 }
       - { name: member_count, type: u16 }
       - { name: ranks, type: "vec<GuildRankInfo>", max_len: 16 }
-      - { name: members, type: "vec<GuildMemberEntry>", max_len: 256 }
-      - { name: bank_tabs, type: "vec<GuildBankTabInfo>", max_len: 16 }
+      - { name: members, type: "vec<GuildMemberEntry>", max_len: 200 }
+      - { name: bank_tabs, type: "vec<GuildBankTabInfo>", max_len: 8 }
 
   FriendEntry:
     kind: record
@@ -206,12 +206,12 @@ types:
 
   FriendsSnapshot:
     kind: record
-    doc: "Complete social relationship snapshot for a character."
+    doc: "Complete social relationship snapshot for a character (bounded so worst-case FriendsSync fits <= 65000 B EdgeEnvelope::MetaResponse.payload)."
     fields:
-      - { name: friends, type: "vec<FriendEntry>", max_len: 256 }
-      - { name: blocked, type: "vec<FriendEntry>", max_len: 256 }
-      - { name: pending_sent, type: "vec<FriendEntry>", max_len: 128 }
-      - { name: pending_received, type: "vec<FriendEntry>", max_len: 128 }
+      - { name: friends, type: "vec<FriendEntry>", max_len: 128 }
+      - { name: blocked, type: "vec<FriendEntry>", max_len: 128 }
+      - { name: pending_sent, type: "vec<FriendEntry>", max_len: 64 }
+      - { name: pending_received, type: "vec<FriendEntry>", max_len: 64 }
 
   ArpgMetaErrorCode:
     kind: enum

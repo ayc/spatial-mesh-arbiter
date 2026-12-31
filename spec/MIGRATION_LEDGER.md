@@ -74,3 +74,12 @@
 | `docs/6-spec-drafts/tier-4-testing/02-swarm-tester-spec.md` | 33 | Phase 2 (Resolved) | `spec/templates/boids-benchmark/spec.md`, `conformance/scenarios/README.md` | `MIGRATED` | Resolved T4-02 (Boids flocking driver, WS contract, test tokens, metrics). |
 | `docs/6-spec-drafts/tier-4-testing/03-debug-canvas-spec.md` | 30 | Phase 5 (Tooling Gaps) | `spec/gaps/T4-03-debug-canvas-spec.md` | `MIGRATED` | Open gap `GAP(T4-03)` migrated to `spec/gaps/`. |
 | `docs/README.md` | 42 | Phase 0–5 (Navigation) | `spec/README.md` | `RETIRED` | Legacy documentation root index retired upon 100% migration cutover. |
+
+---
+
+## Intentional v2 Architectural Simplifications
+
+The following two legacy v1 draft mechanisms were deliberately simplified during v2 migration (all other legacy defaults and wire contracts were preserved verbatim):
+
+1. **Binary Parent-Retains-Half Split (`spec/protocols/split.md`, `spec/engine/mesh-controller/split-merge.md`):** Legacy drafts described spawning two fresh child Arbiters per split (`child_a`, `child_b`) and retiring the parent. v2 locks a **single-child binary split** where the parent retains `parent_bounds` and allocates one warm-pool `child_arbiter_id` for `child_bounds`, cutting warm-pool consumption and state-copy bandwidth in half while preserving zero-downtime surrogate catch-up (`SplitWalDelta`).
+2. **Retirement of `ApplyCrossServerAura` (`spec/engine/spatial-arbiter/projectiles.md`, `spec/engine/mesh-controller/global-events.md`):** Legacy `ApplyCrossServerAura` was an ARPG-specific internal message violating `BOUND-01`. In v2, persistent area effects use game-blind `ZoneActor` + `OpaqueRelay` (for border strips) and `GlobalEventRequest` / `GlobalEventEnvelope` (for wide-area multi-cell effects).

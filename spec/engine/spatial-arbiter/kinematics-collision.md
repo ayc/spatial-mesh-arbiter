@@ -102,14 +102,22 @@ if entity.core.knockback_vel != Vec2F(0, 0):
 | Swept segment | `query_segment_aabb(a: Vec2F, b: Vec2F) -> vec<Rect>` | Traverses all grid cells intersected by segment `[a, b]` using fixed-point slab/DDA traversal and returns unique intersecting obstacle `Rect` entries in deterministic order. |
 | Line-of-sight | `has_line_of_sight(a: Vec2F, b: Vec2F) -> bool` | Returns `true` iff `query_segment_aabb(a, b)` contains no blocking `Rect` whose segment slab parameter `t` lies in `[0, 1.0]`. |
 
-### 3.1 Deterministic Segment–AABB Slab Test
+### 3.1 Deterministic Segment–AABB Slab Test (Exact Integer Rational)
 
-For segment `P(t) = a + t * (b - a)` (`0 <= t <= 1.0`) and half-open obstacle `Rect(min, max)` (`min.x <= x < max.x`, `min.y <= y < max.y`):
+For segment `P(t) = a + t * d` (`d = b - a`, `0 <= t <= 1`) and half-open obstacle `Rect(min, max)` (`min.x <= x < max.x`, `min.y <= y < max.y`), implementations MUST evaluate slab intersection using **exact integer rationals** `(num, den)` with `den > 0` (zero floating point, zero premature Q32.32 division truncation that could miss exact inclusive corner touches such as `t = 1/3`):
 
+- Initialize `[t_enter, t_exit] = [0/1, 1/1]` with `enter_excl = false`, `exit_excl = false`.
 - On each axis `k ∈ {x, y}`:
-  - If `d_k == 0`: reject immediately if `a_k < min_k` or `a_k >= max_k` (strictly max-exclusive!).
-  - Otherwise compute `t0 = fx_div_trunc_sat(min_k - a_k, d_k)` and `t1 = fx_div_trunc_sat(max_k - a_k, d_k)`, narrow `[t_enter, t_exit]` using `min(t0, t1)` and `max(t0, t1)`. Track whether the entering boundary was the exclusive `max_k` edge (i.e. `d_k < 0` entering at `max_k`) or exiting at `max_k`.
-- Because `max` edges are **strictly exclusive**, a segment touching ONLY a `max.x` or `max.y` boundary without entering the interior (`t_enter == t_exit` at `max_k`, or `a_k == max_k` moving away with `d_k >= 0`, or `b_k == max_k` arriving from `>= max_k`) MUST NOT report intersection (`has_line_of_sight == true`). Specifically, intersect iff `t_enter <= t_exit`, `t_exit >= 0`, `t_enter <= fx_from_i32(1)`, AND the midpoint `t_mid = (max(0, t_enter) + min(1, t_exit)) / 2` satisfies `min.x <= P(t_mid).x < max.x` and `min.y <= P(t_mid).y < max.y` (or an endpoint `t ∈ {0, 1}` lies strictly inside `[min, max)`).
+  - If `d_k == 0`: reject immediately if `a_k < min_k` or `a_k >= max_k` (strictly max-exclusive).
+  - If `d_k > 0`: `ax_enter = (min_k - a_k, d_k, excl = false)`, `ax_exit = (max_k - a_k, d_k, excl = true)`.
+  - If `d_k < 0`: `ax_enter = (a_k - max_k, -d_k, excl = true)`, `ax_exit = (a_k - min_k, -d_k, excl = false)`.
+  - Compare rationals `(n1, d1)` vs `(n2, d2)` via exact integer cross-multiplication `n1 * d2` vs `n2 * d1` (`i128` for standard world bounds, widening if coordinates exceed `2^31` m).
+  - Narrow `t_enter = max(t_enter, ax_enter)` (on exact tie, `enter_excl = enter_excl or ax_enter.excl`).
+  - Narrow `t_exit = min(t_exit, ax_exit)` (on exact tie, `exit_excl = exit_excl or ax_exit.excl`).
+- After both axes, compute `cmp = t_enter.num * t_exit.den - t_exit.num * t_enter.den`:
+  - `cmp < 0`: non-empty interior overlap → **intersects (`true`)**.
+  - `cmp == 0`: single-point touch → intersects iff **`not enter_excl and not exit_excl`** (inclusive `min` corner touch returns `true`; any touch involving an exclusive `max.x` or `max.y` boundary returns `false`).
+  - `cmp > 0`: disjoint → **`false`**.
 - **LOS scope:** Other entities do **not** block LOS in the engine; LOS checks test static geometry only via `query_segment_aabb`. This eliminates any need for a separate LOS acceleration structure.
 
 ### 3.2 Intentional Hard Wall Rejection
@@ -142,18 +150,23 @@ function apply_soft_separation(entities_asc, static_grid, live_config, dilation_
             dy = fx_sub_sat(a.core.position.y, b.core.position.y)
             dist = fx_hypot_floor(dx, dy)
 
-            if dist > eps and dist < live_config.separation_radius:
-                // Proximity factor in (0, 1]: stronger push as distance shrinks
-                prox = fx_div_trunc_sat(
-                    fx_sub_sat(live_config.separation_radius, dist),
-                    live_config.separation_radius,
-                )
-                // Mass weighting: heavier entities yield less than lighter entities
+            if dist < live_config.separation_radius:
                 w_b = max(b.core.weight, 4294967)
                 mass_ratio = fx_div_trunc_sat(w_b, fx_add_sat(w_a, w_b))
+                if dist <= eps:
+                    // Deterministic coincident tie-break (DET-03): push along X by EntityId order.
+                    prox = fx_from_i32(1)
+                    nx = if id_a > id_b: fx_from_i32(1) else: fx_from_i32(-1)
+                    ny = 0
+                else:
+                    // Proximity factor in (0, 1]: stronger push as distance shrinks.
+                    prox = fx_div_trunc_sat(
+                        fx_sub_sat(live_config.separation_radius, dist),
+                        live_config.separation_radius,
+                    )
+                    nx = fx_div_trunc_sat(dx, dist)
+                    ny = fx_div_trunc_sat(dy, dist)
                 strength = fx_mul_floor_sat(prox, mass_ratio)
-                nx = fx_div_trunc_sat(dx, dist)
-                ny = fx_div_trunc_sat(dy, dist)
                 accum.x = fx_add_sat(accum.x, fx_mul_floor_sat(nx, strength))
                 accum.y = fx_add_sat(accum.y, fx_mul_floor_sat(ny, strength))
 
@@ -183,10 +196,12 @@ function apply_soft_separation(entities_asc, static_grid, live_config, dilation_
 
 ## 5. `CollisionGeometry` Overlap & Deterministic Trig Rules
 
-Canonical Q32.32 trigonometry (`fx_cos_rad`, `fx_sin_rad`) uses range reduction to `u ∈ [0, pi/2]` (`PI_Q32 = 13493037705`, `HALF_PI_Q32 = 6746518852`, `TWO_PI_Q32 = 26986075409`) and the 4-term fixed-point Taylor polynomial evaluated with `fx_mul_floor_sat`:
+Canonical Q32.32 trigonometry (`fx_cos_rad`, `fx_sin_rad`) uses range reduction of `theta` into `[0, TWO_PI_Q32)` (`PI_Q32 = 13493037705`, `HALF_PI_Q32 = 6746518852`, `TWO_PI_Q32 = 26986075409`) and dedicated 4-term fixed-point Taylor polynomials on `u ∈ [0, HALF_PI_Q32]` evaluated with `fx_mul_floor_sat` and exact `fx_div_trunc_sat`:
 
-- `cos_q1(u) = 1 - u^2/2 + u^4/24 - u^6/720` (divisors `2, 24, 720` via exact `fx_div_trunc_sat`), clamped to `[-1.0, 1.0]`.
-- `sin_rad(theta) = cos_rad(theta - HALF_PI_Q32)`.
+- `cos_q1(u) = 1 - u^2/2 + u^4/24 - u^6/720`, clamped to `[-1.0, 1.0]` (`fx_cos_rad(0) == 1.0` bit-exact).
+  - Quadrant map on `r = theta mod TWO_PI_Q32`: `[0, pi/2] -> +cos_q1(r)`, `(pi/2, pi] -> -cos_q1(pi - r)`, `(pi, 3pi/2] -> -cos_q1(r - pi)`, `(3pi/2, 2pi) -> +cos_q1(2pi - r)`.
+- `sin_q1(u) = u - u^3/6 + u^5/120 - u^7/5040`, clamped to `[-1.0, 1.0]` (`fx_sin_rad(0) == 0` and `fx_sin_rad(pi) == 0` bit-exact).
+  - Quadrant map on `r = theta mod TWO_PI_Q32`: `[0, pi/2] -> +sin_q1(r)`, `(pi/2, pi] -> +sin_q1(pi - r)`, `(pi, 3pi/2] -> -sin_q1(r - pi)`, `(3pi/2, 2pi) -> -sin_q1(2pi - r)`.
 - `deg_to_rad(deg) = fx_div_trunc_sat(fx_mul_floor_sat(deg, PI_Q32), fx_from_i32(180))`.
 
 Every projectile and zone hit check evaluates `CollisionGeometry` from [`spec/schemas/engine/primitives.yaml`](../../schemas/engine/primitives.yaml) centered at `origin: Vec2F` against `target_pos: Vec2F` with optional tolerance `tol: q32_32 >= 0` (typically `0` for strict queries or `live_config.ghost_anomaly_margin` for jitter-tolerant impact validation):

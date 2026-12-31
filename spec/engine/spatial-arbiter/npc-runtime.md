@@ -17,14 +17,14 @@ The engine is 100% blind to game-specific entity archetypes, behavior trees, agg
 
 ## 2. Static `NpcTier` Cadence Scheduling
 
-Every Arbiter-local autonomous entity is assigned a static `NpcTier` from [`spec/schemas/engine/entity_core.yaml`](../../schemas/engine/entity_core.yaml) at spawn time. Runtime promotion or demotion between tiers (or between Arbiter-local and external AI Node control) MUST NOT occur.
+Every Arbiter-local autonomous entity stores its static `NpcTier` in `EntityCore.npc_tier = Some(tier)` ([`spec/schemas/engine/entity_core.yaml`](../../schemas/engine/entity_core.yaml); `None` for player-controlled entities) at spawn time. Runtime promotion or demotion between tiers (or between Arbiter-local and external AI Node control) MUST NOT occur.
 
-| `NpcTier` | Tag | Decision Cadence | Movement Integration | Replication Cadence (Near/Mid/Far) | Scheduling Rule |
+| `NpcTier` | Tag | Decision Cadence (`tick_local_npc`) | Velocity Update / Kinematic Step | Replication Cadence (Near/Mid/Far) | Scheduling Rule |
 | :--- | ---: | :--- | :--- | :--- | :--- |
-| **`T0CombatCritical`** | `0` | `15 Hz` (`4` ticks) | `30 Hz` (`2` ticks) | `15 / 8 / 2 Hz` (**`>= 8 Hz`** near-field floor) | Boss phases, high-threat combat actors; highest scheduling and replication priority. |
-| **`T1LaneCreep`** | `1` | `10 Hz` (`6` ticks) | `20 Hz` (`3` ticks) | `10 / 5 / 1 Hz` | Lane creeps and active combat waves (`5 Hz` idle/march cadence allowed by template). |
-| **`T2Ambient`** | `2` | `2 Hz` (`30` ticks) | `10 Hz` (`6` ticks) | `5 Hz` / event-only | Ambient fauna and background world actors; first to degrade under bandwidth pressure. |
-| **`T3SocialStatic`** | `3` | `1 Hz` (`60` ticks) | `0 Hz` (static) | Event-only + optional `1 Hz` keepalive | Vendors, quest hubs, and static service NPCs. |
+| **`T0CombatCritical`** | `0` | `15 Hz` (`4` ticks) | `60 Hz` Euler step (`15 Hz` velocity refresh) | `15 / 8 / 2 Hz` (**`>= 8 Hz`** near-field floor) | Boss phases, high-threat combat actors; highest scheduling and replication priority. |
+| **`T1LaneCreep`** | `1` | `10 Hz` (`6` ticks) | `60 Hz` Euler step (`10 Hz` velocity refresh) | `10 / 5 / 1 Hz` | Lane creeps and active combat waves (`5 Hz` idle/march cadence allowed by template). |
+| **`T2Ambient`** | `2` | `2 Hz` (`30` ticks) | `60 Hz` Euler step (`2 Hz` velocity refresh) | `5 Hz` / event-only | Ambient fauna and background world actors; first to degrade under bandwidth pressure. |
+| **`T3SocialStatic`** | `3` | `1 Hz` (`60` ticks) | Static (`velocity = (0, 0)`) | Event-only + optional `1 Hz` keepalive | Vendors, quest hubs, and static service NPCs. |
 
 ### 2.1 Interest Rings & Replication Budget (Legacy Contract Restored)
 
@@ -35,10 +35,11 @@ Per-client NPC replication classifies visible NPCs into three distance rings wit
 
 ### 2.2 Deterministic Staggering
 
-To spread CPU load evenly across frames without introducing nondeterminism (`DET-03`), an entity with tier period `P` runs `tick_local_npc` on tick `current_tick` iff:
+To spread CPU load evenly across frames without introducing nondeterminism (`DET-03`), an entity with tier period `P` runs `tick_local_npc` on tick `current_tick` iff (extracting the 32-bit slot index from `[32-bit index | 32-bit generation]` so entities with the same generation distribute evenly across ticks):
 
 ```text
-(current_tick + entity_id) % P == 0
+slot_index = (entity_id >> 32) & 0x7FFF_FFFF
+(current_tick + slot_index) % P == 0
 ```
 
 - Entities scheduled on the same tick MUST be evaluated in **strictly ascending `EntityId` order** (`DET-02`).
@@ -50,11 +51,11 @@ To spread CPU load evenly across frames without introducing nondeterminism (`DET
 
 For each scheduled local autonomous entity with `core.is_active == true`:
 
-1. Check for an active, unexpired `AiDirective` targeting this `entity_id` (§4). If present, expose its opaque `payload: bytes` alongside the entity context for this tick.
+1. Expose any active, unexpired `AiDirective` targeting this `entity_id` (§4) via `world.get_ai_directive(entity_id)`.
 2. Invoke the pure game-plugin callback ([`../game-plugin/interface.md`](../game-plugin/interface.md)):
 
 ```text
-decision: NpcDecision = tick_local_npc(ctx, entity.core, entity.game_ext, neighbors, recorded_rng)
+decision: NpcDecision = tick_local_npc(ctx, entity.core, entity.game_ext, neighbors, world, recorded_rng)
 ```
 
 3. Apply `decision` deterministically:

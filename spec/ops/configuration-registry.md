@@ -45,14 +45,14 @@ All deterministic engine tuning knobs and memory guardrails are centralized in s
 
 | Canonical Key (`config.yaml`) | Type | Default | Operational Role |
 | :--- | :--- | :--- | :--- |
-| `proposal_bucket_capacity` | `u16` | `20` | Max burst tokens for per-entity action proposals ([`ingress-and-buckets.md`](../engine/spatial-arbiter/ingress-and-buckets.md)). |
+| `proposal_bucket_capacity` | `u16` | `24` | Max burst tokens for per-entity action proposals ([`ingress-and-buckets.md`](../engine/spatial-arbiter/ingress-and-buckets.md)). |
 | `proposal_bucket_refill_per_tick` | `u16` | `2` | Per-tick token refill rate (120 tokens/s at 60Hz). |
 | `movement_action_token_cost` | `u16` | `1` | Token cost for continuous movement proposals (`EngineAction::Movement`). |
 | `discrete_action_token_cost` | `u16` | `3` | Token cost for discrete action proposals (`EngineAction::GameIntent`). |
 | `max_event_age_ticks` | `u64` | `60` | Replay horizon for [`EventIdempotencyLedger`](../engine/spatial-arbiter/idempotency-ledger.md) (1s at 60Hz). |
 | `idempotency_bucket_capacity` | `u32` | `8192` | Max `(event_id, target_id)` keys per tick bucket; over-cap degrades fail-closed. |
-| `external_inbox_capacity` | `u32` | `4096` | Bounded Edge/AI proposal inbox capacity. |
-| `internal_inbox_capacity` | `u32` | `4096` | Bounded intra-mesh relay/handoff inbox capacity. |
+| `external_inbox_capacity` | `u32` | `5000` | Bounded Edge/AI proposal inbox capacity. |
+| `internal_inbox_capacity` | `u32` | `2000` | Bounded intra-mesh relay/handoff inbox capacity. |
 | `controller_inbox_capacity` | `u32` | `256` | Bounded Mesh Controller TCP command inbox capacity. |
 | `stale_proposals_capacity` | `u32` | `1000` | Bounded buffer for proposals awaiting topology/epoch sync. |
 

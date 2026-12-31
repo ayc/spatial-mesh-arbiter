@@ -147,6 +147,7 @@ types:
       - { id: 7, name: EntityNotFound }
       - { id: 8, name: Unauthenticated }
       - { id: 9, name: PayloadTooLarge }
+      - { id: 10, name: TopologyMismatch }
 
   EdgeAck:
     kind: record
@@ -167,7 +168,7 @@ types:
 
   EntityDeltaSnapshot:
     kind: record
-    doc: "Per-entity quantized state delta delivered to clients in WorldSnapshot (includes last_acked_client_seq for rollback)."
+    doc: "Per-entity quantized state delta delivered to clients in WorldSnapshot (includes last_acked_client_seq for rollback; up to 4096 B for self-view full game_ext)."
     fields:
       - { name: entity_id, type: EntityId }
       - { name: last_acked_client_seq, type: u32 }
@@ -175,7 +176,7 @@ types:
       - { name: velocity, type: NetVec2 }
       - { name: facing_quantized, type: i32 }
       - { name: is_active, type: bool }
-      - { name: game_ext_delta, type: bytes, max_len: 2048 }
+      - { name: game_ext_delta, type: bytes, max_len: 4096 }
 
   P2pVisualHint:
     kind: record
@@ -220,6 +221,7 @@ types:
           - { name: reject, type: EdgeReject }
       - id: 5
         name: WorldSnapshot
+        doc: "Byte-budgeted snapshot frame: Edge MUST chunk large observer sets into multiple WorldSnapshot frames for the same server_tick so every WebSocket frame stays <= MAX_CLIENT_WS_FRAME_BYTES (65536 B), placing the owned self-entity first."
         fields:
           - { name: server_tick, type: u64 }
           - { name: data_epoch, type: u32 }
@@ -230,7 +232,7 @@ types:
         name: MetaResponse
         fields:
           - { name: correlation_id, type: uuid }
-          - { name: payload, type: bytes, max_len: 32768 }
+          - { name: payload, type: bytes, max_len: 65000 }
       - id: 7
         name: VisualHint
         fields:

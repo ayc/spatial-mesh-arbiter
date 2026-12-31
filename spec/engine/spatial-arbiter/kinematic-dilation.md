@@ -107,7 +107,7 @@ function compute_blend_dilation(
 ```
 
 - `signed_distance` is the signed distance in meters (`q32_32`) from position `p: Vec2F` to the shared `Rect` boundary (negative inside source, zero on the seam, positive toward destination).
-- `position_next.x = fx_add_sat(position.x, fx_mul_floor_sat(velocity.x, effective))` (and symmetrically for `y`).
+- `position_next.x = fx_add_sat(position.x, fx_div_trunc_sat(fx_mul_floor_sat(velocity.x, effective), fx_from_i32(60)))` (and symmetrically for `y`, converting meters/second to meters/tick at 60Hz).
 - Handoff transitions (`Prepare -> Ack -> Commit`) transfer authority only; they MUST NOT rewrite `position` or `velocity` to force a dilation jump.
 - If `blend_width == 0`, `fx_div_trunc_sat` saturates deterministically per `ADR-0001`; valid configs SHOULD keep `blend_width > 0`.
 
@@ -125,24 +125,26 @@ Sample blend vectors (`source = 1.0`, `dest = 0.2`, `blend_width = 4.0`) from [`
 
 ## 5. Dilated vs. Non-Dilated Systems
 
-**Key rule:** Motion integration and elapsed-time counters scale by `effective_time` (or `effective` across seams). Instantaneous resolution, queue processing, and clock discipline always run at full rate.
+**Key rule:** Continuous kinematic motion (velocity, knockback, projectile travel, Ghost dead-reckoning) and continuous Q32.32 subjective-time accumulators scale by `effective_time` (or `effective` across seams). Discrete integer safety ceilings (`ttl_ticks`, `fuse_remaining_ticks`, `remaining_duration_ticks`, `ActiveStatusEffect.remaining_ticks`, `logout_fuse_ticks`, `MAX_EVENT_AGE_TICKS`), instantaneous resolution, queue processing, and clock discipline always advance at fixed 60Hz (`1` per tick).
 
 ### 5.1 Dilated Systems
 
 | System | Application Rule |
 | :--- | :--- |
-| **Entity & NPC movement** | `position` integrates `velocity * effective_time` via `fx_mul_floor_sat`. |
-| **Knockback displacement** | Knockback velocity integrates with `effective_time` through the same movement step. |
-| **Projectile travel** | `position` integrates `velocity * effective` using `compute_blend_dilation` near cell seams. |
-| **Game-plugin timers & cooldowns** | Cooldowns, activation timers, periodic effect intervals, and durations decrement by `effective_time` per tick (subjective entity time). |
-| **Edge Node prediction** | Local proxy prediction applies `my_dilation` so client motion and timing match the owning Arbiter. |
+| **Entity & NPC movement** | `position` integrates `(velocity * effective_time) / 60` via `fx_mul_floor_sat` and `fx_div_trunc_sat`. |
+| **Knockback displacement & decay** | `knockback_vel` decays by `1 - (1 - r) * effective_time` and displaces by `(knockback_vel * effective_time) / 60`. |
+| **Projectile travel** | `position` integrates `(velocity * effective) / 60` using `compute_blend_dilation` near cell seams. |
+| **Ghost dead-reckoning** | Neighbor Ghost extrapolation integrates `(velocity * neighbor.dilation_factor) / 60` so Ghosts track dilated neighbors accurately. |
+| **Q32.32 subjective accumulators** | Game-plugin timers that explicitly opt into subjective time (stored as `q32_32` accumulators) decrement by `effective_time` per tick. |
+| **Edge Node prediction** | Local proxy prediction applies `(velocity * effective_time) / 60` using `my_dilation` (and `compute_blend_dilation` near seams) so client motion matches the owning Arbiter. |
 
 ### 5.2 Non-Dilated Systems
 
 | System | Why Unscaled |
 | :--- | :--- |
 | **`current_tick` increment** | Global clock strictly advances at 60Hz (`DET-04`). |
-| **Action & impact magnitude resolution** | Discrete plugin outcomes resolve immediately at full magnitude when triggered; dilation alters *when* events occur, not *how strong* they are. |
+| **Discrete integer safety/TTL ceilings** | `ProjectileActor.ttl_ticks`, `fuse_remaining_ticks`, `ZoneActor.remaining_duration_ticks`, `ActiveStatusEffect.remaining_ticks`, `logout_fuse_ticks`, and `MAX_EVENT_AGE_TICKS` decrement by `1` per 60Hz tick so actors, buffs, and ledger horizons have deterministic upper-bound memory lifetimes (`MEM-01`). |
+| **Action & impact magnitude resolution** | Discrete plugin outcomes resolve immediately at full magnitude when triggered; dilation alters *speed of motion*, not *magnitude of discrete impacts*. |
 | **Inbox & relay processing** | All queued external, internal, and controller messages drain every tick up to bounded limits. |
 | **Interest management broadcasts** | Snapshot cadence remains fixed even when entities move smaller distances per tick. |
 | **Metronome clock discipline** | Slew correction toward the Controller heartbeat is never scaled by local density. |
@@ -170,4 +172,4 @@ This closes a self-correcting loop: higher density lowers `dilation_factor`, Edg
 - **No frame skipping:** Implementations MUST execute every simulation phase on every 60Hz tick; overload never defers or omits ticks.
 - **No hidden temporal state:** `recalculate_dilation` and `compute_blend_dilation` MUST be pure functions of their arguments with zero internal caches, smoothing filters, or floating-point instructions (`DET-01`, `DET-03`).
 - **No magnitude scaling:** Game templates MUST NOT multiply discrete outcome magnitudes by `dilation_factor`.
-- **No wall-clock timers:** Subjective timers MUST decrement by `effective_time` rather than `1` tick or wall-clock elapsed time.
+- **No wall-clock timers:** Neither engine nor game-plugin timers may read OS wall clocks; continuous subjective accumulators decrement by `effective_time` and discrete safety/TTL counters decrement by `1` per 60Hz tick.

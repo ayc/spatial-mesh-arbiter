@@ -11,7 +11,7 @@ This specification defines ARPG NPC archetypes, their mapping onto engine-blind 
 
 ## 1. NPC Archetypes & Engine `NpcTier` Mapping
 
-The engine assigns a static `NpcTier` (never changed at runtime) to Arbiter-local entities, or delegates control to an external AI Node sidecar. All local NPC logic runs inside the pure `GamePlugin::tick_local_npc` callback (`NO-IO-01`, `DET-03`), staggered deterministically by `(current_tick + entity_id) % period == 0` in ascending `EntityId` order (`DET-02`).
+The engine assigns a static `NpcTier` (stored in `EntityCore.npc_tier`, never changed at runtime) to Arbiter-local entities, or delegates control to an external AI Node sidecar. All local NPC logic runs inside the pure `tick_local_npc` callback (`NO-IO-01`, `DET-03`), staggered deterministically by `(current_tick + ((entity_id >> 32) & 0x7FFF_FFFF)) % period == 0` in ascending `EntityId` order (`DET-02`).
 
 | ARPG Archetype | Execution / `NpcTier` | Purpose | Threat Model | Cleanup / Despawn | Interaction Eligibility |
 | :--- | :--- | :--- | :--- | :--- | :--- |

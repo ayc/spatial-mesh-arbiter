@@ -12,7 +12,7 @@
 
 ## 1. Design Goals
 
-1. **Prove the plugin seam:** Implement all 9 callbacks of [`game-plugin/interface.md`](../../engine/game-plugin/interface.md) using only engine primitives and a 4-byte `game_ext` payload.
+1. **Prove the plugin seam:** Implement all 10 callbacks of [`game-plugin/interface.md`](../../engine/game-plugin/interface.md) using only engine primitives and a 6-byte `game_ext` payload.
 2. **Drive full mesh dynamics:** Combine deterministic flocking movement with a single kinetic pushback projectile intent so splits, merges, Ghost relays, handoffs, cross-boundary KiDi blending, and idempotency ledgers all execute under repeatable load.
 3. **Cross-language parity:** Produce bit-identical states and trajectories across Python, Rust, Blood, and other conforming engines using `q32_32` math ([`ADR-0001`](../../decisions/0001-deterministic-fixed-point-math.md)).
 
@@ -52,14 +52,41 @@ All flocking weights, radii, and speeds use `q32_32` raw values parsed from quot
 | `pulse_lifetime_ticks` | `120` | — (`u32`) | Projectile lifetime at 60Hz (2 seconds). |
 | `pulse_cooldown_base` | `30` | — (`u16`) | Cooldown ticks written into `pulse_cooldown_ticks`. |
 
-### 3.1 Per-Tick Steering Rule
+### 3.1 Exact Deterministic Q32.32 Steering Rule
 
-Inside `tick_local_npc`, each boid evaluates visible neighbors (locally owned entities plus local Ghosts) in **strictly ascending `EntityId` order** (`DET-02`):
+Inside `tick_local_npc`, each boid `a` evaluates visible neighbors `b` (locally owned entities plus local Ghosts, excluding `a`) in **strictly ascending `EntityId` order** (`DET-02`) using exact `ADR-0001` operators (`fx_add_sat`, `fx_sub_sat`, `fx_mul_floor_sat`, `fx_div_trunc_sat`, `fx_hypot_floor`):
 
-1. Accumulate separation, alignment (matching `flock_id`), and cohesion vectors using `fx_add_sat`, `fx_sub_sat`, `fx_mul_floor_sat`, and `fx_div_trunc_sat`.
-2. Combine weighted steering vectors into candidate velocity and clamp magnitude to `max_speed` via `fx_hypot_floor`.
-3. Decrement `pulse_cooldown_ticks` by `1` (saturating at `0`) each tick as the compact 4-byte `u16` rate-limit counter; full `q32_32` KiDi dilation ([`kinematic-dilation.md`](../../engine/spatial-arbiter/kinematic-dilation.md)) scales boid movement integration and pulse projectile travel.
-4. Return the updated velocity (m/s) and 6-byte `updated_game_ext` via `NpcDecision`; the engine performs `position` integration using `effective_time / 60`.
+```text
+sep = Vec2F(0, 0); align_sum = Vec2F(0, 0); align_cnt = 0; coh_sum = Vec2F(0, 0); coh_cnt = 0
+for b in neighbors_asc:
+    dx = fx_sub_sat(a.pos.x, b.pos.x); dy = fx_sub_sat(a.pos.y, b.pos.y)
+    dist = fx_hypot_floor(dx, dy)
+    if dist < separation_radius:
+        if dist == 0:
+            nx = if a.id > b.id: fx_from_i32(1) else: fx_from_i32(-1); ny = 0; prox = fx_from_i32(1)
+        else:
+            nx = fx_div_trunc_sat(dx, dist); ny = fx_div_trunc_sat(dy, dist)
+            prox = fx_div_trunc_sat(fx_sub_sat(separation_radius, dist), separation_radius)
+        sep.x = fx_add_sat(sep.x, fx_mul_floor_sat(nx, prox))
+        sep.y = fx_add_sat(sep.y, fx_mul_floor_sat(ny, prox))
+    if b.flock_id == a.flock_id and dist < alignment_radius:
+        align_sum = Vec2F(fx_add_sat(align_sum.x, b.vel.x), fx_add_sat(align_sum.y, b.vel.y))
+        align_cnt += 1
+    if b.flock_id == a.flock_id and dist < cohesion_radius:
+        coh_sum = Vec2F(fx_add_sat(coh_sum.x, b.pos.x), fx_add_sat(coh_sum.y, b.pos.y))
+        coh_cnt += 1
+
+align = if align_cnt > 0: (align_sum / fx_from_i32(align_cnt)) - a.vel else: Vec2F(0, 0)
+coh   = if coh_cnt   > 0: (coh_sum   / fx_from_i32(coh_cnt))   - a.pos else: Vec2F(0, 0)
+steer = sep * separation_weight + align * alignment_weight + coh * cohesion_weight
+vel   = a.vel + steer
+mag   = fx_hypot_floor(vel.x, vel.y)
+if mag > max_speed:
+    vel = vel * fx_div_trunc_sat(max_speed, mag)
+```
+
+- `tick_entity` (Step 6b) decrements `pulse_cooldown_ticks` by `1` (saturating at `0`) once per 60Hz tick for every active boid (player or NPC); full `q32_32` KiDi dilation ([`kinematic-dilation.md`](../../engine/spatial-arbiter/kinematic-dilation.md)) scales boid movement integration and pulse projectile travel.
+- `tick_local_npc` returns `desired_velocity = vel` (m/s) via `NpcDecision`; the engine performs `position` integration using `effective_time / 60`.
 
 ---
 
@@ -92,8 +119,8 @@ When `resolve_game_action` accepts `"0x0100"` (and `pulse_cooldown_ticks == 0`),
 
 ### 4.2 Impact & Relay Resolution
 
-- On `on_projectile_hit`, the projectile owner reads `force` (validating `game_schema_version == 1`), computes the pushback vector from `projectile.velocity` direction scaled by `fx_from_i32(force)`, and either mutates `victim_core.knockback_vel` (if local) or emits an entry in `ActionOutcome.outgoing_relays` (`OpaqueRelay`) carrying the 6-byte `[game_schema_version: u16 = 1][force: i32]` payload plus `target_id`, `event_id`, and `impact_tick`.
-- On `resolve_internal_relay`, the receiving Arbiter runs idempotency verification ([`idempotency-ledger.md`](../../engine/spatial-arbiter/idempotency-ledger.md)) on `(event_id, target_id)` in bucket `impact_tick % 60` before decoding `[game_schema_version, force]` and adding the deterministic kinetic impulse (along the normalized direction derived from `target_core.facing`) to `target_core.knockback_vel` via `fx_add_sat`.
+- On `on_projectile_hit`, the projectile owner reads `force` (validating `game_schema_version == 1`), normalizes `projectile.velocity` to unit direction `(dir_x, dir_y)` via `fx_hypot_floor` / `fx_div_trunc_sat`, and either mutates `victim_core.knockback_vel` by `fx_mul_floor_sat(dir, fx_from_i32(force))` (if local) or emits an entry in `ActionOutcome.outgoing_relays` (`OpaqueRelay`) carrying the **22-byte** little-endian payload `[game_schema_version: u16 = 1][dir_x: q32_32][dir_y: q32_32][force: i32]` plus `target_id`, `event_id`, and `impact_tick`.
+- On `resolve_internal_relay`, the receiving Arbiter runs idempotency verification ([`idempotency-ledger.md`](../../engine/spatial-arbiter/idempotency-ledger.md)) on `(event_id, target_id)` in bucket `impact_tick % 60` before decoding the 22-byte `[game_schema_version, dir_x, dir_y, force]` payload and adding the exact projectile-trajectory impulse `(dir_x * force, dir_y * force)` to `target_core.knockback_vel` via `fx_add_sat` — producing bit-identical knockback whether the impact occurs locally or across a cell seam.
 - Knockback decays and integrates purely through engine physics—no hit-point subtraction or combat math occurs.
 
 ---
@@ -104,10 +131,11 @@ When `resolve_game_action` accepts `"0x0100"` (and `pulse_cooldown_ticks == 0`),
 | :--- | :--- |
 | `validate_game_intent` | Accepts only `intent_id == "0x0100"` with exact 22-byte payload (`game_schema_version == 1`), non-zero aim vector, and `1 <= force <= 100`; rejects all others. |
 | `resolve_game_action` | Checks `pulse_cooldown_ticks == 0`, updates cooldown in `actor_ext`, and spawns the 6-byte `[game_schema_version = 1, force: i32]` pulse projectile. |
-| `resolve_internal_relay` | Decodes 6-byte `[game_schema_version = 1, force: i32]` and adds the kinetic impulse to `target_core.knockback_vel`. |
-| `on_projectile_hit` | Decodes 6-byte `[game_schema_version = 1, force: i32]` and emits local knockback mutation or cross-boundary `ActionOutcome.outgoing_relays` impulse. |
+| `resolve_internal_relay` | Decodes 22-byte `[game_schema_version = 1, dir_x, dir_y, force]` and adds the projectile-direction kinetic impulse to `target_core.knockback_vel`. |
+| `on_projectile_hit` | Decodes 6-byte `[game_schema_version = 1, force: i32]` and emits local knockback mutation or 22-byte cross-boundary `ActionOutcome.outgoing_relays` impulse. |
 | `on_global_event` | Applies a radial kinetic push from `event.payload` (`[game_schema_version = 1, force: i32]`) to `affected_entities` in ascending `EntityId` order. |
-| `tick_local_npc` | Runs the deterministic separation/alignment/cohesion step (§3.1) over `neighbors` and decrements `pulse_cooldown_ticks` in `NpcDecision.updated_game_ext`. |
+| `tick_entity` | Decrements `pulse_cooldown_ticks` by `1` (saturating at `0`) in `game_ext` for every active boid (player and NPC) once per 60Hz tick. |
+| `tick_local_npc` | Runs the deterministic separation/alignment/cohesion step (§3.1) over `neighbors` and returns `desired_velocity` in `NpcDecision`. |
 | `filter_ext_for_observer` | Returns the full 6-byte `subject_ext` unchanged (no hidden private fields). |
 | `build_initial_entity` | Initializes `EntityCore` at requested spawn coordinate with `move_speed = max_speed` (6.0 m/s), `is_active = true`, and 6-byte `game_ext`. |
 | `handle_hard_event` | No-op returning `Ok(())` (template stores no durable gameplay tables). |

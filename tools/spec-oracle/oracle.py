@@ -33,6 +33,8 @@ import yaml
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCHEMAS_DIR = REPO_ROOT / "spec" / "schemas"
 VECTORS_DIR = REPO_ROOT / "conformance" / "vectors"
+VERSION_FILE = REPO_ROOT / "spec" / "VERSION"
+WIRE_VERSION = int(yaml.safe_load(VERSION_FILE.read_text(encoding="utf-8"))["wire_protocol_version"])
 
 I64_MIN = -(1 << 63)
 I64_MAX = (1 << 63) - 1
@@ -44,6 +46,7 @@ HALF_PI_Q32 = 6746518852
 TWO_PI_Q32 = 26986075409
 MAX_FUTURE_SKEW_TICKS = 15
 FRAME_BUDGET_US = 16666
+SYNC_HEARTBEAT_INTERVAL_TICKS = 6  # 10 Hz canonical cadence (metronome.md §3)
 
 
 # ---------------------------------------------------------------------------
@@ -141,28 +144,49 @@ def deg_to_rad(deg: int) -> int:
     return fx_div_trunc_sat(fx_mul_floor_sat(deg, PI_Q32), fx_from_i32(180))
 
 
-def fx_cos_rad(theta: int) -> int:
-    """Canonical 4-term Q32.32 Taylor polynomial cosine with range reduction to [0, pi/2]."""
-    reduced = ((theta + PI_Q32) % TWO_PI_Q32) - PI_Q32
-    x = abs(reduced)
-    if x > HALF_PI_Q32:
-        sign = -1
-        u = fx_sub_sat(PI_Q32, x)
-    else:
-        sign = 1
-        u = x
+def _cos_q1(u: int) -> int:
     u2 = fx_mul_floor_sat(u, u)
     u4 = fx_mul_floor_sat(u2, u2)
     u6 = fx_mul_floor_sat(u4, u2)
     t2 = fx_div_trunc_sat(u2, fx_from_i32(2))
     t4 = fx_div_trunc_sat(u4, fx_from_i32(24))
     t6 = fx_div_trunc_sat(u6, fx_from_i32(720))
-    cos_u = fx_sub_sat(fx_add_sat(fx_sub_sat(ONE, t2), t4), t6)
-    return fx_clamp(cos_u * sign, -ONE, ONE)
+    return fx_clamp(fx_sub_sat(fx_add_sat(fx_sub_sat(ONE, t2), t4), t6), -ONE, ONE)
+
+
+def _sin_q1(u: int) -> int:
+    u2 = fx_mul_floor_sat(u, u)
+    u3 = fx_mul_floor_sat(u2, u)
+    u5 = fx_mul_floor_sat(u3, u2)
+    u7 = fx_mul_floor_sat(u5, u2)
+    t3 = fx_div_trunc_sat(u3, fx_from_i32(6))
+    t5 = fx_div_trunc_sat(u5, fx_from_i32(120))
+    t7 = fx_div_trunc_sat(u7, fx_from_i32(5040))
+    return fx_clamp(fx_sub_sat(fx_add_sat(fx_sub_sat(u, t3), t5), t7), -ONE, ONE)
+
+
+def fx_cos_rad(theta: int) -> int:
+    """Canonical 4-term Q32.32 Taylor polynomial cosine on [0, pi/2] (cos(0)==1 exact)."""
+    r = theta % TWO_PI_Q32
+    if r <= HALF_PI_Q32:
+        return _cos_q1(r)
+    if r <= PI_Q32:
+        return -_cos_q1(PI_Q32 - r)
+    if r <= PI_Q32 + HALF_PI_Q32:
+        return -_cos_q1(r - PI_Q32)
+    return _cos_q1(TWO_PI_Q32 - r)
 
 
 def fx_sin_rad(theta: int) -> int:
-    return fx_cos_rad(fx_sub_sat(theta, HALF_PI_Q32))
+    """Canonical 4-term odd Q32.32 Taylor polynomial sine on [0, pi/2] (sin(0)==0, sin(pi)==0 exact)."""
+    r = theta % TWO_PI_Q32
+    if r <= HALF_PI_Q32:
+        return _sin_q1(r)
+    if r <= PI_Q32:
+        return _sin_q1(PI_Q32 - r)
+    if r <= PI_Q32 + HALF_PI_Q32:
+        return -_sin_q1(r - PI_Q32)
+    return -_sin_q1(TWO_PI_Q32 - r)
 
 
 # ---------------------------------------------------------------------------
@@ -232,11 +256,23 @@ class IdempotencyLedger:
     def __init__(self, horizon: int = 60, bucket_capacity: int = 4) -> None:
         self.horizon = horizon
         self.buckets = [LedgerBucket(bucket_capacity) for _ in range(horizon)]
+        self.deferred_imports: list[tuple[int, list[tuple[str, int]], bool]] = []
         self.overflow_drop_count = 0
         self.merge_overflow_drop_count = 0
 
     def on_tick_start(self, current_tick: int) -> None:
         self.buckets[current_tick % self.horizon].clear()
+        # Drain deferred future imports AFTER clearing the expiring slot (idempotency-ledger.md §4).
+        still_deferred: list[tuple[int, list[tuple[str, int]], bool]] = []
+        due: list[tuple[int, list[tuple[str, int]], bool]] = []
+        for item in self.deferred_imports:
+            if item[0] <= current_tick:
+                due.append(item)
+            else:
+                still_deferred.append(item)
+        self.deferred_imports = still_deferred
+        for btick, entries, sat in sorted(due, key=lambda x: x[0]):
+            self.merge_bucket_snapshot(current_tick, btick, entries, source_saturated=sat)
 
     def try_record(self, current_tick: int, impact_tick: int, impact_id: str, target_id: int) -> str:
         if impact_tick > current_tick:
@@ -257,8 +293,14 @@ class IdempotencyLedger:
         entries: list[tuple[str, int]],
         source_saturated: bool = False,
     ) -> dict[str, Any]:
-        if current_tick >= bucket_tick and (current_tick - bucket_tick) >= self.horizon:
-            return {"imported": 0, "duplicates": 0, "overflows": 0, "saturated": False}
+        # Future-tick guard: never insert into a future slot before on_tick_start(bucket_tick) clears it.
+        if bucket_tick > current_tick:
+            if (bucket_tick - current_tick) > MAX_FUTURE_SKEW_TICKS:
+                return {"imported": 0, "duplicates": 0, "overflows": 0, "saturated": False, "deferred": False}
+            self.deferred_imports.append((bucket_tick, sorted(entries), source_saturated))
+            return {"imported": 0, "duplicates": 0, "overflows": 0, "saturated": source_saturated, "deferred": True}
+        if (current_tick - bucket_tick) >= self.horizon:
+            return {"imported": 0, "duplicates": 0, "overflows": 0, "saturated": False, "deferred": False}
         bucket = self.buckets[bucket_tick % self.horizon]
         imported = duplicates = overflows = 0
         for key in sorted(entries):
@@ -277,7 +319,25 @@ class IdempotencyLedger:
             "duplicates": duplicates,
             "overflows": overflows,
             "saturated": bucket.saturated_fail_closed,
+            "deferred": False,
         }
+
+    def import_entity_snapshot_keys(
+        self,
+        current_tick: int,
+        keys: list[tuple[str, int, int]],
+        recent_ledger_saturated: bool = False,
+    ) -> None:
+        """Import EntitySnapshot.recent_ledger_keys + recent_ledger_saturated fail-closed latch."""
+        by_tick: dict[int, list[tuple[str, int]]] = {}
+        for eid, tid, itick in keys:
+            by_tick.setdefault(itick, []).append((eid, tid))
+        for itick in sorted(by_tick):
+            self.merge_bucket_snapshot(current_tick, itick, by_tick[itick], source_saturated=False)
+        if recent_ledger_saturated:
+            lo = max(0, current_tick - (self.horizon - 1))
+            for t in range(lo, current_tick + 1):
+                self.buckets[t % self.horizon].saturated_fail_closed = True
 
 
 # ---------------------------------------------------------------------------
@@ -327,33 +387,41 @@ def rotated_box_overlaps_point(
 def query_segment_aabb(
     p0x: int, p0y: int, p1x: int, p1y: int, min_x: int, min_y: int, max_x: int, max_y: int
 ) -> bool:
-    """Deterministic Q32.32 slab test for half-open AABB [min_x, max_x) x [min_y, max_y)."""
-    t_enter = 0
-    t_exit = ONE
-    dx = fx_sub_sat(p1x, p0x)
-    dy = fx_sub_sat(p1y, p0y)
-    for p0, d, bmin, bmax in ((p0x, dx, min_x, max_x), (p0y, dy, min_y, max_y)):
+    """Exact integer-rational slab test for half-open AABB [min_x, max_x) x [min_y, max_y) (kinematics-collision.md §3.1)."""
+    t_enter_num, t_enter_den, enter_excl = 0, 1, False
+    t_exit_num, t_exit_den, exit_excl = 1, 1, False
+
+    for p0, p1, bmin, bmax in ((p0x, p1x, min_x, max_x), (p0y, p1y, min_y, max_y)):
+        d = p1 - p0
         if d == 0:
             if p0 < bmin or p0 >= bmax:
                 return False
+            continue
+        if d > 0:
+            ax_en_n, ax_en_d, ax_en_excl = bmin - p0, d, False
+            ax_ex_n, ax_ex_d, ax_ex_excl = bmax - p0, d, True
         else:
-            t0 = fx_div_trunc_sat(fx_sub_sat(bmin, p0), d)
-            t1 = fx_div_trunc_sat(fx_sub_sat(bmax, p0), d)
-            lo, hi = (t0, t1) if t0 <= t1 else (t1, t0)
-            if lo > t_enter:
-                t_enter = lo
-            if hi < t_exit:
-                t_exit = hi
-            if t_enter > t_exit:
-                return False
+            ax_en_n, ax_en_d, ax_en_excl = p0 - bmax, -d, True
+            ax_ex_n, ax_ex_d, ax_ex_excl = p0 - bmin, -d, False
 
-    def _in_half_open(t: int) -> bool:
-        px = fx_add_sat(p0x, fx_mul_floor_sat(dx, t))
-        py = fx_add_sat(p0y, fx_mul_floor_sat(dy, t))
-        return (min_x <= px < max_x) and (min_y <= py < max_y)
+        cmp_en = ax_en_n * t_enter_den - t_enter_num * ax_en_d
+        if cmp_en > 0:
+            t_enter_num, t_enter_den, enter_excl = ax_en_n, ax_en_d, ax_en_excl
+        elif cmp_en == 0:
+            enter_excl = enter_excl or ax_en_excl
 
-    t_mid = fx_div_trunc_sat(fx_add_sat(t_enter, t_exit), fx_from_i32(2))
-    return _in_half_open(t_mid) or _in_half_open(t_enter) or _in_half_open(t_exit)
+        cmp_ex = ax_ex_n * t_exit_den - t_exit_num * ax_ex_d
+        if cmp_ex < 0:
+            t_exit_num, t_exit_den, exit_excl = ax_ex_n, ax_ex_d, ax_ex_excl
+        elif cmp_ex == 0:
+            exit_excl = exit_excl or ax_ex_excl
+
+    cmp = t_enter_num * t_exit_den - t_exit_num * t_enter_den
+    if cmp < 0:
+        return True
+    if cmp == 0:
+        return (not enter_excl) and (not exit_excl)
+    return False
 
 
 def soft_separation_push(
@@ -409,78 +477,95 @@ def soft_separation_push(
     return (pax, pay, pbx, pby)
 
 
-def metronome_step(
-    local_tick: int,
-    controller_tick: int | None,
-    current_offset_us: int,
-    ticks_since_heartbeat: int,
-) -> dict[str, Any]:
-    """Negative-feedback metronome: -diff * 200 us/tick, clamp +-1000 us, slew 50 us/frame, loss decay 10 us/frame."""
-    degraded = ticks_since_heartbeat >= 600
-    ignored_outlier = False
-    if controller_tick is None:
-        if ticks_since_heartbeat >= 180:
-            # Decay monotonically toward 0 at 10 us/frame (metronome.md §4).
-            step = max(-10, min(10, -current_offset_us))
-            next_offset = current_offset_us + step
-        else:
-            next_offset = current_offset_us
-        return {
-            "next_offset_us": next_offset,
-            "ignored_outlier": False,
-            "degraded_warning": degraded,
-        }
+@dataclass
+class MetronomeState:
+    """Exact two-method state machine matching metronome.md §4.1–§4.2 verbatim."""
+    current_tick: int = 0
+    last_sync_heartbeat_tick: int = 0
+    target_frame_pacing_offset_micros: int = 0
+    frame_pacing_offset_micros: int = 0
+    metronome_degraded: bool = False
+    metronome_outlier_count: int = 0
+    gain_us_per_tick: int = 200  # Applied with negative sign in on_sync_heartbeat
 
-    diff = controller_tick - local_tick
-    if abs(diff) > 300:
-        ignored_outlier = True
-        desired = current_offset_us
-    else:
-        # Negative feedback: behind (diff > 0) -> negative offset -> shorter sleep -> catches up!
-        desired = max(-1000, min(1000, -(diff * 200)))
-    delta = max(-50, min(50, desired - current_offset_us))
-    next_offset = max(-1000, min(1000, current_offset_us + delta))
-    return {
-        "next_offset_us": next_offset,
-        "ignored_outlier": ignored_outlier,
-        "degraded_warning": degraded,
-    }
+    def on_sync_heartbeat(self, controller_tick: int) -> bool:
+        """Ingest SyncHeartbeat; returns True if ignored as outlier."""
+        diff = controller_tick - self.current_tick
+        if abs(diff) > 300:
+            self.metronome_outlier_count += 1
+            return True
+        self.last_sync_heartbeat_tick = self.current_tick
+        self.metronome_degraded = False
+        raw_target = -diff * self.gain_us_per_tick
+        self.target_frame_pacing_offset_micros = max(-1000, min(1000, raw_target))
+        return False
+
+    def update_metronome_correction(self) -> dict[str, Any]:
+        """Per-frame slew / loss decay matching metronome.md §4.2 (> 180 and > 600 strictly)."""
+        since_last = max(0, self.current_tick - self.last_sync_heartbeat_tick)
+        if since_last > 180:
+            self.target_frame_pacing_offset_micros = 0
+            mag = abs(self.frame_pacing_offset_micros)
+            step = min(mag, 10)
+            if self.frame_pacing_offset_micros > 0:
+                self.frame_pacing_offset_micros -= step
+            elif self.frame_pacing_offset_micros < 0:
+                self.frame_pacing_offset_micros += step
+        else:
+            delta = self.target_frame_pacing_offset_micros - self.frame_pacing_offset_micros
+            slew = max(-50, min(50, delta))
+            self.frame_pacing_offset_micros = max(-1000, min(1000, self.frame_pacing_offset_micros + slew))
+
+        if since_last > 600 and not self.metronome_degraded:
+            self.metronome_degraded = True
+        return {
+            "target_offset_us": self.target_frame_pacing_offset_micros,
+            "next_offset_us": self.frame_pacing_offset_micros,
+            "degraded_warning": self.metronome_degraded,
+        }
 
 
 def simulate_metronome_convergence(
     initial_lag_ticks: int = 10,
     max_ticks: int = 300,
-    gain_us_per_tick: int = -200,
+    gain_us_per_tick: int = 200,
+    heartbeat_interval_ticks: int = SYNC_HEARTBEAT_INTERVAL_TICKS,
 ) -> dict[str, Any]:
-    """Closed-loop 60Hz convergence proof: Arbiter starts behind by initial_lag_ticks."""
+    """Closed-loop 60Hz convergence proof using MetronomeState at canonical periodic heartbeat cadence."""
     ctrl_wall_us = 0
     arb_wall_us = 0
     ctrl_tick = 100 + initial_lag_ticks
-    arb_tick = 100
-    offset_us = 0
+    state = MetronomeState(
+        current_tick=100,
+        last_sync_heartbeat_tick=100,
+        gain_us_per_tick=gain_us_per_tick,
+    )
+    pending_hb: int | None = None
     converged_at_step: int | None = None
 
     for step in range(1, max_ticks + 1):
-        # Advance controller wall clock by 1 tick (16666 us) while arbiter sleeps 16666 + offset_us.
         ctrl_wall_us += FRAME_BUDGET_US
         ctrl_tick += 1
-        while arb_wall_us + (FRAME_BUDGET_US + offset_us) <= ctrl_wall_us:
-            arb_wall_us += FRAME_BUDGET_US + offset_us
-            arb_tick += 1
-            diff = ctrl_tick - arb_tick
-            desired = max(-1000, min(1000, diff * gain_us_per_tick))
-            delta = max(-50, min(50, desired - offset_us))
-            offset_us = max(-1000, min(1000, offset_us + delta))
-        if converged_at_step is None and abs(ctrl_tick - arb_tick) <= 1:
+        if step % heartbeat_interval_ticks == 0 or step == 1:
+            pending_hb = ctrl_tick
+        while arb_wall_us + (FRAME_BUDGET_US + state.frame_pacing_offset_micros) <= ctrl_wall_us:
+            arb_wall_us += FRAME_BUDGET_US + state.frame_pacing_offset_micros
+            state.current_tick += 1
+            if pending_hb is not None:
+                state.on_sync_heartbeat(pending_hb)
+                pending_hb = None
+            state.update_metronome_correction()
+        if converged_at_step is None and abs(ctrl_tick - state.current_tick) <= 1:
             converged_at_step = step
 
     return {
         "initial_lag_ticks": initial_lag_ticks,
         "max_sla_ticks": max_ticks,
-        "gain_us_per_tick": gain_us_per_tick,
+        "heartbeat_interval_ticks": heartbeat_interval_ticks,
+        "gain_us_per_tick": -gain_us_per_tick,
         "converged_at_controller_step": converged_at_step,
-        "final_tick_diff": ctrl_tick - arb_tick,
-        "final_offset_us": offset_us,
+        "final_tick_diff": ctrl_tick - state.current_tick,
+        "final_offset_us": state.frame_pacing_offset_micros,
     }
 
 
@@ -513,10 +598,13 @@ def validate_ghost_update(
     source_tick: int,
     movement_class: str,
     anomaly_margin: int = fx_parse_decimal("0.75"),
+    obstacles: list[tuple[int, int, int, int]] | None = None,
 ) -> str:
+    """Receiver-side T3-02 validation matching ghosts.md §3 verbatim (including static_grid sweep)."""
     if movement_class == "Teleport":
         return "AcceptSnap"
-    dt_ticks = min(max(source_tick - last_tick, 1), 15)
+    raw_gap = max(0, source_tick - last_tick)
+    dt_ticks = min(raw_gap, 15)
     margin = fx_mul_floor_sat(anomaly_margin, fx_from_i32(2)) if movement_class == "HighSpeed" else anomaly_margin
     base_speed = max(fx_hypot_floor(new_vx, new_vy), fx_hypot_floor(last_vx, last_vy))
     expected_max = fx_add_sat(
@@ -524,7 +612,14 @@ def validate_ghost_update(
         margin,
     )
     disp = fx_hypot_floor(fx_sub_sat(new_x, last_x), fx_sub_sat(new_y, last_y))
-    return "AcceptHealthy" if disp <= expected_max else "DegradeGhost"
+    anomaly = (disp > expected_max) or (movement_class == "HighSpeed")
+    if anomaly and obstacles:
+        for min_x, min_y, max_x, max_y in obstacles:
+            if query_segment_aabb(last_x, last_y, new_x, new_y, min_x, min_y, max_x, max_y):
+                return "DegradeGhost"
+    if movement_class == "Normal" and disp > expected_max:
+        return "DegradeGhost"
+    return "AcceptHealthy"
 
 
 # ---------------------------------------------------------------------------
@@ -540,10 +635,16 @@ class WireDecodeError(ValueError):
 class SchemaCodec:
     def __init__(self, schemas_dir: pathlib.Path = SCHEMAS_DIR) -> None:
         self.types: dict[str, dict[str, Any]] = {}
+        self.consts: dict[str, dict[str, Any]] = {}
         for sf in sorted(schemas_dir.rglob("*.yaml")):
             doc = yaml.safe_load(sf.read_text(encoding="utf-8"))
             for tname, tdef in (doc.get("types") or {}).items():
                 self.types[tname] = tdef
+                if tdef.get("kind") == "const_group":
+                    self.consts[tname] = {e["name"]: e["value"] for e in (tdef.get("values") or [])}
+
+    def const_value(self, group: str, name: str) -> Any:
+        return self.consts[group][name]
 
     def encode_type(self, type_expr: str, value: Any, max_len: int | None = None) -> bytes:
         t = type_expr.strip()
@@ -965,6 +1066,31 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         ],
     )
     post_merge_unknown = ledger.try_record(162, 161, "00000000-0000-4000-8000-000000000014", 4)
+
+    # Future-tick merge import deferral proof (bucket_tick=103 imported at current_tick=100):
+    # Must NOT be wiped when on_tick_start(103) clears slot 43!
+    fut_ledger = IdempotencyLedger(horizon=60, bucket_capacity=3)
+    fut_merge_res = fut_ledger.merge_bucket_snapshot(
+        current_tick=100,
+        bucket_tick=103,
+        entries=[("00000000-0000-4000-8000-000000000099", 77)],
+    )
+    for t in (101, 102, 103):
+        fut_ledger.on_tick_start(t)
+    fut_replay_at_103 = fut_ledger.try_record(103, 103, "00000000-0000-4000-8000-000000000099", 77)
+    assert fut_replay_at_103 == "Duplicate", fut_replay_at_103
+
+    # EntitySnapshot.recent_ledger_saturated fail-closed latch proof
+    sat_ledger = IdempotencyLedger(horizon=60, bucket_capacity=3)
+    sat_ledger.import_entity_snapshot_keys(
+        current_tick=200,
+        keys=[("00000000-0000-4000-8000-0000000000aa", 55, 199)],
+        recent_ledger_saturated=True,
+    )
+    sat_known = sat_ledger.try_record(200, 199, "00000000-0000-4000-8000-0000000000aa", 55)
+    sat_unknown = sat_ledger.try_record(200, 199, "00000000-0000-4000-8000-0000000000bb", 55)
+    assert sat_known == "Duplicate" and sat_unknown == "Overflow"
+
     emit(
         "idempotency_ledger.json",
         {
@@ -988,26 +1114,43 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
                 "expected_merge_result": merge_res,
                 "replay_dropped_key_at_tick_162_expected": post_merge_unknown,
             },
+            "future_tick_merge_deferral": {
+                "import_at_tick": 100,
+                "bucket_tick": 103,
+                "key": ["00000000-0000-4000-8000-000000000099", 77],
+                "expected_import_result": fut_merge_res,
+                "replay_after_on_tick_start_103_expected": fut_replay_at_103,
+            },
+            "entity_handoff_recent_ledger_saturated": {
+                "current_tick": 200,
+                "known_key_expected": sat_known,
+                "unknown_key_expected": sat_unknown,
+            },
         },
     )
 
-    # D. movement_drain_ordering.json
+    # D. movement_drain_ordering.json (stale before current + monotonic client_seq guard, tick-loop.md §3)
     stale_movements = [
-        {"actor_id": 200, "origin_tick": 98, "arrival_tick": 99, "x": fx_from_i32(10)},
-        {"actor_id": 100, "origin_tick": 97, "arrival_tick": 99, "x": fx_from_i32(5)},
+        {"actor_id": 200, "client_seq": 10, "origin_tick": 98, "arrival_tick": 99, "x": fx_from_i32(10)},
+        {"actor_id": 100, "client_seq": 5, "origin_tick": 97, "arrival_tick": 99, "x": fx_from_i32(5)},
+        # Actor 300 has a newer client_seq=12 buffered in stale_buffer than reordered UDP seq=10 in external_inbox!
+        {"actor_id": 300, "client_seq": 12, "origin_tick": 99, "arrival_tick": 99, "x": fx_from_i32(30)},
     ]
     fresh_movements = [
-        {"actor_id": 200, "origin_tick": 100, "arrival_tick": 100, "x": fx_from_i32(25)},
-        {"actor_id": 50, "origin_tick": 100, "arrival_tick": 100, "x": fx_from_i32(1)},
+        {"actor_id": 200, "client_seq": 11, "origin_tick": 100, "arrival_tick": 100, "x": fx_from_i32(25)},
+        {"actor_id": 50, "client_seq": 1, "origin_tick": 100, "arrival_tick": 100, "x": fx_from_i32(1)},
+        # Stale reordered UDP packet (client_seq=10 < 12) MUST NOT overwrite actor 300's seq=12!
+        {"actor_id": 300, "client_seq": 10, "origin_tick": 98, "arrival_tick": 100, "x": fx_from_i32(12)},
     ]
     coalesced: dict[int, dict[str, Any]] = {}
-    for item in stale_movements + fresh_movements:
-        prev = coalesced.get(item["actor_id"])
-        if prev is None or (item["origin_tick"], item["arrival_tick"]) >= (
-            prev["origin_tick"],
-            prev["arrival_tick"],
-        ):
-            coalesced[item["actor_id"]] = item
+    for queue in (
+        sorted(stale_movements, key=lambda p: (p["actor_id"], p["client_seq"])),
+        sorted(fresh_movements, key=lambda p: (p["actor_id"], p["client_seq"])),
+    ):
+        for item in queue:
+            prev = coalesced.get(item["actor_id"])
+            if prev is None or item["client_seq"] >= prev["client_seq"]:
+                coalesced[item["actor_id"]] = item
     expected_drain = [coalesced[aid] for aid in sorted(coalesced)]
     emit(
         "movement_drain_ordering.json",
@@ -1023,6 +1166,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
 
     # E. wire_frames/pilot_frames.json
     codec = SchemaCodec()
+    ghost_msg_type = codec.const_value("WireMessageType", "GHOST_UPDATE")
     vec2_val = {"x": fx_parse_decimal("12.5"), "y": fx_parse_decimal("-3.25")}
     vec2_bytes = codec.encode_type("Vec2F", vec2_val)
     assert codec.decode_strict("Vec2F", vec2_bytes) == vec2_val
@@ -1057,11 +1201,11 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     }
     ghost_payload = codec.encode_type("GhostUpdate", ghost_val)
     assert codec.decode_strict("GhostUpdate", ghost_payload) == ghost_val
-    ghost_envelope = wrap_envelope(wire_version=1, msg_type=10, payload=ghost_payload)
+    ghost_envelope = wrap_envelope(wire_version=WIRE_VERSION, msg_type=ghost_msg_type, payload=ghost_payload)
     test_key = bytes.fromhex("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
     rudp_datagram, rudp_tag = build_rudp_datagram(
         key=test_key,
-        wire_version=1,
+        wire_version=WIRE_VERSION,
         channel=0,  # Unreliable (dedicated per-channel seq space; ack fields reserved for ReliableUnordered)
         auth_epoch=3,
         sender_id=11,
@@ -1110,6 +1254,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "schema_version": 1,
             "profile": "wire",
             "generated_by": "tools/spec-oracle/oracle.py",
+            "wire_protocol_version": WIRE_VERSION,
             "valid_records": [
                 {"type": "Vec2F", "value": vec2_val, "hex": vec2_bytes.hex()},
                 {"type": "DilationConfig", "value": dilation_val, "hex": dilation_bytes.hex()},
@@ -1118,14 +1263,14 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             ],
             "authenticated_rudp_ghost_update": {
                 "hmac_key_hex": test_key.hex(),
-                "wire_version": 1,
+                "wire_version": WIRE_VERSION,
                 "channel": 0,
                 "auth_epoch": 3,
                 "sender_id": 11,
                 "seq": 99,
                 "ack_seq": 95,
                 "ack_bits": 15,
-                "envelope_msg_type": 10,
+                "envelope_msg_type": ghost_msg_type,
                 "payload_value": ghost_val,
                 "envelope_hex": ghost_envelope.hex(),
                 "expected_hmac_tag_hex": rudp_tag.hex(),
@@ -1160,6 +1305,8 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     box_cases = [
         # Axis-aligned box 4x2 centered at (0,0) -> (1.5, 0.5) inside
         {"ox": 0, "oy": 0, "width": fx_from_i32(4), "length": fx_from_i32(2), "rotation_rad": 0, "px": fx_parse_decimal("1.5"), "py": fx_parse_decimal("0.5"), "expected": True},
+        # Exact corner (1, 1) on zero-rotation 2x2 box -> requires sin(0)==0 bit-exact!
+        {"ox": 0, "oy": 0, "width": fx_from_i32(2), "length": fx_from_i32(2), "rotation_rad": 0, "px": fx_from_i32(1), "py": fx_from_i32(1), "expected": True},
         # Rotated 90 deg (pi/2): long axis now along Y -> (0.5, 1.8) inside, (1.8, 0.5) outside!
         {"ox": 0, "oy": 0, "width": fx_from_i32(4), "length": fx_from_i32(2), "rotation_rad": HALF_PI_Q32, "px": fx_parse_decimal("0.5"), "py": fx_parse_decimal("1.8"), "expected": True},
         {"ox": 0, "oy": 0, "width": fx_from_i32(4), "length": fx_from_i32(2), "rotation_rad": HALF_PI_Q32, "px": fx_parse_decimal("1.8"), "py": fx_parse_decimal("0.5"), "expected": False},
@@ -1180,6 +1327,10 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         {"p0x": fx_from_i32(6), "p0y": 0, "p1x": fx_from_i32(6), "p1y": fx_from_i32(10), "min_x": fx_from_i32(4), "min_y": fx_from_i32(4), "max_x": fx_from_i32(6), "max_y": fx_from_i32(6), "expected_blocked": False},
         # Horizontal segment starting at EXCLUSIVE max_x=6 moving outward -> NOT blocked!
         {"p0x": fx_from_i32(6), "p0y": fx_from_i32(5), "p1x": fx_from_i32(10), "p1y": fx_from_i32(5), "min_x": fx_from_i32(4), "min_y": fx_from_i32(4), "max_x": fx_from_i32(6), "max_y": fx_from_i32(6), "expected_blocked": False},
+        # Exact inclusive min-corner touch (0, 0) at irrational Q32.32 parameter t = 1/3 -> MUST be blocked!
+        {"p0x": fx_from_i32(-1), "p0y": fx_from_i32(1), "p1x": fx_from_i32(2), "p1y": fx_from_i32(-2), "min_x": 0, "min_y": 0, "max_x": ONE, "max_y": ONE, "expected_blocked": True},
+        # Exact EXCLUSIVE max-corner touch (1, 1) at t = 1/2 -> MUST NOT be blocked!
+        {"p0x": fx_from_i32(2), "p0y": 0, "p1x": 0, "p1y": fx_from_i32(2), "min_x": 0, "min_y": 0, "max_x": ONE, "max_y": ONE, "expected_blocked": False},
     ]
     for lc in los_cases:
         assert query_segment_aabb(lc["p0x"], lc["p0y"], lc["p1x"], lc["p1y"], lc["min_x"], lc["min_y"], lc["max_x"], lc["max_y"]) == lc["expected_blocked"]
@@ -1221,30 +1372,45 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         },
     )
 
-    # G. metronome_slew.json (Negative feedback + 10 us/frame loss decay + 300-tick closed-loop convergence SLA)
+    # G. metronome_slew.json (Exact 2-method state machine matching metronome.md §4 + 10Hz 300-tick SLA)
+    mstate = MetronomeState(current_tick=99, last_sync_heartbeat_tick=99)
     metro_cases = []
-    offset = 0
-    for local_tick, ctrl_tick, since_hb in [
-        (100, 110, 0),    # behind by 10 -> desired -1000, slewed -50 (shorter sleep catches up!)
-        (101, 111, 0),    # slewed -100
-        (102, 500, 0),    # +398 outlier -> ignored, holds -100
-        (103, 103, 0),    # aligned -> desired 0, slewed -50
-        (104, None, 180), # 3s heartbeat loss -> decays toward 0 at 10 us/frame (-40)
-        (105, None, 600), # 10s loss -> decays to -30 & sets degraded_warning=True
+    for local_tick, ctrl_tick in [
+        (100, 110),   # behind by 10 -> target=-1000, slewed -50 (shorter sleep catches up!)
+        (101, None),  # no heartbeat, continues slewing toward latched target=-1000 -> -100!
+        (102, 500),   # +398 outlier -> ignored, continues slewing toward latched target=-1000 -> -150
+        (103, 103),   # aligned -> target=0, slewed -100
+        (283, None),  # since_last == 180 (NOT > 180) -> still normal slew toward target=0 -> -50
+        (284, None),  # since_last == 181 (> 180) -> loss decay 10 us/frame -> -40
+        (703, None),  # since_last == 600 (NOT > 600) -> decays to -30, degraded=False
+        (704, None),  # since_last == 601 (> 600) -> decays to -20, degraded=True
     ]:
-        res = metronome_step(local_tick, ctrl_tick, offset, since_hb)
+        prev_off = mstate.frame_pacing_offset_micros
+        prev_tgt = mstate.target_frame_pacing_offset_micros
+        mstate.current_tick = local_tick
+        ignored = False
+        if ctrl_tick is not None:
+            ignored = mstate.on_sync_heartbeat(ctrl_tick)
+        since_last = max(0, mstate.current_tick - mstate.last_sync_heartbeat_tick)
+        res = mstate.update_metronome_correction()
+        res["ignored_outlier"] = ignored
         metro_cases.append(
             {
                 "local_tick": local_tick,
                 "controller_tick": ctrl_tick,
-                "prev_offset_us": offset,
-                "ticks_since_heartbeat": since_hb,
+                "prev_offset_us": prev_off,
+                "prev_target_offset_us": prev_tgt,
+                "ticks_since_heartbeat": since_last,
                 "expected": res,
             }
         )
-        offset = res["next_offset_us"]
 
-    conv = simulate_metronome_convergence(initial_lag_ticks=10, max_ticks=300, gain_us_per_tick=-200)
+    conv = simulate_metronome_convergence(
+        initial_lag_ticks=10,
+        max_ticks=300,
+        gain_us_per_tick=200,
+        heartbeat_interval_ticks=SYNC_HEARTBEAT_INTERVAL_TICKS,
+    )
     assert conv["converged_at_controller_step"] is not None and conv["converged_at_controller_step"] <= 300
     emit(
         "metronome_slew.json",
@@ -1252,9 +1418,12 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "schema_version": 1,
             "profile": "arbiter",
             "generated_by": "tools/spec-oracle/oracle.py",
+            "heartbeat_interval_ticks": SYNC_HEARTBEAT_INTERVAL_TICKS,
             "gain_us_per_tick": -200,
             "max_slew_us_per_frame": 50,
             "heartbeat_loss_decay_us_per_frame": 10,
+            "stale_threshold_gt_ticks": 180,
+            "degraded_threshold_gt_ticks": 600,
             "max_abs_offset_us": 1000,
             "outlier_threshold_ticks": 300,
             "cases": metro_cases,
@@ -1319,22 +1488,27 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         gc["expected_class"] = classify_ghost_movement(
             gc["delta_x"], gc["delta_y"], gc["vel_x"], gc["vel_y"], gc["discrete_teleport"]
         )
+    wall = [(fx_from_i32(1), fx_from_i32(-2), fx_from_i32(2), fx_from_i32(2))]
     ghost_val_cases = [
         # Normal 1-tick step at 6 m/s -> 0.1m <= 0.1 + 0.75 = 0.85m -> AcceptHealthy
-        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(6), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("0.1"), "new_y": 0, "new_vx": fx_from_i32(6), "new_vy": 0, "source_tick": 101, "movement_class": "Normal"},
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(6), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("0.1"), "new_y": 0, "new_vx": fx_from_i32(6), "new_vy": 0, "source_tick": 101, "movement_class": "Normal", "obstacles": []},
         # 10-tick lag spike moving at 12 m/s -> 2.0m <= 2.0 + 0.75 = 2.75m -> AcceptHealthy
-        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(12), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("2.0"), "new_y": 0, "new_vx": fx_from_i32(12), "new_vy": 0, "source_tick": 110, "movement_class": "Normal"},
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(12), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("2.0"), "new_y": 0, "new_vx": fx_from_i32(12), "new_vy": 0, "source_tick": 110, "movement_class": "Normal", "obstacles": []},
         # Excessive jump with Normal class (1.2m > 0.1 + 0.75 = 0.85m) -> DegradeGhost
-        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(6), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("1.2"), "new_y": 0, "new_vx": fx_from_i32(6), "new_vy": 0, "source_tick": 101, "movement_class": "Normal"},
-        # HighSpeed class doubles margin to 1.5m: 1.5m <= 18*1/60 + 1.5 = 1.8m -> AcceptHealthy
-        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(18), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("1.5"), "new_y": 0, "new_vx": fx_from_i32(18), "new_vy": 0, "source_tick": 101, "movement_class": "HighSpeed"},
-        # Explicit Teleport -> AcceptSnap
-        {"last_x": 0, "last_y": 0, "last_vx": 0, "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("50.0"), "new_y": 0, "new_vx": 0, "new_vy": 0, "source_tick": 101, "movement_class": "Teleport"},
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(6), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("1.2"), "new_y": 0, "new_vx": fx_from_i32(6), "new_vy": 0, "source_tick": 101, "movement_class": "Normal", "obstacles": []},
+        # HighSpeed class unobstructed dash (3.0m > 1.8m) with clear static_grid -> AcceptHealthy (ghosts.md §3!)
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(18), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("3.0"), "new_y": 0, "new_vx": fx_from_i32(18), "new_vy": 0, "source_tick": 101, "movement_class": "HighSpeed", "obstacles": []},
+        # HighSpeed class tunneling through static wall [1, 2) x [-2, 2) -> DegradeGhost (anti-tunnel sweep!)
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(18), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("3.0"), "new_y": 0, "new_vx": fx_from_i32(18), "new_vy": 0, "source_tick": 101, "movement_class": "HighSpeed", "obstacles": [list(r) for r in wall]},
+        # Explicit Teleport -> AcceptSnap (even across wall)
+        {"last_x": 0, "last_y": 0, "last_vx": 0, "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("50.0"), "new_y": 0, "new_vx": 0, "new_vy": 0, "source_tick": 101, "movement_class": "Teleport", "obstacles": [list(r) for r in wall]},
     ]
     for gv in ghost_val_cases:
+        obs = [tuple(r) for r in gv["obstacles"]]
         gv["expected_result"] = validate_ghost_update(
             gv["last_x"], gv["last_y"], gv["last_vx"], gv["last_vy"], gv["last_tick"],
             gv["new_x"], gv["new_y"], gv["new_vx"], gv["new_vy"], gv["source_tick"], gv["movement_class"],
+            obstacles=obs,
         )
     emit(
         "ghost_classification.json",
@@ -1370,11 +1544,22 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "last_movement_tick": 600,
         "is_active": True,
         "movement_class": "Normal",
+        "npc_tier": None,
     }
-    sample_core_2 = dict(sample_core, entity_id=20)
+    sample_core_2 = dict(sample_core, entity_id=20, npc_tier="T1LaneCreep")
     sample_bounds = {"min": {"x": 0, "y": 0}, "max": {"x": fx_from_i32(100), "y": fx_from_i32(100)}}
+    sample_left_bounds = {"min": {"x": 0, "y": 0}, "max": {"x": fx_from_i32(50), "y": fx_from_i32(100)}}
+    sample_right_bounds = {"min": {"x": fx_from_i32(50), "y": 0}, "max": {"x": fx_from_i32(100), "y": fx_from_i32(100)}}
+    sample_neighbor = {
+        "arbiter_id": 2,
+        "rtree_depth": 2,
+        "bounds": sample_right_bounds,
+        "udp_endpoint": "10.0.0.2:7000",
+        "tcp_endpoint": "10.0.0.2:7001",
+        "dilation_factor": fx_parse_decimal("0.8"),
+    }
     sample_proj_actor = {
-        "projectile_id": (2 << 32) | 5,
+        "projectile_id": (1 << 63) | (1 << 32) | 5,
         "owner_id": 10,
         "position": {"x": fx_from_i32(49), "y": fx_from_i32(20)},
         "velocity": {"x": fx_from_i32(18), "y": 0},
@@ -1385,16 +1570,23 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "ttl_ticks": 90,
         "origin_arbiter_id": 1,
         "impact_sequence": 0,
+        "hit_entities": [],
         "data_epoch": 2,
         "game_payload": "0100cafe",
     }
-    sample_proj_snap = {
+    sample_proj_snap_prepare = {
         "actor": sample_proj_actor,
         "source_arbiter_id": 1,
         "target_arbiter_id": 2,
         "handoff_tick": 605,
     }
-    sample_entity_snap = {
+    sample_proj_snap_commit = {
+        "actor": dict(sample_proj_actor, position={"x": fx_parse_decimal("49.6"), "y": fx_from_i32(20)}, ttl_ticks=88),
+        "source_arbiter_id": 1,
+        "target_arbiter_id": 2,
+        "handoff_tick": 607,  # Matches Commit.commit_tick == 607!
+    }
+    sample_entity_snap_prepare = {
         "record": {"core": sample_core, "game_ext": "0100aabb"},
         "source_arbiter_id": 1,
         "target_arbiter_id": 2,
@@ -1403,17 +1595,10 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "recent_ledger_keys": [
             {"event_id": "11111111-2222-4333-8444-555555555555", "target_id": 10, "impact_tick": 604}
         ],
+        "recent_ledger_saturated": False,
     }
+    sample_entity_snap_commit = dict(sample_entity_snap_prepare, handoff_tick=607)
 
-    client_env_val = {
-        "wire_version": 1,
-        "lane": "Action",
-        "client_seq": 42,
-        "client_tick": 600,
-        "intent_id": 1,
-        "event_id": "11111111-2222-4333-8444-555555555555",
-        "payload": "deadbeef",
-    }
     client_move_val = {
         "client_seq": 42,
         "move_dir_x": ONE,
@@ -1421,6 +1606,16 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "aim_x": ONE,
         "aim_y": 0,
         "flags": 1,
+    }
+    client_move_hex = codec.encode_type("ClientMovementInput", client_move_val).hex()
+    client_env_val = {
+        "wire_version": WIRE_VERSION,
+        "lane": "Action",
+        "client_seq": 42,
+        "client_tick": 600,
+        "intent_id": 1,
+        "event_id": "11111111-2222-4333-8444-555555555555",
+        "payload": client_move_hex,  # Actual canonical 40-byte ClientMovementInput!
     }
     action_prop_val = {
         "event_id": "11111111-2222-4333-8444-555555555555",
@@ -1453,6 +1648,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     }
     downstream_delta_val = {
         "variant": "EntityDelta",
+        "observer_entity_id": 10,
         "entity_id": 10,
         "server_tick": 601,
         "last_acked_client_seq": 42,
@@ -1465,7 +1661,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "data_epoch": 2,
         "bounds": sample_bounds,
         "dilation_factor": fx_parse_decimal("0.8"),
-        "neighbors": [],
+        "neighbors": [sample_neighbor],
         "redirect_arbiter_id": 2,
     }
     edge_ws_val = {
@@ -1486,15 +1682,90 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         ],
         "despawned": [99],
     }
-    ctrl_epoch_val = {
-        "variant": "PrepareDataEpoch",
-        "manifest": {
-            "new_epoch": 3,
-            "asset_uri": "https://cdn.example.invalid/epochs/v3.bin",
-            "sha256": "aa" * 32,
-        },
+    # Cover ALL 16 ControllerCommand variants!
+    sample_live_config = {
+        "combat_radius": fx_parse_decimal("45.0"),
+        "visible_radius": fx_parse_decimal("120.0"),
+        "max_spell_range": fx_parse_decimal("40.0"),
+        "keyframe_interval_ticks": 10,
+        "ghost_anomaly_margin": fx_parse_decimal("0.75"),
+        "ghost_high_speed_threshold": fx_parse_decimal("15.0"),
+        "ghost_teleport_distance": fx_parse_decimal("25.0"),
+        "ghost_degraded_ttl_ticks": 30,
+        "ghost_render_ttl_ticks": 120,
+        "separation_radius": fx_parse_decimal("1.5"),
+        "max_push_per_tick": fx_parse_decimal("0.3"),
+        "knockback_retention": fx_parse_decimal("0.85"),
+        "dilation": dilation_val,
     }
-    ctrl_abort_val = {"variant": "AbortPendingHandoffs", "crashed_arbiter_id": 7}
+    all_controller_cmds = [
+        {"variant": "AssignJurisdiction", "topology_epoch": 4, "start_tick": 600, "bounds": sample_left_bounds, "neighbors": [sample_neighbor]},
+        {"variant": "UpdateNeighbors", "topology_epoch": 5, "cutover_tick": 610, "neighbors": [sample_neighbor]},
+        {"variant": "BeginSplit", "split_id": "10000000-0000-4000-8000-000000000001", "topology_epoch": 5, "child_arbiter_id": 2, "child_tcp_endpoint": "10.0.0.2:7001", "parent_bounds": sample_left_bounds, "child_bounds": sample_right_bounds},
+        {"variant": "BeginMerge", "merge_id": "10000000-0000-4000-8000-000000000002", "topology_epoch": 6, "absorbing_arbiter_id": 1, "absorbing_tcp_endpoint": "10.0.0.1:7001", "merged_bounds": sample_bounds},
+        {"variant": "ExecuteGlobalEvent", "event": {"event_id": "10000000-0000-4000-8000-000000000003", "caster_id": 10, "execute_at_tick": 620, "center": {"x": 0, "y": 0}, "collision": {"variant": "Circle", "radius": fx_from_i32(80)}, "data_epoch": 2, "payload": "0100cafe"}},
+        {"variant": "PrepareDataEpoch", "manifest": {"new_epoch": 3, "asset_uri": "https://cdn.example.invalid/epochs/v3.bin", "sha256": "aa" * 32}},
+        {"variant": "UpdateLiveConfig", "config": sample_live_config},
+        {"variant": "RotateAuthKey", "auth_epoch": 4, "key": "bb" * 32},
+        {"variant": "SyncClock", "heartbeat": {"controller_tick": 605, "issued_unix_us": 1700000000000000, "auth_epoch": 4}},
+        {"variant": "DrainAndShutdown", "reason": 0},
+        {"variant": "AbortPendingHandoffs", "crashed_arbiter_id": 7},
+        {"variant": "CommitSplit", "split_id": "10000000-0000-4000-8000-000000000001", "topology_epoch": 5, "cutover_tick": 612},
+        {"variant": "FinalizeSplit", "split_id": "10000000-0000-4000-8000-000000000001"},
+        {"variant": "CommitMerge", "merge_id": "10000000-0000-4000-8000-000000000002", "topology_epoch": 6, "cutover_tick": 630},
+        {"variant": "FinalizeMerge", "merge_id": "10000000-0000-4000-8000-000000000002", "topology_epoch": 6},
+        {"variant": "EdgeNodeDead", "edge_node_id": 3, "affected_entities": [10, 20]},
+    ]
+    arbiter_ctrl_register = {
+        "variant": "RegisterArbiter",
+        "arbiter_id": 2,
+        "udp_endpoint": "10.0.0.2:7000",
+        "tcp_endpoint": "10.0.0.2:7001",
+        "data_epoch": 2,
+    }
+    arbiter_ctrl_split_ready = {
+        "variant": "SplitReady",
+        "split_id": "10000000-0000-4000-8000-000000000001",
+        "arbiter_id": 2,
+        "last_applied_tick": 609,
+    }
+    edge_ctrl_claim = {
+        "variant": "ClaimSessionRoute",
+        "entity_id": 10,
+        "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
+        "edge_node_id": 4,
+        "topology_epoch": 5,
+    }
+    split_wal_val = {
+        "split_id": "10000000-0000-4000-8000-000000000001",
+        "topology_epoch": 5,
+        "tick": 608,
+        "tick_seed": 987654321,
+        "entity_updates": [{"core": sample_core, "game_ext": "0100aabb"}],
+        "removed_entities": [],
+        "projectile_updates": [sample_proj_actor],
+        "removed_projectiles": [],
+        "zone_updates": [],
+        "removed_zones": [],
+        "pending_global_events": [],
+        "ledger_entries": [{"event_id": "33333333-4444-4555-8666-777777777777", "target_id": 10, "impact_tick": 608}],
+        "saturated_ledger_ticks": [],
+    }
+    merge_wal_val = {
+        "merge_id": "10000000-0000-4000-8000-000000000002",
+        "topology_epoch": 6,
+        "tick": 625,
+        "tick_seed": 123456789,
+        "entity_updates": [{"core": sample_core_2, "game_ext": "0100ccdd"}],
+        "removed_entities": [],
+        "projectile_updates": [],
+        "removed_projectiles": [sample_proj_actor["projectile_id"]],
+        "zone_updates": [],
+        "removed_zones": [],
+        "pending_global_events": [],
+        "ledger_entries": [],
+        "saturated_ledger_ticks": [624],
+    }
     opaque_relay_val = {
         "target_arbiter_id": 2,
         "event_id": "33333333-4444-4555-8666-777777777777",
@@ -1515,14 +1786,14 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "source_tick": 605,
         "commit_tick": 607,
         "prepare_expiry_tick": 667,
-        "snapshot": sample_proj_snap,
+        "snapshot": sample_proj_snap_prepare,
     }
     proj_commit_val = {
         "variant": "Commit",
         "handoff_id": "44444444-5555-4666-8777-888888888888",
         "handoff_seq": 1,
         "commit_tick": 607,
-        "final_snapshot": sample_proj_snap,
+        "final_snapshot": sample_proj_snap_commit,
     }
     ent_prepare_val = {
         "variant": "Prepare",
@@ -1532,14 +1803,14 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "source_tick": 605,
         "commit_tick": 607,
         "prepare_expiry_tick": 667,
-        "snapshot": sample_entity_snap,
+        "snapshot": sample_entity_snap_prepare,
     }
     ent_commit_val = {
         "variant": "Commit",
         "handoff_id": "55555555-6666-4777-8888-999999999999",
         "handoff_seq": 2,
         "commit_tick": 607,
-        "final_snapshot": sample_entity_snap,
+        "final_snapshot": sample_entity_snap_commit,
     }
     split_chunk_val = {
         "variant": "SnapshotChunk",
@@ -1548,6 +1819,15 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "chunk_index": 0,
             "total_chunks": 2,
             "chunk_bytes": "deadbeef",
+        },
+    }
+    split_wal_chunk_val = {
+        "variant": "WalDeltaChunk",
+        "chunk": {
+            "transfer_id": "66666666-7777-4888-8999-aaaaaaaaaaab",
+            "chunk_index": 0,
+            "total_chunks": 1,
+            "chunk_bytes": "01020304",
         },
     }
     merge_chunk_val = {
@@ -1595,8 +1875,12 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         encode_roundtrip("DownstreamPayload", downstream_delta_val),
         encode_roundtrip("DownstreamPayload", downstream_topo_val),
         encode_roundtrip("EdgeEnvelope", edge_ws_val),
-        encode_roundtrip("ControllerCommand", ctrl_epoch_val),
-        encode_roundtrip("ControllerCommand", ctrl_abort_val),
+        *[encode_roundtrip("ControllerCommand", cmd) for cmd in all_controller_cmds],
+        encode_roundtrip("ArbiterControlMessage", arbiter_ctrl_register),
+        encode_roundtrip("ArbiterControlMessage", arbiter_ctrl_split_ready),
+        encode_roundtrip("EdgeControlMessage", edge_ctrl_claim),
+        encode_roundtrip("SplitWalDelta", split_wal_val),
+        encode_roundtrip("MergeWalDelta", merge_wal_val),
         encode_roundtrip("OpaqueRelay", opaque_relay_val),
         encode_roundtrip("LedgerBucketSnapshot", ledger_bucket_val),
         encode_roundtrip("ProjectileHandoffMessage", proj_prepare_val),
@@ -1604,13 +1888,17 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         encode_roundtrip("EntityHandoffMessage", ent_prepare_val),
         encode_roundtrip("EntityHandoffMessage", ent_commit_val),
         encode_roundtrip("SplitHandoffMessage", split_chunk_val),
+        encode_roundtrip("SplitHandoffMessage", split_wal_chunk_val),
         encode_roundtrip("MergeHandoffMessage", merge_chunk_val),
         encode_roundtrip("MeshInternalEvent", mesh_keyframe_req_val),
         encode_roundtrip("SessionMapping", session_map_val),
         encode_roundtrip("DeadLetterRecord", dlq_val),
     ]
 
+    # Build oversized_client_env by mutating payload length prefix cleanly regardless of payload size
     client_env_bytes = bytes.fromhex(engine_valid[0]["hex"])
+    payload_len_offset = len(client_env_bytes) - (len(bytes.fromhex(client_move_hex)) + 4)
+    oversized_client_env = client_env_bytes[:payload_len_offset] + struct.pack("<I", 65001) + b"\x00"
     unsorted_outcome_bytes = (
         struct.pack("<I", 2)
         + codec.encode_type("EntityId", 20)
@@ -1634,7 +1922,6 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         + struct.pack("<I", 2)
         + b"\xff\xfe"
     )
-    oversized_client_env = client_env_bytes[:-8] + struct.pack("<I", 65001) + b"\x00"
 
     engine_malformed = [
         {
@@ -1772,9 +2059,20 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "reason": "ok",
     }
 
+    arpg_dot_pulse_val = {
+        "ability_id": 1004,
+        "base_damage": 120,
+        "damage_type_id": 1,
+        "caster_damage_multiplier": fx_parse_decimal("1.25"),
+        "armor_penetration_pct": fx_parse_decimal("0.1"),
+        "armor_penetration_flat": 5,
+        "is_crit": False,
+        "crit_multiplier": fx_parse_decimal("1.5"),
+    }
     arpg_valid = [
         encode_roundtrip("ArpgEntityExt", arpg_ext_val),
         encode_roundtrip("ArpgEntityDelta", arpg_delta_val),
+        encode_roundtrip("ArpgDotPulsePayload", arpg_dot_pulse_val),
         encode_roundtrip("AbilityCastPayload", arpg_cast_val),
         encode_roundtrip("ArpgMetaRequest", arpg_meta_val),
         encode_roundtrip("ArpgHardEvent", arpg_hard_val),

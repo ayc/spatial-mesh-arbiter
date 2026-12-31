@@ -41,12 +41,13 @@ For every `ClientEnvelope` on `ClientLane::Action` with `intent_id >= EngineInte
 
 1. Edge invokes the pure plugin callback `validate_game_intent(intent_id, game_payload, actor_id)` (`../game-plugin/interface.md`).
 2. On error, Edge MUST emit `EdgeEnvelope::Reject(EdgeReject)` with `RejectReason::UnknownIntent` (or mapped validation error) and MUST NOT transmit an `ActionProposal` to the Arbiter.
-3. On success, Edge wraps the validated payload in `ActionProposal { event_id, entity_id, client_tick, data_epoch, action: EngineAction::GameIntent { intent_id, payload } }`.
+3. On success, Edge wraps the validated payload in `ActionProposal { event_id, entity_id, client_tick, topology_epoch, data_epoch, action: EngineAction::GameIntent { intent_id, payload } }`.
 
 ### 3.2 Engine-Owned Actions
 
-- `EngineIntentId.MOVEMENT` (`"0x0001"`): Translates `ClientMovementInput` to `EngineAction::Movement { move_dir_x: q32_32, move_dir_y: q32_32, client_seq }` and updates local prediction (`prediction-rollback.md`).
+- `EngineIntentId.MOVEMENT` (`"0x0001"`): Steps local prediction (`prediction-rollback.md`) from `ClientMovementInput` and emits `EngineAction::Movement { client_seq, position, velocity, facing, aim_x, aim_y, flags }` inside `ActionProposal`.
 - `EngineIntentId.LOGOUT` (`"0x0002"`): Emits `EngineAction::InitiateLogout { is_safe_zone }` where `is_safe_zone` is derived from server-known zone bounds (never client-supplied).
+- **Session Route Failover (`EdgeControlMessage`):** On spawn or Edge crash resume (`../../protocols/edge-crash.md`), Edge sends `EdgeControlMessage::ClaimSessionRoute { entity_id, session_id, edge_node_id, topology_epoch }` (over `WireMessageType::EDGE_CONTROL_MESSAGE`, `RudpChannel::ReliableUnordered`) so the Arbiter updates its downstream route for `entity_id`; on graceful disconnect Edge emits `EdgeControlMessage::ReleaseSessionRoute`.
 
 ### 3.3 Authenticated Intra-Mesh RUDP
 
@@ -68,7 +69,7 @@ The Proxy Actor consumes `DownstreamPayload` variants from its owning Arbiter an
 
 | `DownstreamPayload` | Edge Proxy Action | Outbound `EdgeEnvelope` |
 | :--- | :--- | :--- |
-| `EntityDelta` | De-duplicate by monotonic `server_tick`, reconcile prediction (`prediction-rollback.md`), quantize `EntityCore` position/velocity to `NetVec2` and `facing` to `i32` (`facing_quantized`), carry `game_ext_delta` verbatim. | `WorldSnapshot` (`EntityDeltaSnapshot`) |
+| `EntityDelta` | Route by `observer_entity_id` to the target Proxy Actor, de-duplicate by monotonic `server_tick`, reconcile prediction (`prediction-rollback.md`), quantize `EntityCore` position/velocity to `NetVec2` (`WireQuantization.NET_COORD_SCALE = 100`) and `facing` to `i32` (`WireQuantization.FACING_QUANTIZED_SCALE = 10000`), carry `game_ext_delta` verbatim (`max_len: 4096`). | `WorldSnapshot` (`EntityDeltaSnapshot`) |
 | `EntityDespawn` | Remove entity from local interpolation buffer and append to snapshot `despawned` list. | `WorldSnapshot.despawned` |
 | `ActionAck` | Clear pending `event_id` entry; commit client-visible confirmation if needed. | `Ack` (or state delta) |
 | `ActionFailed` | Clear pending `event_id` entry; roll back optimistic client prediction and map `reason_code` to `RejectReason`. | `Reject(EdgeReject)` |
@@ -77,6 +78,6 @@ The Proxy Actor consumes `DownstreamPayload` variants from its owning Arbiter an
 
 ### 4.1 Snapshot Ordering & Bounds (`DET-02`, `MEM-01`)
 
-- Entities inside `EdgeEnvelope::WorldSnapshot.entities` MUST respect the `max_len: 512` bound (`despawned` `max_len: 256`) and be emitted in deterministic order (`../spatial-arbiter/interest-management.md`).
+- Entities inside `EdgeEnvelope::WorldSnapshot.entities` MUST respect the `max_len: 512` bound (`despawned` `max_len: 256`), be emitted in deterministic order (`../spatial-arbiter/interest-management.md`), and be **byte-budgeted** so the complete serialized WebSocket frame (including 8-byte `ADR-0004` header) NEVER exceeds `65536` bytes (self-entity first; overflow splits into follow-up `WorldSnapshot` frames).
 - `WorldSnapshot.server_tick` MUST advance monotonically per session; stale out-of-order downstream datagrams with older ticks MUST be discarded without regressing client state.
 - When `InitiateLogout` completes at the Arbiter or safe-zone teardown finishes, Edge sends `EdgeEnvelope::LogoutComplete { reason }` and closes the session (`../../protocols/spawn-and-logout.md`).

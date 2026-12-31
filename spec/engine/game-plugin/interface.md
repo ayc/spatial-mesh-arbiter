@@ -26,11 +26,12 @@ All simulation-path inputs and outputs use `q32_32` fixed-point values per [`ADR
 | Callback Signature | Host Context | Purity | Responsibility |
 | :--- | :--- | :--- | :--- |
 | `validate_game_intent(intent_id, game_payload, actor_id) -> Result<(), RejectCode>` | Edge ingress | Pure | Validates game-owned `intent_id` (range `"0x0100"–"0xFFFF"`), `game_schema_version: u16` LE prefix, and payload framing/bounds before forwarding a proposal toward an Arbiter. |
-| `resolve_game_action(ctx, actor_core, actor_ext, intent_id, game_payload, recorded_rng) -> ActionOutcome` | Arbiter `tick()` | Pure | Evaluates a validated game intent (`intent_id` + `game_payload`) owned by `actor_id` and returns proposed state mutations and follow-up effects. |
-| `resolve_internal_relay(ctx, target_core, target_ext, relay_payload, recorded_rng) -> ActionOutcome` | Arbiter `tick()` | Pure | Resolves an opaque cross-boundary relay delivered to a locally owned `target_id` after idempotency deduplication on `(event_id, target_id)`. |
-| `on_projectile_hit(ctx, projectile, victim_core, victim_ext, recorded_rng) -> ActionOutcome` | Arbiter `tick()` | Pure | Resolves collision of `projectile: ProjectileActor` against a locally owned entity using `projectile.game_payload`, `projectile.velocity`, and `projectile.owner_id`. |
-| `on_global_event(ctx, event, affected_entities, recorded_rng) -> ActionOutcome` | Arbiter `tick()` | Pure | Resolves a scheduled `event: GlobalEventEnvelope` (`center`, `caster_id`, `collision`, `payload`) against the ordered list of matching local entities (`affected_entities`, ascending `EntityId`). |
-| `tick_local_npc(ctx, npc_core, npc_ext, neighbors, recorded_rng) -> NpcDecision` | Arbiter `tick()` | Pure | Advances a locally simulated NPC by one dilated tick step using read-only `neighbors` (ascending `EntityId`) and returns velocity, facing, optional `updated_game_ext`, and optional action intent. |
+| `resolve_game_action(ctx, actor_core, actor_ext, intent_id, game_payload, world, recorded_rng) -> ActionOutcome` | Arbiter `tick()` | Pure | Evaluates a validated game intent (`intent_id` + `game_payload`) owned by `actor_id` with read-only spatial `world` queries and returns proposed state mutations and follow-up effects. |
+| `resolve_internal_relay(ctx, target_core, target_ext, relay_payload, world, recorded_rng) -> ActionOutcome` | Arbiter `tick()` | Pure | Resolves an opaque cross-boundary relay delivered to a locally owned `target_id` after idempotency deduplication on `(event_id, target_id)`. |
+| `on_projectile_hit(ctx, projectile, victim_core, victim_ext, world, recorded_rng) -> ActionOutcome` | Arbiter `tick()` | Pure | Resolves collision of `projectile: ProjectileActor` against a locally owned entity using `projectile.game_payload`, `projectile.velocity`, and `projectile.owner_id`. |
+| `on_global_event(ctx, event, affected_entities, world, recorded_rng) -> ActionOutcome` | Arbiter `tick()` | Pure | Resolves a scheduled `event: GlobalEventEnvelope` (`center`, `collision`, `payload`) against the ordered list of matching local entities (`affected_entities`, ascending `EntityId`). |
+| `tick_entity(ctx, entity_core, entity_ext, world, recorded_rng) -> ActionOutcome` | Arbiter `tick()` | Pure | Advances per-entity periodic game state (DoTs, HoTs, buffs, debuffs, cooldowns, fuses) once per 60Hz tick in Step 6b for every active owned entity (player and NPC) in ascending `EntityId` order. |
+| `tick_local_npc(ctx, npc_core, npc_ext, neighbors, world, recorded_rng) -> NpcDecision` | Arbiter `tick()` | Pure | Advances a locally simulated NPC's decision state on its scheduled `NpcTier` cadence using read-only `neighbors` (ascending `EntityId`) and `world` (including `world.get_ai_directive(npc_id)`) and returns velocity, facing, optional `updated_game_ext`, and optional action intent. |
 | `filter_ext_for_observer(subject_id, observer_id, subject_ext) -> bytes` | Interest management | Pure | Projects or redacts a subject's opaque `game_ext` bytes for a specific observer before snapshot serialization. |
 | `build_initial_entity(character_id, zone_id) -> (EntityCore, bytes)` | Meta spawn | Effectful (off-tick) | Loads persistent records and constructs the initial spatial `EntityCore` and opaque `game_ext` bytes for session spawn. |
 | `handle_hard_event(event_type, payload) -> Result<(), ConsumerError>` | Meta Event Bus | Effectful (off-tick) | Processes committed game-owned hard-state events from the Event Bus outside the 60Hz loop. |
@@ -39,6 +40,12 @@ All simulation-path inputs and outputs use `q32_32` fixed-point values per [`ADR
 
 - **`intent_id` (`u16`):** Engine-reserved IDs `"0x0000"–"0x00FF"` (`engine.movement`, `engine.logout`, `engine.ping`, `engine.pong`, `engine.telemetry`) are handled directly by the engine and MUST NOT be passed to `validate_game_intent` or `resolve_game_action`.
 - **`ctx` (Read-Only Tick Context):** Provides `current_tick: u64`, `data_epoch: u32`, `dilation_factor: q32_32`, `effective_time: q32_32`, `cell_bounds: Rect`, and read-only `LiveConfig` knobs from [`engine.config`](../../schemas/engine/config.yaml). It exposes no wall clock, OS RNG, sockets, or mutable global state.
+- **`world` (Read-Only `WorldView`):** Exposes pure deterministic read-only queries against the Arbiter's committed snapshot prior to the current callback:
+  - `get_entity(id: EntityId) -> option<(EntityCore, bytes)>` (locally owned entities)
+  - `get_ghost(id: EntityId) -> option<(GhostUpdate, u32 /* source_arbiter_id */)>` (border Ghosts for cross-boundary targeting & `OpaqueRelay` routing)
+  - `query_entities_in_geometry(origin: Vec2F, geom: CollisionGeometry) -> vec<EntityId>` (strictly ascending `EntityId`, covering local entities + non-duplicate Ghosts)
+  - `has_line_of_sight(a: Vec2F, b: Vec2F) -> bool` (static geometry LOS via `static_grid.query_segment_aabb`)
+  - `get_ai_directive(entity_id: EntityId) -> option<AiDirective>` (active unexpired subordinate override for `tick_local_npc`)
 - **`recorded_rng`:** Deterministic pre-recorded entropy token supplied per invocation. Identical `(state, inputs, recorded_rng)` MUST produce bit-identical return values across replays and architectures (`DET-03`).
 - **`affected_entities`:** Ordered strictly by ascending `EntityId` (`DET-02`). Each element carries the entity's current `EntityCore` and opaque `game_ext` bytes.
 - **`validate_game_intent` scope:** Rejects malformed lengths, unknown game `intent_id` values, or out-of-range fields with a deterministic `RejectCode` without mutating session state or performing I/O.
@@ -48,7 +55,7 @@ All simulation-path inputs and outputs use `q32_32` fixed-point values per [`ADR
 
 ## 3. `ActionOutcome` Semantics
 
-Every pure Arbiter gameplay callback (`resolve_game_action`, `resolve_internal_relay`, `on_projectile_hit`, `on_global_event`) returns an `ActionOutcome` value instead of mutating engine memory directly. The Arbiter applies the outcome after the callback returns, preserving lock-free isolation and deterministic ordering.
+Every pure Arbiter gameplay callback (`resolve_game_action`, `resolve_internal_relay`, `on_projectile_hit`, `on_global_event`, `tick_entity`) returns an `ActionOutcome` value instead of mutating engine memory directly. The Arbiter applies the outcome after the callback returns, preserving lock-free isolation and deterministic ordering.
 
 An `ActionOutcome` (canonical layout in [`engine.entity_core`](../../schemas/engine/entity_core.yaml)) contains seven bounded collections (each capped per `MEM-01`):
 
@@ -92,7 +99,7 @@ An `ActionOutcome` (canonical layout in [`engine.entity_core`](../../schemas/eng
 
 An implementation claiming conformance with `game-plugin` MUST demonstrate:
 
-1. Exact signature parity for all 9 callbacks (no trait-object or associated-type dependencies).
+1. Exact signature parity for all 10 callbacks (no trait-object or associated-type dependencies).
 2. Deterministic bit-identical `ActionOutcome` replay when fed identical inputs and `recorded_rng`.
 3. Ascending `EntityId` application order for `entity_mutations` and `affected_entities`.
 4. Passing execution of [`boids-benchmark`](../../templates/boids-benchmark/spec.md) through the same engine binary seam without engine modifications.

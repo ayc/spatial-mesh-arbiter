@@ -11,6 +11,7 @@ types:
     type: u16
     doc: "Canonical top-level ADR-0004 envelope msg_type registry. Decoders MUST reject unregistered values with UnknownMessageType."
     values:
+      - { name: RUDP_ACK_ONLY, value: 0, doc: "Empty payload ACK-only frame for RUDP ReliableUnordered (ADR-0006)" }
       - { name: CLIENT_ENVELOPE, value: 1, doc: "ClientEnvelope (Client -> Edge WebSocket)" }
       - { name: EDGE_ENVELOPE, value: 2, doc: "EdgeEnvelope (Edge -> Client WebSocket)" }
       - { name: ACTION_PROPOSAL, value: 3, doc: "ActionProposal (Edge/AI -> Arbiter RUDP)" }
@@ -18,6 +19,8 @@ types:
       - { name: CONTROLLER_COMMAND, value: 5, doc: "ControllerCommand (Controller -> Arbiter TCP)" }
       - { name: ARBITER_HEARTBEAT, value: 6, doc: "ArbiterHeartbeat (Arbiter -> Controller TCP)" }
       - { name: GLOBAL_EVENT_REQUEST, value: 7, doc: "GlobalEventRequest (Arbiter -> Controller TCP)" }
+      - { name: ARBITER_CONTROL_MESSAGE, value: 8, doc: "ArbiterControlMessage (Arbiter -> Controller TCP: register, heartbeat, split/merge ready, global event)" }
+      - { name: EDGE_CONTROL_MESSAGE, value: 9, doc: "EdgeControlMessage (Edge -> Arbiter RUDP: ClaimSessionRoute / ReleaseSessionRoute)" }
       - { name: GHOST_UPDATE, value: 10, doc: "GhostUpdate (Arbiter -> Arbiter RUDP Unreliable)" }
       - { name: MESH_INTERNAL_EVENT, value: 20, doc: "MeshInternalEvent (Arbiter <-> Arbiter RUDP)" }
       - { name: HARD_EVENT_RECORD, value: 30, doc: "HardEventRecord (Arbiter -> Event Bus)" }
@@ -64,13 +67,66 @@ types:
 
   NeighborRegion:
     kind: record
-    doc: "Spatial jurisdiction, endpoints, and current dilation factor for an adjacent Arbiter."
+    doc: "Spatial jurisdiction, R-Tree depth, endpoints, and current dilation factor for an adjacent Arbiter."
     fields:
       - { name: arbiter_id, type: u32 }
+      - { name: rtree_depth, type: u8, doc: "R-Tree leaf depth used for deterministic handoff jurisdiction tie-breaking (highest depth, then lowest arbiter_id)." }
       - { name: bounds, type: Rect }
       - { name: udp_endpoint, type: string, max_len: 128 }
       - { name: tcp_endpoint, type: string, max_len: 128 }
       - { name: dilation_factor, type: q32_32 }
+
+  ArbiterControlMessage:
+    kind: enum
+    tag_type: u8
+    doc: "Arbiter-to-Controller TCP control messages for warm-pool registration, heartbeats, split/merge readiness, and global event escalation."
+    variants:
+      - id: 0
+        name: RegisterArbiter
+        fields:
+          - { name: arbiter_id, type: u32 }
+          - { name: udp_endpoint, type: string, max_len: 128 }
+          - { name: tcp_endpoint, type: string, max_len: 128 }
+          - { name: data_epoch, type: u32 }
+      - id: 1
+        name: Heartbeat
+        fields:
+          - { name: heartbeat, type: ArbiterHeartbeat }
+      - id: 2
+        name: SplitReady
+        fields:
+          - { name: split_id, type: uuid }
+          - { name: arbiter_id, type: u32 }
+          - { name: last_applied_tick, type: u64 }
+      - id: 3
+        name: MergeReady
+        fields:
+          - { name: merge_id, type: uuid }
+          - { name: arbiter_id, type: u32 }
+          - { name: last_applied_tick, type: u64 }
+      - id: 4
+        name: GlobalEventRequest
+        fields:
+          - { name: request, type: GlobalEventRequest }
+
+  EdgeControlMessage:
+    kind: enum
+    tag_type: u8
+    doc: "Edge-to-Arbiter authenticated session route claim and release messages (supports seamless Edge crash failover)."
+    variants:
+      - id: 0
+        name: ClaimSessionRoute
+        fields:
+          - { name: entity_id, type: EntityId }
+          - { name: session_id, type: uuid }
+          - { name: edge_node_id, type: u32 }
+          - { name: topology_epoch, type: u32 }
+      - id: 1
+        name: ReleaseSessionRoute
+        fields:
+          - { name: entity_id, type: EntityId }
+          - { name: session_id, type: uuid }
+          - { name: edge_node_id, type: u32 }
 
   ArbiterHeartbeat:
     kind: record
@@ -111,6 +167,7 @@ types:
         name: AssignJurisdiction
         fields:
           - { name: topology_epoch, type: u32 }
+          - { name: start_tick, type: u64, doc: "Authoritative Controller tick used to bootstrap a fresh or crash-replacement Arbiter's local clock prior to metronome pacing." }
           - { name: bounds, type: Rect }
           - { name: neighbors, type: "vec<NeighborRegion>", max_len: 64 }
       - id: 1
@@ -249,11 +306,12 @@ types:
       - id: 0
         name: EntityDelta
         fields:
+          - { name: observer_entity_id, type: EntityId, doc: "Recipient observer whose filtered view is carried in game_ext_delta (enables multi-tenant Edge routing)." }
           - { name: entity_id, type: EntityId }
           - { name: server_tick, type: u64 }
           - { name: last_acked_client_seq, type: u32 }
           - { name: core, type: EntityCore }
-          - { name: game_ext_delta, type: bytes, max_len: 2048 }
+          - { name: game_ext_delta, type: bytes, max_len: 4096 }
       - id: 1
         name: EntityDespawn
         fields:
@@ -359,7 +417,7 @@ types:
 
   DeadLetterRecord:
     kind: record
-    doc: "Durable dead-letter envelope retaining failed Event Bus coordinates (ADR-0002) and original raw record (sized > max HardEventRecord)."
+    doc: "Durable dead-letter envelope retaining failed Event Bus coordinates (ADR-0002) and original raw record (sized > max HardEventRecord and max ArbiterCrashedEvent)."
     fields:
       - { name: event_id, type: uuid }
       - { name: source_topic, type: string, max_len: 128 }
@@ -370,4 +428,4 @@ types:
       - { name: error_code, type: u16 }
       - { name: error_message, type: string, max_len: 256 }
       - { name: failed_unix_us, type: u64 }
-      - { name: original_payload, type: bytes, max_len: 24576 }
+      - { name: original_payload, type: bytes, max_len: 40960 }

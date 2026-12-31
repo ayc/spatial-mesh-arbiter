@@ -122,7 +122,7 @@ On every tick (Step 10 of [`tick-loop.md`](tick-loop.md)):
 
 | State / Condition | Behavior |
 | :--- | :--- |
-| **`GhostQuality::Healthy`** | Dead-reckon position by adding `fx_div_trunc_sat(velocity, fx_from_i32(60))` (`q32_32` saturating addition, meters/sec → meters/tick) and update spatial lookup grid. |
+| **`GhostQuality::Healthy`** | Dead-reckon position by adding `fx_div_trunc_sat(fx_mul_floor_sat(velocity, neighbor.dilation_factor), fx_from_i32(60))` (`q32_32` saturating addition, scaling by `source_arbiter_id`'s cached `NeighborRegion.dilation_factor` so Ghosts track dilated neighbors accurately without running ahead) and update spatial lookup grid. |
 | **`GhostQuality::Degraded`** (`current_tick < degraded_until_tick`) | Hold position frozen at `last_valid_position` (zero extrapolation) to avoid tunneling artifacts until a reliable correction keyframe arrives. |
 | **Degraded TTL elapsed** (`current_tick >= degraded_until_tick`) | Remain at `last_valid_position` until either a fresh valid update restores `Healthy` or `ghost_render_ttl_ticks` expires. |
 | **Render TTL expiry** (`u64_sub_sat(current_tick, last_update_tick) > live_config.ghost_render_ttl_ticks`) | Remove Ghost from local memory and spatial index (default `120` ticks = 2.0s). Emit `DownstreamPayload::EntityDespawn` if previously sent to an Edge observer. |

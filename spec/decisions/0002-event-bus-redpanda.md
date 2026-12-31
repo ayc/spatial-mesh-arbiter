@@ -47,7 +47,7 @@ Broker auto-topic-creation MUST be disabled in conformance and production enviro
 ### 2.4 Dead-Letter Queue (DLQ) Contract
 
 - When a consumer exhausts its configured retry budget or encounters a poison record that cannot be decoded or applied, it MUST publish a structured `DeadLetterRecord` to the corresponding DLQ topic before advancing its offset.
-- Every `DeadLetterRecord` (defined canonically in `spec/schemas/`) MUST capture source metadata (`source_topic`, `source_partition`, `source_offset`, `event_id`, `consumer_group`), failure metadata (`error_code`, `error_message`, `failed_at_unix_ms`), and the raw offending `payload` bytes for deterministic offline triage and replay.
+- Every `DeadLetterRecord` (defined canonically in `spec/schemas/engine/envelopes.yaml`) MUST capture source metadata (`event_id`, `source_topic`, `source_partition`, `source_offset`, `consumer_service`), failure metadata (`attempt_count`, `error_code`, `error_message`, `failed_unix_us`), and the raw offending `original_payload` bytes (`max_len: 40960`, sized to hold worst-case `HardEventRecord` and `ArbiterCrashedEvent` payloads) for deterministic offline triage and replay.
 - Silent dropping of unprocessable events is forbidden.
 
 ## 3. Consequences

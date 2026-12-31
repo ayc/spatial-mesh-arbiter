@@ -19,8 +19,8 @@ Queue capacities are immutable startup guardrails configured via `BootConfig` in
 
 | Queue | `BootConfig` Field | Default | Producer / Transport | Overflow Policy (`MEM-02`) |
 | :--- | :--- | ---: | :--- | :--- |
-| `external_inbox` | `external_inbox_capacity` | `4096` | Edge Nodes / AI Nodes (`ActionProposal`) | Reject non-movement with `ActionFailed` (`RejectReason::QueueFull`, code `5`); drop/coalesce `Movement`. |
-| `internal_inbox` | `internal_inbox_capacity` | `4096` | Neighbor Arbiters (`MeshInternalEvent` over authenticated RUDP) | Fail closed: do not enqueue; increment `internal_inbox_drop_count`. Reliable RUDP sender retries; idempotency ledger absorbs duplicates. |
+| `external_inbox` | `external_inbox_capacity` | `5000` | Edge Nodes / AI Nodes (`ActionProposal`) | Reject non-movement with `ActionFailed` (`RejectReason::QueueFull`, code `5`); drop/coalesce `Movement`. |
+| `internal_inbox` | `internal_inbox_capacity` | `2000` | Neighbor Arbiters (`MeshInternalEvent` over authenticated RUDP) | Fail closed: do not enqueue; increment `internal_inbox_drop_count`. Reliable RUDP sender retries; idempotency ledger absorbs duplicates. |
 | `controller_inbox` | `controller_inbox_capacity` | `256` | Mesh Controller (`ControllerCommand` over TCP) | Apply TCP backpressure / increment `controller_inbox_overflow_count`. Never silently discard control-plane commands. |
 | `stale_proposals_buffer` | `stale_proposals_capacity` | `1000` | Holdover from prior `tick()` awaiting `data_epoch` | Reject non-movement with `ActionFailed` (`RejectReason::QueueFull`, code `5`); drop/coalesce `Movement`. |
 
@@ -43,7 +43,7 @@ Every external `ActionProposal` MUST pass a per-`EntityId` token bucket before e
 
 | Parameter | Source | Default | Meaning |
 | :--- | :--- | ---: | :--- |
-| `proposal_bucket_capacity` | `BootConfig` | `20` | Maximum burst tokens retained per entity. |
+| `proposal_bucket_capacity` | `BootConfig` | `24` | Maximum burst tokens retained per entity. |
 | `proposal_bucket_refill_per_tick` | `BootConfig` | `2` | Tokens replenished per elapsed Arbiter tick. |
 | `tokens` | Per-entity runtime (`u16`) | `proposal_bucket_capacity` | Current available tokens; initialized full on first arrival. |
 | `last_refill_tick` | Per-entity runtime (`u64`) | `current_tick` | Tick at which `tokens` was last replenished. |
@@ -72,9 +72,14 @@ function bucket_try_consume(bucket, now_tick: u64, cost: u16, cfg: BootConfig) -
 
 ---
 
-## 4. `data_epoch` Matching & Lag Buffering
+## 4. `topology_epoch` & `data_epoch` Matching & Lag Buffering
 
-Every `ActionProposal` carries `data_epoch: u32`, binding the intent to the exact game-data version used by the Edge Node during pre-validation. An Arbiter MUST never execute a proposal against the wrong `data_epoch`.
+Every `ActionProposal` carries both `topology_epoch: u32` and `data_epoch: u32`. An Arbiter MUST validate both epochs before executing a proposal:
+
+- **`topology_epoch` gate (Scenario E):**
+  - If `proposal.topology_epoch > current_topology_epoch`: this Arbiter has not yet received the latest `UpdateNeighbors` / `AssignJurisdiction` from the Mesh Controller. Buffer the proposal in `next_tick_stale_buffer` (subject to the same `max_event_age_ticks` and `stale_proposals_capacity` limits in §4.2, emitting explicit `ActionFailed` with `RejectReason::QueueFull` or `RejectReason::TopologyMismatch` on saturation or timeout — zero silent drops).
+  - If `proposal.topology_epoch < current_topology_epoch`: forward to the new owner if `entity_id` is inside an active split/merge `MAX_EVENT_AGE_TICKS` drain window; otherwise reject non-movement proposals with `ActionFailed` (`RejectReason::TopologyMismatch`) and drop movement silently.
+- **`data_epoch` gate (Scenario D):**
 
 | Condition | Action for Non-Movement (`GameIntent` / `InitiateLogout`) | Action for `Movement` |
 | :--- | :--- | :--- |

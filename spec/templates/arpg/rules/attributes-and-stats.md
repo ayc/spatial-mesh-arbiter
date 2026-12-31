@@ -71,8 +71,8 @@ The legacy contract decision `T2-02` (base offensive stats mutability) is **sett
 
 - **Base stats are immutable during Arbiter simulation.** The Arbiter MUST NOT mutate stored `ArpgEntityExt.offensive` or `ArpgEntityExt.defensive` in response to buffs, debuffs, procs, or combat math.
 - **Wholesale swap only from Meta.** Meta stat pushes atomically replace the base `OffensiveStats` / `DefensiveStats` records inside `ArpgEntityExt` (a wholesale replacement, never a field mutation merged with buff deltas).
-- **Buffs always layer non-destructively.** Temporary buffs and debuffs are stored solely as `ActiveStatusEffect` entries (`max_len: 12`) on `ArpgEntityExt` (strictly sized so full `ArpgEntityExt` + 2-byte `game_schema_version` fits within the engine's `4096`-byte `EntityRecord.game_ext` cap). When Meta swaps base gear mid-buff via `MeshInternalEvent::UpdateEntityStats`, active modifiers automatically layer over the new base on the next evaluation with zero stale-state bugs, and buff expiry requires only removing the `ActiveStatusEffect`.
-- **Compact observer projection (`ArpgEntityDelta`):** `filter_ext_for_observer` projects `ArpgEntityExt` into [`ArpgEntityDelta`](../../../schemas/templates/arpg/stats.yaml) (`<= 128` bytes, strictly within `EntityDeltaSnapshot.game_ext_delta`'s `2048`-byte cap).
+- **Buffs always layer non-destructively.** Temporary buffs and debuffs are stored solely as `ActiveStatusEffect` entries (`max_len: 12`) on `ArpgEntityExt` (max serialized size `3622` bytes + 2-byte `game_schema_version` prefix = `3624 <= 4096`-byte cap of `EntityRecord.game_ext`, `DownstreamPayload::EntityDelta.game_ext_delta`, and `EntityDeltaSnapshot.game_ext_delta`). When Meta swaps base gear mid-buff via `MeshInternalEvent::UpdateEntityStats`, active modifiers automatically layer over the new base on the next evaluation with zero stale-state bugs, and buff expiry requires only removing the `ActiveStatusEffect`.
+- **Compact third-party observer projection (`ArpgEntityDelta`):** `filter_ext_for_observer` returns full `ArpgEntityExt` (`<= 3624` bytes) for `subject_id == observer_id`, and projects third-party observers (`subject_id != observer_id`) into compact [`ArpgEntityDelta`](../../../schemas/templates/arpg/stats.yaml) (`68` bytes + 2-byte prefix = `70` bytes).
 
 ### 3.1 `OffensiveStats` & `DefensiveStats`
 
@@ -101,12 +101,12 @@ Legacy `FlatOffense`/`FlatDefense` and `MultOffense`/`MultDefense` map directly 
 
 ## 5. `ActiveStatusEffect` Ticking Semantics
 
-Each entry in `ArpgEntityExt.active_effects` carries `effect_id`, `kind` (`StatusEffectKind`: `Buff`, `Debuff`, `DamageOverTime`, `HealOverTime`, `CrowdControl`, `Stun`, `Slow`, `Stealth`, `Aura`, `Curse`, `Trigger`), `caster_id`, `remaining_ticks`, `next_pulse_tick`, `data_epoch`, `stacks`, `modifiers`, and optional opaque `pulse_payload` (`max_len: 64`, encoding compact pre-rolled pulse power/damage parameters).
+Each entry in `ArpgEntityExt.active_effects` carries `effect_id`, `kind` (`StatusEffectKind`: `Buff`, `Debuff`, `DamageOverTime`, `HealOverTime`, `CrowdControl`, `Stun`, `Slow`, `Stealth`, `Aura`, `Curse`, `Trigger`), `caster_id`, `remaining_ticks`, `next_pulse_tick`, `data_epoch`, `stacks`, `modifiers`, and optional opaque `pulse_payload` (`max_len: 64`, encoding the compact 46-byte [`ArpgDotPulsePayload`](../../../schemas/templates/arpg/stats.yaml) + 2-byte `game_schema_version` prefix = `48 <= 64` bytes).
 
-During the Arbiter status phase (before draining `internal_inbox` and `external_inbox`, per [`tick-loop.md`](../../../engine/spatial-arbiter/tick-loop.md)):
+During **Step 6b (`tick_entity`)** of [`tick-loop.md`](../../../engine/spatial-arbiter/tick-loop.md) (executed once per 60Hz tick for every active owned player and NPC in strictly ascending `EntityId` order):
 
 1. Iterate `active_effects` deterministically (`DET-02`).
-2. **Pulse check:** If `pulse_payload` is present and `current_tick >= next_pulse_tick`, decode the `CombatContext` pinned to `effect.data_epoch`, stamp `damage_origin = PeriodicEffect`, submit it to Phase 2 resolution on the owning entity (preserving `caster_id` for kill credit), and advance `next_pulse_tick` by the effect's pulse interval.
-3. **Duration decrement:** Decrement `remaining_ticks` by `1` (saturating). When `remaining_ticks == 0`, remove the effect; no stat rollback is needed because base stats were never mutated.
+2. **Pulse check:** If `pulse_payload` is present and `current_tick >= next_pulse_tick`, decode `ArpgDotPulsePayload` pinned to `effect.data_epoch`, construct the Phase 2 mitigation context with `damage_origin = PeriodicEffect` (preserving `caster_id` for kill credit), resolve damage/healing on the owning entity, and advance `next_pulse_tick` by `pulse_interval_ticks`.
+3. **Duration decrement:** Decrement `remaining_ticks` by `1` per 60Hz tick (saturating, per the non-dilated discrete safety/TTL ceiling rule in [`kinematic-dilation.md`](../../../engine/spatial-arbiter/kinematic-dilation.md) §5.2). When `remaining_ticks == 0`, remove the effect; no stat rollback is needed because base stats were never mutated.
 4. **Epoch pinning:** Active effects execute under the `data_epoch` captured when applied, preventing mid-duration balance patches from silently altering running DoTs or HoTs.
 5. **No network traffic:** Once applied, DoTs/HoTs and timed buffs tick completely locally on the owning Arbiter (`NO-IO-01`).

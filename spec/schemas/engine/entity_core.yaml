@@ -19,6 +19,7 @@ types:
       - { name: last_movement_tick, type: u64 }
       - { name: is_active, type: bool }
       - { name: movement_class, type: GhostMovementClass }
+      - { name: npc_tier, type: "option<NpcTier>", doc: "None for player-controlled entities; Some(tier) for NPCs (preserved across spawn, handoff, split, and merge)." }
 
   EntityRecord:
     kind: record
@@ -33,7 +34,7 @@ types:
     fields:
       - { name: entity_id, type: EntityId }
       - { name: core_delta, type: "option<EntityCore>" }
-      - { name: game_ext_delta, type: "option<bytes>", max_len: 2048 }
+      - { name: game_ext_delta, type: "option<bytes>", max_len: 4096 }
 
   SoftStateSnapshot:
     kind: record
@@ -56,6 +57,7 @@ types:
       - { name: collision, type: CollisionGeometry }
       - { name: homing_target, type: "option<EntityId>" }
       - { name: pierce_remaining, type: u16 }
+      - { name: hit_entities, type: "vec<EntityId>", max_len: 64, doc: "Ascending unique EntityIds already struck by this piercing projectile (prevents re-hitting the same victim on consecutive ticks)." }
       - { name: fuse_remaining_ticks, type: u32 }
       - { name: ttl_ticks, type: u32 }
       - { name: origin_arbiter_id, type: u32 }

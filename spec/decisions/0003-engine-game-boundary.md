@@ -49,7 +49,7 @@ Because the pre-v1 specification is unpublished, legacy decimal/unquoted IDs in 
 
 ## 5. Canonical Two-Stage `Movement` Shape
 
-This ADR resolves the three incompatible legacy movement shapes (`ActionPayload::Movement { position, velocity, rotation }`, `EngineAction::Movement { direction, speed_multiplier }`, and `SimulationInput { movement, aim, buttons }`) into two distinct, non-overlapping wire stages:
+This ADR resolves the three incompatible legacy movement shapes (retired `ActionPayload` position/velocity/rotation, retired `EngineAction` direction/speed-multiplier, and retired `SimulationInput` movement/aim/buttons) into two distinct, non-overlapping wire stages:
 
 | Stage | Record Name | Fields | Validation & Authority |
 | :--- | :--- | :--- | :--- |

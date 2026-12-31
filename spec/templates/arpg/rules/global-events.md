@@ -28,9 +28,9 @@ Designers do not mark spells as "global" manually. Whenever a cast ability's `Sp
 
 ## 2. Execution Inside `GamePlugin::on_global_event`
 
-On `current_tick >= event.execute_at_tick`, after the engine verifies `event.data_epoch == current_data_epoch` and gathers matching active local entities in **strictly ascending `EntityId` order** (`DET-02`), the Arbiter invokes `on_global_event(ctx, event_payload, affected_entities, recorded_rng)`:
+On `current_tick >= event.execute_at_tick`, after the engine resolves `event.data_epoch` (against the active or retained previous-epoch handle per [`data-epoch.md`](../../../engine/mesh-controller/data-epoch.md) §5) and gathers matching active local entities in **strictly ascending `EntityId` order** (`DET-02`), the Arbiter invokes `on_global_event(ctx, event, affected_entities, world, recorded_rng)`:
 
-1. **Decode & verify payload:** Parse `ArpgGlobalEventPayload` strictly; reject malformed frames without partial mutation (`NET-04`). Confirm `payload.context.data_epoch == ctx.data_epoch`.
+1. **Decode & verify payload:** Parse `ArpgGlobalEventPayload` from `event.payload` strictly; reject malformed frames without partial mutation (`NET-04`). Confirm `payload.context.data_epoch == event.data_epoch`.
 2. **Zone-spawning global event branch:** If `pulse_interval_ticks` and `duration_ticks` are both `Some(...)`, do NOT apply direct per-tick Controller broadcasts. Instead, emit a local `ZoneActor` descriptor in `ActionOutcome.spawn_zones` carrying an encoded `ArpgZonePayload` (using `payload.context`, `apply_on_enter`, `refresh_effect`, `target_filters`), scoped to this Arbiter's cell. The Arbiter then ticks the denial field locally with zero further Controller traffic.
 3. **Instantaneous target iteration (`DET-02`):** Otherwise, iterate `affected_entities` in the exact ascending `EntityId` order provided by the engine:
    - **Target filtering:** If `payload.target_filters` is non-empty, skip entities lacking a matching archetype/faction tag (for example, skipping players during a structure-only siege event).

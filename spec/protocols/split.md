@@ -19,7 +19,7 @@ The parent acts as a **zero-downtime surrogate** throughout streaming and catch-
 
 ### Phase 1: Controller Initiation (`BeginSplit`)
 1. Mesh Controller allocates `child_arbiter_id` from the warm pool (`../engine/mesh-controller/warm-pool.md`) in shadow mode.
-2. Controller sends `ControllerCommand::BeginSplit { split_id, child_arbiter_id, child_tcp_endpoint, parent_bounds, child_bounds }` over length-prefixed TCP (`ADR-0006` §2.1) to the parent Arbiter (and initializes `child_arbiter_id` with its split target).
+2. Controller sends `ControllerCommand::BeginSplit { split_id, topology_epoch, child_arbiter_id, child_tcp_endpoint, parent_bounds, child_bounds }` over length-prefixed TCP (`ADR-0006` §2.1) to the parent Arbiter (and initializes `child_arbiter_id` with its split target).
 
 ### Phase 2: `SplitSnapshot` (`SplitHandoffMessage::Prepare` / `SnapshotChunk`)
 1. Parent captures a deterministic point-in-time snapshot at `snapshot_tick` (stamped with `topology_epoch` and `data_epoch`) partitioned for `child_bounds` in **strictly ascending ID order** (`DET-02`):
@@ -31,10 +31,12 @@ The parent acts as a **zero-downtime surrogate** throughout streaming and catch-
 2. Parent streams `SplitSnapshot` over the direct TCP link (`child_tcp_endpoint`, `SplitHandoffMessage::Prepare`) or, when using RUDP (`MeshInternalEvent::SplitHandoff`), fragments the canonical binary snapshot into UDP-safe `SplitHandoffMessage::SnapshotChunk` frames (`chunk_bytes` `max_len: 32768`, well below the 65,507-byte UDP limit).
 3. Parent continues running 60Hz ticks as sole authoritative simulator (`NET-02`).
 
-### Phase 3: Continuous WAL Catch-Up (`SplitWalDelta`)
-1. For each tick `T > snapshot_tick`, parent emits `SplitHandoffMessage::WalDelta(SplitWalDelta)` containing `{ split_id, topology_epoch, tick: T, entity_updates, removed_entities, ledger_entries }` plus any recorded deterministic inputs/RNG (`DET-03`) needed for bit-identical convergence.
-2. Child applies `SplitSnapshot`, replays buffered `SplitWalDelta` frames in strict ascending `tick` order, and when synchronized sends `SplitHandoffMessage::Ack { split_id, last_applied_tick }`.
-3. Parent/child report readiness to the Mesh Controller.
+### Phase 3: Continuous Lossless WAL Catch-Up (`SplitWalDelta` / `WalDeltaChunk`)
+1. For each tick `T > snapshot_tick`, parent emits `SplitHandoffMessage::WalDelta(SplitWalDelta)` over `child_tcp_endpoint` (or fragments large deltas over RUDP via UDP-safe `SplitHandoffMessage::WalDeltaChunk(SnapshotChunk)` with `chunk_bytes <= 32768` bytes) carrying the complete authoritative per-tick state delta for `child_bounds`:
+   - `{ split_id, topology_epoch, tick: T, tick_seed, entity_updates, removed_entities, projectile_updates, removed_projectiles, zone_updates, removed_zones, pending_global_events, ledger_entries, saturated_ledger_ticks }`
+   - This lossless delta reproduces bit-identical post-tick entity, projectile, zone, global-event, and idempotency-ledger state (including `saturated_fail_closed` latches and recorded `tick_seed`, `DET-03`) without requiring input re-simulation.
+2. Child applies `SplitSnapshot`, applies buffered `SplitWalDelta` frames in strict ascending `tick` order (routing `ledger_entries` through the future-tick-guarded import rule in `../engine/spatial-arbiter/idempotency-ledger.md` §4), and when synchronized sends `SplitHandoffMessage::Ack { split_id, last_applied_tick }` to the parent and `ArbiterControlMessage::SplitReady { split_id, arbiter_id, last_applied_tick }` to the Mesh Controller.
+3. Once both parent and child confirm readiness via `ArbiterControlMessage::SplitReady`, the Mesh Controller schedules cutover.
 
 ### Phase 4: Atomic `Commit` at `cutover_tick`
 1. Mesh Controller assigns `cutover_tick` (with sufficient lead time for delivery), advances `topology_epoch`, and sends `ControllerCommand::CommitSplit`, `SplitHandoffMessage::Commit { split_id, topology_epoch, cutover_tick }`, and `ControllerCommand::UpdateNeighbors` to the parent, child, and adjacent siblings.

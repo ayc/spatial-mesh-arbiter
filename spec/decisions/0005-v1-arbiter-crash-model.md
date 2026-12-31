@@ -20,8 +20,8 @@ In **v1**, an Arbiter crash MUST be treated as a **total-loss event** for that A
 ### 2.1 Mandatory v1 Recovery Sequence
 
 1. **Crash Detection:** When heartbeats from an Arbiter stop beyond the configured miss threshold (default: 3 consecutive missed heartbeats), the Mesh Controller MUST declare the Arbiter dead and remove it from the active topology.
-2. **Handoff Abort (`NET-02`):** The Controller MUST issue `AbortPendingHandoffs` naming the crashed Arbiter to all neighboring Arbiters. Neighbors MUST purge all uncommitted prepared shadows sourced from the crashed Arbiter without promoting them to authoritative ownership.
-3. **Topology Repair & Ghost Cleanup:** The Controller MUST issue `UpdateTopology` expanding surviving neighbor bounds to cover the dead cell's region. Neighbors MUST garbage-collect Ghost entities owned by the dead Arbiter.
+2. **Handoff Abort (`NET-02`):** The Controller MUST issue `ControllerCommand::AbortPendingHandoffs` naming the crashed Arbiter (`crashed_arbiter_id`) to all neighboring Arbiters. Neighbors MUST purge all uncommitted prepared shadows sourced from the crashed Arbiter without promoting them to authoritative ownership.
+3. **Topology Repair & Ghost Cleanup:** The Controller MUST issue `ControllerCommand::AssignJurisdiction` (to allocate a replacement Arbiter from the warm pool or expand surviving neighbor bounds) and `ControllerCommand::UpdateNeighbors` (to adjacent cells) to cover the dead cell's region. Neighbors MUST garbage-collect Ghost entities owned by the dead Arbiter.
 4. **Event Bus Notification:** The Controller MUST publish `ArbiterCrashedEvent` to `controller.mesh.events` (`ADR-0002`).
 5. **Client Reconnect & Transaction Refund:** Disconnected clients re-enter the world through the standard Meta Spawn Handshake. Meta's reconciliation service MUST resolve in-flight `PendingTransaction` records associated with the crashed Arbiter (refunding durable items/resources into the Recovery Inbox) so economic integrity is preserved.
 

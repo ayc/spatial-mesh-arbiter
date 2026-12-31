@@ -13,6 +13,11 @@ The Spatial Arbiter simulates `ProjectileActor` and `ZoneActor` instances strict
 
 Every projectile and zone obeys the **Single-Simulator Invariant (`NET-02`)**: on any given tick, at most one Arbiter advances an actor's state or invokes game-plugin callbacks for it.
 
+### 1.1 Deterministic Transient ID & `impact_id` Allocation (`DET-03`)
+
+- **Transient actor IDs:** Arbiters allocate `projectile_id` and `zone_id` locally using `(1u64 << 63) | ((u64(arbiter_id) & 0x7FFF_FFFF) << 32) | u64(local_seq)` (`local_seq: u32` monotonic per Arbiter, starting at `1`). Because Meta-minted persistent `EntityId`s leave bit `63 == 0`, transient actor IDs are globally unique across splits, merges, and handoffs without coordinating with Meta.
+- **Deterministic `impact_id` (`uuid`):** Whenever a projectile or zone emits a cross-boundary `OpaqueRelay` or `HardEventRecord`, its `impact_id` is derived deterministically as `SHA-256("SMA-IMPACT-V1" || u64_le(actor_id) || u32_le(impact_sequence) || u64_le(current_tick))[0..16]` (setting RFC 4122 version/variant bits if formatted as UUIDv5-style bytes). Identical replay tuples produce bit-identical `impact_id` values (`DET-03`).
+
 ---
 
 ## 2. `ProjectileActor` Simulation
@@ -50,10 +55,10 @@ After motion integration:
 
 For each armed projectile, collect candidate targets whose positions satisfy `CollisionGeometry` overlap ([`kinematics-collision.md`](kinematics-collision.md) §5) with `tolerance = live_config.ghost_anomaly_margin`:
 
-1. **Authoritative local targets:** Iterate owned entities in **strictly ascending `EntityId` order** (`DET-02`). Skip `entity_id == projectile.owner_id` and any entity with `core.is_active == false`.
-   - For each overlapping victim, increment `projectile.impact_sequence += 1`, invoke `on_projectile_hit(ctx, projectile, victim.core, victim.game_ext, recorded_rng)` ([`../game-plugin/interface.md`](../game-plugin/interface.md)), and apply the returned `ActionOutcome` in ascending `EntityId` order.
-   - Decrement `pierce_remaining` **after** registering the hit (`pierce_remaining = u16_sub_sat(pierce_remaining, 1)`). `pierce_remaining` counts **remaining hits allowed before despawn** (`pierce_remaining == 1` means single-hit: first hit decrements `1 -> 0` and immediately removes the projectile; `pierce_remaining == 0` is treated identically as single-hit and removes on first hit). Stop evaluating further victims once `pierce_remaining == 0`.
-2. **Ghost targets (cross-boundary):** Check overlapping Ghost entities (excluding `owner_id`). On hit, increment `projectile.impact_sequence += 1`, derive deterministic `impact_id` from `(projectile.projectile_id, projectile.impact_sequence, current_tick)`, and reserve `(impact_id, ghost.entity_id)` in the [Event Idempotency Ledger](idempotency-ledger.md).
+1. **Authoritative local targets:** Iterate owned entities in **strictly ascending `EntityId` order** (`DET-02`). Skip `entity_id == projectile.owner_id`, any entity with `core.is_active == false`, and any `entity_id` already recorded in `projectile.hit_entities` (`max_len: 64`, preventing a piercing projectile from hitting the same entity on consecutive ticks while traversing its bounding radius).
+   - For each overlapping victim, append `entity_id` to `projectile.hit_entities`, increment `projectile.impact_sequence += 1`, invoke `on_projectile_hit(ctx, projectile, victim.core, victim.game_ext, world, recorded_rng)` ([`../game-plugin/interface.md`](../game-plugin/interface.md)), and apply the returned `ActionOutcome` in ascending `EntityId` order.
+   - Decrement `pierce_remaining` **after** registering the hit (`pierce_remaining = u16_sub_sat(pierce_remaining, 1)`). `pierce_remaining` counts **remaining hits allowed before despawn** (`pierce_remaining == 1` means single-hit: first hit decrements `1 -> 0` and immediately removes the projectile; `pierce_remaining == 0` is treated identically as single-hit and removes on first hit). Stop evaluating further victims once `pierce_remaining == 0` or `len(projectile.hit_entities) == 64`.
+2. **Ghost targets (cross-boundary):** Check overlapping Ghost entities (excluding `owner_id` and `projectile.hit_entities`). On hit, append `ghost.entity_id` to `projectile.hit_entities`, increment `projectile.impact_sequence += 1`, derive deterministic `impact_id` per §1.1, and reserve `(impact_id, ghost.entity_id)` in the [Event Idempotency Ledger](idempotency-ledger.md).
    - On `Inserted`: emit a directed `OpaqueRelay(target_arbiter_id = ghost.source_arbiter_id, event_id = impact_id, target_id = ghost.entity_id, impact_tick = current_tick, payload = projectile.game_payload)` over `RudpChannel::ReliableUnordered` (`NET-03`), decrement `pierce_remaining`, and stop if `pierce_remaining == 0`.
    - On `Duplicate`: suppress silently.
    - On `Overflow`: fail closed (do not relay; increment `overflow_drop_count`).
@@ -100,7 +105,7 @@ function tick_zone(zone, entities_asc, current_tick):
             victims.push(entity_id)
 
     for victim_id in victims:   // Already ascending EntityId
-        apply_outcome(on_projectile_hit(ctx, zone_as_projectile_view(zone), entities[victim_id].core, entities[victim_id].game_ext, recorded_rng))
+        apply_outcome(on_projectile_hit(ctx, zone_as_projectile_view(zone), entities[victim_id].core, entities[victim_id].game_ext, world, recorded_rng))
 
     // Reset to (pulse_interval_ticks - 1) so a zone with interval P fires every exact P ticks (not P + 1).
     zone.ticks_until_next_pulse = if zone.pulse_interval_ticks > 0: zone.pulse_interval_ticks - 1 else: 0

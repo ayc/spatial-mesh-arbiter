@@ -74,7 +74,7 @@ types:
 
   EntitySnapshot:
     kind: record
-    doc: "Authoritative entity state and recent dedupe keys for boundary handoff."
+    doc: "Authoritative entity state and recent dedupe keys for boundary handoff (sets recent_ledger_saturated=true if entity exceeded 64 impacts within 60 ticks)."
     fields:
       - { name: record, type: EntityRecord }
       - { name: source_arbiter_id, type: u32 }
@@ -82,6 +82,7 @@ types:
       - { name: handoff_tick, type: u64 }
       - { name: data_epoch, type: u32 }
       - { name: recent_ledger_keys, type: "vec<EntityLedgerKey>", max_len: 64 }
+      - { name: recent_ledger_saturated, type: bool }
 
   EntityHandoffMessage:
     kind: enum
@@ -148,19 +149,26 @@ types:
 
   SplitWalDelta:
     kind: record
-    doc: "Per-tick incremental mutation stream emitted during split catch-up."
+    doc: "Lossless per-tick authoritative state delta emitted during split catch-up (streamed over TCP or fragmented via WalDeltaChunk over RUDP)."
     fields:
       - { name: split_id, type: uuid }
       - { name: topology_epoch, type: u32 }
       - { name: tick, type: u64 }
+      - { name: tick_seed, type: u64, doc: "Recorded deterministic RNG seed for this tick (DET-03)." }
       - { name: entity_updates, type: "vec<EntityRecord>", max_len: 1024 }
       - { name: removed_entities, type: "vec<EntityId>", max_len: 1024 }
-      - { name: ledger_entries, type: "vec<LedgerEntrySnapshot>", max_len: 1024 }
+      - { name: projectile_updates, type: "vec<ProjectileActor>", max_len: 1024 }
+      - { name: removed_projectiles, type: "vec<EntityId>", max_len: 1024 }
+      - { name: zone_updates, type: "vec<ZoneActor>", max_len: 128 }
+      - { name: removed_zones, type: "vec<EntityId>", max_len: 128 }
+      - { name: pending_global_events, type: "vec<GlobalEventEnvelope>", max_len: 32 }
+      - { name: ledger_entries, type: "vec<EntityLedgerKey>", max_len: 1024 }
+      - { name: saturated_ledger_ticks, type: "vec<u64>", max_len: 64 }
 
   SplitHandoffMessage:
     kind: enum
     tag_type: u8
-    doc: "Three-phase protocol messages orchestrating an Arbiter cell split with chunked snapshot transport."
+    doc: "Three-phase protocol messages orchestrating an Arbiter cell split with chunked snapshot and WAL delta transport."
     variants:
       - id: 0
         name: Prepare
@@ -190,6 +198,10 @@ types:
         name: SnapshotChunk
         fields:
           - { name: chunk, type: SnapshotChunk }
+      - id: 6
+        name: WalDeltaChunk
+        fields:
+          - { name: chunk, type: SnapshotChunk }
 
   MergeSnapshot:
     kind: record
@@ -210,19 +222,26 @@ types:
 
   MergeWalDelta:
     kind: record
-    doc: "Per-tick incremental mutation stream emitted during merge catch-up."
+    doc: "Lossless per-tick authoritative state delta emitted during merge catch-up (streamed over TCP or fragmented via WalDeltaChunk over RUDP)."
     fields:
       - { name: merge_id, type: uuid }
       - { name: topology_epoch, type: u32 }
       - { name: tick, type: u64 }
+      - { name: tick_seed, type: u64, doc: "Recorded deterministic RNG seed for this tick (DET-03)." }
       - { name: entity_updates, type: "vec<EntityRecord>", max_len: 1024 }
       - { name: removed_entities, type: "vec<EntityId>", max_len: 1024 }
-      - { name: ledger_entries, type: "vec<LedgerEntrySnapshot>", max_len: 1024 }
+      - { name: projectile_updates, type: "vec<ProjectileActor>", max_len: 1024 }
+      - { name: removed_projectiles, type: "vec<EntityId>", max_len: 1024 }
+      - { name: zone_updates, type: "vec<ZoneActor>", max_len: 128 }
+      - { name: removed_zones, type: "vec<EntityId>", max_len: 128 }
+      - { name: pending_global_events, type: "vec<GlobalEventEnvelope>", max_len: 32 }
+      - { name: ledger_entries, type: "vec<EntityLedgerKey>", max_len: 1024 }
+      - { name: saturated_ledger_ticks, type: "vec<u64>", max_len: 64 }
 
   MergeHandoffMessage:
     kind: enum
     tag_type: u8
-    doc: "Three-phase protocol messages orchestrating an Arbiter cell merge with chunked snapshot transport."
+    doc: "Three-phase protocol messages orchestrating an Arbiter cell merge with chunked snapshot and WAL delta transport."
     variants:
       - id: 0
         name: Prepare
@@ -250,5 +269,9 @@ types:
           - { name: reason, type: u8 }
       - id: 5
         name: SnapshotChunk
+        fields:
+          - { name: chunk, type: SnapshotChunk }
+      - id: 6
+        name: WalDeltaChunk
         fields:
           - { name: chunk, type: SnapshotChunk }

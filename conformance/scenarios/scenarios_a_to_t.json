@@ -162,7 +162,7 @@
       "name": "Tiered NPC Cadence Scheduler",
       "profile": "mesh",
       "requires_game": "boids-benchmark",
-      "setup": "Spawn mixed NpcTier (Tier0Passive..Tier3Commander) entities moving across combat_radius and visible_radius.",
+      "setup": "Spawn mixed NpcTier (T0CombatCritical..T3SocialStatic) entities moving across combat_radius and visible_radius.",
       "timeout_ms": 5000,
       "assertions": [
         "high-priority tiers maintain full cadence while lower tiers throttle deterministically",

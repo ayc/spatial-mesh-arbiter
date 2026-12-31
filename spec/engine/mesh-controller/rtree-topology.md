@@ -50,8 +50,8 @@ Two active Arbiters `A` and `B` are **neighbors** if their closed bounding boxes
 
 Sent over TCP to an Arbiter when it is first allocated from the [Warm Pool](warm-pool.md), promoted after a split/merge, or expanded during crash recovery:
 
-- Carries `bounds: Rect` and `neighbors: vec<NeighborRegion>` (`max_len: 64`).
-- Each `NeighborRegion` contains `arbiter_id`, `bounds`, `udp_endpoint`, `tcp_endpoint`, and the neighbor's latest reported `dilation_factor`.
+- Carries `topology_epoch: u32`, `start_tick: u64` (authoritative shard tick used to bootstrap a fresh/replacement Arbiter's clock prior to metronome pacing), `bounds: Rect`, and `neighbors: vec<NeighborRegion>` (`max_len: 64`).
+- Each `NeighborRegion` contains `arbiter_id`, `rtree_depth` (used for the deterministic tie-breaker in §2.1), `bounds`, `udp_endpoint`, `tcp_endpoint`, and the neighbor's latest reported `dilation_factor`.
 - Neighbors MUST be emitted in strictly ascending `arbiter_id` order (`DET-02`).
 
 ### 3.2 `ControllerCommand::UpdateNeighbors`

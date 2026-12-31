@@ -134,15 +134,28 @@ U16_SQL_COLUMNS = {
     "slot_index",
     "rank_index",
     "tab_index",
+    "durability",
+    "max_durability",
+}
+
+RETIRED_NPC_TIERS = {
+    "Tier0Passive",
+    "Tier1Ambient",
+    "Tier2Combat",
+    "Tier3Commander",
 }
 
 STRUCT_DECL_RE = re.compile(r"^\s*(pub\s+)?(struct|enum|trait)\s+[A-Z][A-Za-z0-9_]*")
 GAP_MARKER_RE = re.compile(r"GAP\(([A-Z0-9-]+)\)")
+GAP_FILENAME_RE = re.compile(r"^([A-Z]\d+-\d+)-[a-z0-9-]+\.md$")
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
 LEADING_ZERO_INT_RE = re.compile(r"^0[0-9]+$")
 BACKTICK_CODE_RE = re.compile(r"`([^`]+)`")
 TYPE_COLON_REF_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)::([A-Za-z_][A-Za-z0-9_]*)\b")
 TYPE_DOT_REF_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\.([a-zA-Z_][A-Za-z0-9_]*)\b(\s*\()?")
+INLINE_BRACE_FIELDS_RE = re.compile(
+    r"\b([A-Z][A-Za-z0-9_]*)(?:::([A-Z][A-Za-z0-9_]*))?\s*\{([^{}]+)\}"
+)
 
 
 @dataclass
@@ -453,6 +466,30 @@ def validate_schema_dir(
                     errors.append(
                         f"{rel}: {owner}.{fname} ({f['type']}) MUST declare positive integer 'max_len' (MEM-01)."
                     )
+                if "default" in f:
+                    dval = f["default"]
+                    ftype = str(f["type"]).strip()
+                    if ftype == "bool":
+                        if not isinstance(dval, bool):
+                            errors.append(f"{rel}: {owner}.{fname} default '{dval}' must be bool.")
+                    elif ftype == "q32_32":
+                        if isinstance(dval, str):
+                            if not re.fullmatch(r"[+-]?\d+(\.\d+)?", dval.strip()):
+                                errors.append(
+                                    f"{rel}: {owner}.{fname} default '{dval}' is not a valid q32_32 decimal string."
+                                )
+                        elif _is_strict_int(dval):
+                            lo, hi = INT_RANGES["q32_32"]
+                            if dval < lo or dval > hi:
+                                errors.append(f"{rel}: {owner}.{fname} default {dval} out of q32_32 range.")
+                        else:
+                            errors.append(f"{rel}: {owner}.{fname} default '{dval}' invalid for q32_32.")
+                    elif ftype in INT_RANGES:
+                        lo, hi = INT_RANGES[ftype]
+                        if not _is_strict_int(dval) or dval < lo or dval > hi:
+                            errors.append(
+                                f"{rel}: {owner}.{fname} default '{dval}' out of range [{lo}, {hi}] for {ftype}."
+                            )
                 for r in refs:
                     if r not in visible_types:
                         errors.append(
@@ -553,7 +590,7 @@ def validate_schema_dir(
 
 
 def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
-    def check_pair(
+    def check_record_field(
         payload_type: str,
         container_type: str,
         container_field: str,
@@ -572,12 +609,51 @@ def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
                 f"{worst}B exceeds {container_type}.{container_field}.max_len ({cap}B)."
             )
 
-    check_pair("ArpgEntityExt", "EntityRecord", "game_ext", extra_prefix_bytes=2)
-    check_pair("ArpgEntityDelta", "EntityDeltaSnapshot", "game_ext_delta", extra_prefix_bytes=2)
-    check_pair("HardEventRecord", "DeadLetterRecord", "original_payload", extra_prefix_bytes=0)
+    def check_variant_field(
+        payload_type: str,
+        enum_type: str,
+        variant_name: str,
+        field_name: str,
+        extra_prefix_bytes: int = 0,
+    ) -> None:
+        if payload_type not in index.types or enum_type not in index.enum_variants:
+            return
+        fdef = index.enum_variants[enum_type].get(variant_name, {}).get(field_name)
+        if not fdef or not _is_strict_int(fdef.get("max_len")):
+            return
+        cap = fdef["max_len"]
+        worst = compute_max_wire_bytes(payload_type, index) + extra_prefix_bytes
+        if worst > cap:
+            errors.append(
+                f"MEM-01 wire-size overflow: worst-case '{payload_type}' (+{extra_prefix_bytes}B prefix) = "
+                f"{worst}B exceeds {enum_type}::{variant_name}.{field_name}.max_len ({cap}B)."
+            )
+
+    # Entity extension caps (storage + downstream + client self-view)
+    check_record_field("ArpgEntityExt", "EntityRecord", "game_ext", extra_prefix_bytes=2)
+    check_variant_field("ArpgEntityExt", "DownstreamPayload", "EntityDelta", "game_ext_delta", extra_prefix_bytes=2)
+    check_record_field("ArpgEntityExt", "EntityDeltaSnapshot", "game_ext_delta", extra_prefix_bytes=2)
+    check_record_field("ArpgEntityDelta", "EntityDeltaSnapshot", "game_ext_delta", extra_prefix_bytes=2)
+    # Compact DoT pulse payload inside ActiveStatusEffect.pulse_payload (64B)
+    check_record_field("ArpgDotPulsePayload", "ActiveStatusEffect", "pulse_payload", extra_prefix_bytes=2)
+    # Every ArpgMetaResponse variant (+2B prefix) fits EdgeEnvelope::MetaResponse.payload (65000B)
+    check_variant_field("ArpgMetaResponse", "EdgeEnvelope", "MetaResponse", "payload", extra_prefix_bytes=2)
+    # EdgeEnvelope::MetaResponse + 8B ADR-0004 header fits 65536B Client WS frame cap
+    if "EdgeEnvelope" in index.enum_variants and "MetaResponse" in index.enum_variants["EdgeEnvelope"]:
+        meta_vfields = index.enum_variants["EdgeEnvelope"]["MetaResponse"]
+        meta_resp_wire = 1 + sum(
+            compute_max_wire_bytes(str(f["type"]), index, max_len=f.get("max_len"))
+            for f in meta_vfields.values()
+        )
+        if meta_resp_wire + 8 > 65536:
+            errors.append(
+                f"MEM-01 WS frame overflow: EdgeEnvelope::MetaResponse (+8B header) = {meta_resp_wire + 8}B > 65536B."
+            )
+    # DLQ holds worst-case HardEventRecord AND ArbiterCrashedEvent
+    check_record_field("HardEventRecord", "DeadLetterRecord", "original_payload", extra_prefix_bytes=0)
+    check_record_field("ArbiterCrashedEvent", "DeadLetterRecord", "original_payload", extra_prefix_bytes=0)
     if "SnapshotChunk" in index.types:
         chunk_max = compute_max_wire_bytes("SnapshotChunk", index)
-        # 65,507B UDP max payload - 63B RUDP header - 8B envelope - 16B enum/outer framing = 65,420B
         if chunk_max > 65000:
             errors.append(
                 f"MEM-01 UDP MTU overflow: worst-case 'SnapshotChunk' = {chunk_max}B exceeds 65000B UDP-safe budget."
@@ -649,6 +725,34 @@ def validate_prose_symbols(
                             f"{rel_str}:{lineno}: prose references unknown enum member '{tname}.{member}'."
                         )
 
+            for m in INLINE_BRACE_FIELDS_RE.finditer(snippet):
+                tname, vname, body = m.group(1), m.group(2), m.group(3)
+                if tname not in index.types:
+                    continue
+                valid_fields: set[str] | None = None
+                owner_label = tname
+                if vname:
+                    vmap = index.enum_variants.get(tname, {})
+                    if vname in vmap:
+                        valid_fields = set(vmap[vname].keys())
+                        owner_label = f"{tname}::{vname}"
+                elif index.types[tname].get("kind") == "record":
+                    valid_fields = set(index.record_fields.get(tname, {}).keys())
+                if valid_fields is None:
+                    continue
+                for raw_item in body.split(","):
+                    part = raw_item.strip()
+                    if not part or part in ("...", ".."):
+                        continue
+                    fm = re.match(r"^([a-z_][a-z0-9_]*)\b", part)
+                    if not fm:
+                        continue
+                    fname = fm.group(1)
+                    if fname not in valid_fields:
+                        errors.append(
+                            f"{rel_str}:{lineno}: prose inline literal references unknown field '{owner_label}.{fname}'."
+                        )
+
 
 def line_budget_for(rel: pathlib.Path) -> int | None:
     s = rel.as_posix()
@@ -693,7 +797,7 @@ def check_markdown(index: SchemaIndex, errors: list[str]) -> tuple[set[str], set
             "spec/templates/boids-benchmark/"
         )
 
-        if is_normative:
+        if is_normative or is_decision:
             validate_prose_symbols(rel_str, lines, index, errors)
 
         in_code_fence = False
@@ -766,19 +870,30 @@ def check_gaps(
     all_referenced_gaps: set[str],
     normative_referenced_gaps: set[str],
     errors: list[str],
+    gaps_dir: pathlib.Path = GAPS_DIR,
 ) -> None:
     open_gap_ids: set[str] = set()
-    if GAPS_DIR.exists():
-        for gf in sorted(GAPS_DIR.glob("*.md")):
+    if gaps_dir.exists():
+        for gf in sorted(gaps_dir.glob("*.md")):
             if gf.name == "README.md":
                 continue
-            m = re.match(r"^([A-Z]\d+-\d+)-", gf.name)
-            if m:
-                open_gap_ids.add(m.group(1))
+            m = GAP_FILENAME_RE.match(gf.name)
+            if not m:
+                errors.append(
+                    f"spec/gaps/{gf.name}: malformed gap filename (expected '<ID>-<kebab-slug>.md', e.g. 'T1-01-topic.md')."
+                )
+                continue
+            gid = m.group(1)
+            if gid in open_gap_ids:
+                errors.append(f"spec/gaps/{gf.name}: duplicate gap ID '{gid}'.")
+            open_gap_ids.add(gid)
     validate_gaps(all_referenced_gaps, normative_referenced_gaps, open_gap_ids, errors)
 
 
 def validate_proto_text(rel_str: str, text: str, errors: list[str]) -> None:
+    msg_stack: list[tuple[str, set[int]]] = []
+    brace_depth = 0
+    msg_depths: list[int] = []
     for lineno, line in enumerate(text.splitlines(), 1):
         code = line.split("//", 1)[0]
         if re.search(r"\b(float|double)\b", code):
@@ -790,6 +905,31 @@ def validate_proto_text(rel_str: str, text: str, errors: list[str]) -> None:
                 errors.append(
                     f"{rel_str}:{lineno}: BOUND-01 violation: game-template identifier '{tok}' in engine proto."
                 )
+        mm = re.search(r"\bmessage\s+([A-Z][A-Za-z0-9_]*)\s*\{", code)
+        if mm:
+            msg_stack.append((mm.group(1), set()))
+            msg_depths.append(brace_depth + 1)
+        elif msg_stack and brace_depth == msg_depths[-1]:
+            fm = re.match(
+                r"^\s*(?:optional|repeated|singular)?\s*(?:map<[^>]+>|[A-Za-z_][A-Za-z0-9_.]*)\s+([a-zA-Z_][A-Za-z0-9_]*)\s*=\s*(\d+)\s*(?:\[.*\])?\s*;",
+                code,
+            )
+            if fm:
+                fname, fnum = fm.group(1), int(fm.group(2))
+                mname, seen_nums = msg_stack[-1]
+                if fnum <= 0 or (19000 <= fnum <= 19999):
+                    errors.append(
+                        f"{rel_str}:{lineno}: invalid Protobuf field number {fnum} on {mname}.{fname}."
+                    )
+                elif fnum in seen_nums:
+                    errors.append(
+                        f"{rel_str}:{lineno}: duplicate Protobuf field number {fnum} in message {mname} (field '{fname}')."
+                    )
+                seen_nums.add(fnum)
+        brace_depth += code.count("{") - code.count("}")
+        while msg_depths and brace_depth < msg_depths[-1]:
+            msg_stack.pop()
+            msg_depths.pop()
 
 
 def validate_sql_text(rel_str: str, text: str, errors: list[str]) -> None:
@@ -809,6 +949,12 @@ def validate_sql_text(rel_str: str, text: str, errors: list[str]) -> None:
                 errors.append(
                     f"{rel_str}:{lineno}: u16 column '{col}' MUST NOT use signed SMALLINT (max 32767 < 65535); use INTEGER."
                 )
+        if re.search(r"\bSMALLINT\b", no_str, re.IGNORECASE):
+            for cm in re.finditer(r"(<=\s*|BETWEEN\s+\d+\s+AND\s+)(\d+)", no_str, re.IGNORECASE):
+                if int(cm.group(2)) > 32767:
+                    errors.append(
+                        f"{rel_str}:{lineno}: SMALLINT column has impossible CHECK upper bound {cm.group(2)} > 32767."
+                    )
 
         for ch in no_str:
             if ch == "(":
@@ -832,6 +978,7 @@ def validate_sample_abilities_text(
     text: str,
     valid_npc_tiers: set[str],
     errors: list[str],
+    valid_targeting_modes: set[str] | None = None,
 ) -> None:
     def _forbid_float(s: str) -> Any:
         raise ValueError(f"DET-01 violation: JSON float literal '{s}' is forbidden; use raw q32_32 integer.")
@@ -846,7 +993,14 @@ def validate_sample_abilities_text(
         errors.append(f"{rel_str}: top-level JSON must be an object.")
         return
 
-    for idx, ab in enumerate(data.get("abilities") or []):
+    abilities = data.get("abilities") or []
+    status_effects = data.get("status_effects") or []
+    global_events = data.get("global_events") or []
+
+    defined_ability_ids = {ab.get("ability_id") for ab in abilities if _is_strict_int(ab.get("ability_id"))}
+    defined_effect_ids = {se.get("effect_id") for se in status_effects if _is_strict_int(se.get("effect_id"))}
+
+    for idx, ab in enumerate(abilities):
         aid = ab.get("ability_id", idx)
         geom = ab.get("geometry") or {}
         gtype = geom.get("type")
@@ -854,16 +1008,50 @@ def validate_sample_abilities_text(
             errors.append(
                 f"{rel_str}: ability {aid} has invalid geometry.type '{gtype}' (expected Circle|Cone|Box)."
             )
-        se = ab.get("status_effect_id")
-        if se is not None and (not _is_strict_int(se) or se < 0 or se > 65535):
+        tmode = ab.get("targeting_mode")
+        if valid_targeting_modes and tmode is not None and tmode not in valid_targeting_modes:
             errors.append(
-                f"{rel_str}: ability {aid} status_effect_id '{se}' must be null or u16 integer."
+                f"{rel_str}: ability {aid} has unknown targeting_mode '{tmode}' (valid: {sorted(valid_targeting_modes)})."
             )
-        if ab.get("targeting") == "DirectionalProjectile":
+        se = ab.get("status_effect_id")
+        if se is not None:
+            if not _is_strict_int(se) or se < 0 or se > 65535:
+                errors.append(
+                    f"{rel_str}: ability {aid} status_effect_id '{se}' must be null or u16 integer."
+                )
+            elif defined_effect_ids and se not in defined_effect_ids:
+                errors.append(
+                    f"{rel_str}: ability {aid} references undefined status_effect_id {se}."
+                )
+        if tmode == "DirectionalProjectile":
             spd = ab.get("projectile_speed_q32_32")
             if not _is_strict_int(spd) or spd <= 0:
                 errors.append(
                     f"{rel_str}: DirectionalProjectile ability {aid} must have positive projectile_speed_q32_32."
+                )
+        for cascade in ab.get("reactive_cascades") or []:
+            cid = cascade.get("cascade_ability_id")
+            if cid is not None and cid not in defined_ability_ids:
+                errors.append(
+                    f"{rel_str}: ability {aid} reactive_cascades references undefined cascade_ability_id {cid}."
+                )
+        for tf in ab.get("target_filters") or []:
+            if not isinstance(tf, dict) or "kind" not in tf or "value" not in tf:
+                errors.append(
+                    f"{rel_str}: ability {aid} target_filters entry {tf!r} must be a structured object with 'kind' and 'value'."
+                )
+
+    for idx, ge in enumerate(global_events):
+        gid = ge.get("ability_id", idx)
+        se = ge.get("status_effect_id")
+        if se is not None and defined_effect_ids and se not in defined_effect_ids:
+            errors.append(
+                f"{rel_str}: global_event {gid} references undefined status_effect_id {se}."
+            )
+        for tf in ge.get("target_filters") or []:
+            if not isinstance(tf, dict) or "kind" not in tf or "value" not in tf:
+                errors.append(
+                    f"{rel_str}: global_event {gid} target_filters entry {tf!r} must be a structured object with 'kind' and 'value'."
                 )
 
     for idx, npc in enumerate(data.get("npc_archetypes") or []):
@@ -875,6 +1063,34 @@ def validate_sample_abilities_text(
             )
 
 
+def validate_scenarios_text(rel_str: str, text: str, index: SchemaIndex, errors: list[str]) -> None:
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        errors.append(f"{rel_str}: invalid JSON: {exc}")
+        return
+    scenarios = data.get("scenarios") or []
+    ids = [s.get("id") for s in scenarios]
+    expected_ids = [chr(c) for c in range(ord("A"), ord("T") + 1)]
+    if ids != expected_ids:
+        errors.append(f"{rel_str}: scenario IDs {ids} != canonical A..T.")
+    for s in scenarios:
+        sid = s.get("id")
+        blob = " ".join([str(s.get("setup", "")), *[str(a) for a in (s.get("assertions") or [])]])
+        for retired in RETIRED_NPC_TIERS:
+            if retired in blob:
+                errors.append(f"{rel_str}: Scenario {sid} uses retired NPC tier name '{retired}'.")
+        for m in TYPE_COLON_REF_RE.finditer(blob):
+            tname, member = m.group(1), m.group(2)
+            if tname not in index.types:
+                continue
+            kind = index.types[tname].get("kind")
+            if kind == "enum" and member not in index.enum_variants.get(tname, {}):
+                errors.append(f"{rel_str}: Scenario {sid} references unknown variant '{tname}::{member}'.")
+            elif kind == "const_group" and member not in index.const_names.get(tname, set()):
+                errors.append(f"{rel_str}: Scenario {sid} references unknown constant '{tname}::{member}'.")
+
+
 def check_extra_artifacts(index: SchemaIndex, errors: list[str]) -> None:
     for proto in sorted(SCHEMAS_DIR.rglob("*.proto")):
         validate_proto_text(proto.relative_to(REPO_ROOT).as_posix(), proto.read_text(encoding="utf-8"), errors)
@@ -884,10 +1100,21 @@ def check_extra_artifacts(index: SchemaIndex, errors: list[str]) -> None:
     sample_json = SPEC_DIR / "templates" / "arpg" / "data" / "sample_abilities.json"
     if sample_json.exists():
         valid_tiers = set(index.enum_variants.get("NpcTier", {}).keys())
+        valid_tmodes = set(index.enum_variants.get("TargetingMode", {}).keys())
         validate_sample_abilities_text(
             sample_json.relative_to(REPO_ROOT).as_posix(),
             sample_json.read_text(encoding="utf-8"),
             valid_tiers,
+            errors,
+            valid_targeting_modes=valid_tmodes,
+        )
+
+    scenarios_json = REPO_ROOT / "conformance" / "scenarios" / "scenarios_a_to_t.json"
+    if scenarios_json.exists():
+        validate_scenarios_text(
+            scenarios_json.relative_to(REPO_ROOT).as_posix(),
+            scenarios_json.read_text(encoding="utf-8"),
+            index,
             errors,
         )
 

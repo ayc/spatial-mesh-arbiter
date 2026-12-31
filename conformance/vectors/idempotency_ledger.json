@@ -117,8 +117,30 @@
       "imported": 1,
       "duplicates": 0,
       "overflows": 1,
-      "saturated": true
+      "saturated": true,
+      "deferred": false
     },
     "replay_dropped_key_at_tick_162_expected": "Overflow"
+  },
+  "future_tick_merge_deferral": {
+    "import_at_tick": 100,
+    "bucket_tick": 103,
+    "key": [
+      "00000000-0000-4000-8000-000000000099",
+      77
+    ],
+    "expected_import_result": {
+      "imported": 0,
+      "duplicates": 0,
+      "overflows": 0,
+      "saturated": false,
+      "deferred": true
+    },
+    "replay_after_on_tick_start_103_expected": "Duplicate"
+  },
+  "entity_handoff_recent_ledger_saturated": {
+    "current_tick": 200,
+    "known_key_expected": "Duplicate",
+    "unknown_key_expected": "Overflow"
   }
 }

@@ -135,7 +135,15 @@ function merge_bucket_snapshot(
     entries: ordered_list<(uuid, EntityId)>,
     source_saturated: bool,
 ) -> MergeReport:
-    if u64_sub_sat(current_tick, bucket_tick) >= MAX_EVENT_AGE_TICKS:
+    // Future-tick guard (identical to try_record): never insert into a future slot
+    // before on_tick_start(bucket_tick) clears that slot.
+    if bucket_tick > current_tick:
+        if bucket_tick - current_tick > MAX_FUTURE_SKEW_TICKS:
+            return MergeReport(imported=0, duplicates=0, overflows=0, saturated=false)
+        ledger.deferred_imports.push((bucket_tick, sort_ascending(entries), source_saturated))
+        return MergeReport(imported=0, duplicates=0, overflows=0, saturated=source_saturated)
+
+    if current_tick - bucket_tick >= MAX_EVENT_AGE_TICKS:
         return MergeReport(imported=0, duplicates=0, overflows=0, saturated=false)
 
     idx = bucket_tick % MAX_EVENT_AGE_TICKS
@@ -157,6 +165,9 @@ function merge_bucket_snapshot(
 
     return MergeReport(imported, duplicates, overflows, bucket.saturated_fail_closed)
 ```
+
+- **Deferred future-import drain:** Immediately **after** `on_tick_start(ledger, current_tick)` clears `buckets[current_tick % 60]` in Step 0, drain any `deferred_imports` entries with `bucket_tick <= current_tick` through `merge_bucket_snapshot`. This prevents a slightly lagging receiver from having imported future keys wiped when `current_tick` reaches `bucket_tick`.
+- **Single-entity handoff import:** Importing `EntitySnapshot.recent_ledger_keys` ([`entity-handoff.md`](../../protocols/entity-handoff.md)) MUST pass every `(event_id, target_id, impact_tick)` through the exact same `MAX_FUTURE_SKEW_TICKS` deferral and age-horizon rules. If `EntitySnapshot.recent_ledger_saturated == true`, the receiver MUST latch `saturated_fail_closed = true` on all currently active buckets within `[current_tick - (MAX_EVENT_AGE_TICKS - 1), current_tick]` so overflowed keys (> 64 impacts/sec on one entity) fail closed rather than double-applying.
 
 ### 4.1 Why Latching on Merge Overflow Is Mandatory
 

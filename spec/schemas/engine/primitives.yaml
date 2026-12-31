@@ -4,12 +4,20 @@ types:
   EntityId:
     kind: newtype
     inner: u64
-    doc: "Generational index: [32-bit index | 32-bit generation] preventing ABA reuse."
+    doc: "Generational ID: persistent entities (bit 63 == 0) use [0 | 31-bit index | 32-bit generation] minted by Meta; transient Arbiter actors (ProjectileActor/ZoneActor, bit 63 == 1) use (1 << 63) | ((arbiter_id & 0x7FFF_FFFF) << 32) | local_seq."
 
   NetCoord:
     kind: newtype
     inner: i32
-    doc: "Quantized 32-bit wire coordinate converted using shard-constant scale."
+    doc: "Quantized 32-bit wire coordinate: fx_to_i32_floor(fx_mul_floor_sat(meters, fx_from_i32(WireQuantization.NET_COORD_SCALE)))."
+
+  WireQuantization:
+    kind: const_group
+    type: i32
+    doc: "Canonical wire quantization scales for NetCoord and facing_quantized (1 cm position quantum, 0.0001 rad facing quantum)."
+    values:
+      - { name: NET_COORD_SCALE, value: 100, doc: "100 NetCoord units per meter (0.01 m quantum; covers +-21,474 km)." }
+      - { name: FACING_QUANTIZED_SCALE, value: 10000, doc: "10000 units per radian (0.0001 rad quantum; [-pi, pi] maps to [-31416, +31416])." }
 
   NetVec2:
     kind: record

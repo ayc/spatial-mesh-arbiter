@@ -47,11 +47,12 @@ When an Arbiter drains `ControllerCommand::ExecuteGlobalEvent` in Step 2 of [`ti
 During Step 9 of every tick, the Arbiter iterates `pending_global_events` in **strictly ascending `event_id` order** (`DET-02`):
 
 1. **Tick check:** Evaluate when `current_tick >= event.execute_at_tick`. Exact equality (`==`) is the steady-state path; `>=` guarantees delivery if a severe network stall delayed TCP past `execute_at_tick`.
-2. **Epoch pinning (`data_epoch`):** Verify `event.data_epoch == current_data_epoch`.
-   - If mismatched, attempt non-blocking activation of the staged epoch from [`data-epoch.md`](data-epoch.md).
-   - If the required epoch is not yet ready, keep the event queued and retry on the next tick—never invoke `on_global_event` under the wrong `data_epoch`.
+2. **Epoch pinning (`data_epoch`):** Resolve the immutable asset handle for `event.data_epoch`:
+   - If `event.data_epoch == current_data_epoch`: execute using the active epoch bundle.
+   - If `event.data_epoch > current_data_epoch`: attempt non-blocking activation of the staged epoch from [`data-epoch.md`](data-epoch.md); if not yet ready and `u64_sub_sat(current_tick, event.execute_at_tick) < MAX_EVENT_AGE_TICKS`, keep queued and retry next tick; if overdue past `MAX_EVENT_AGE_TICKS`, remove from `pending_global_events` and emit `global_event_epoch_expired` telemetry so the queue can never wedge permanently.
+   - If `event.data_epoch < current_data_epoch`: execute under the mandatory retained previous-epoch read-only handle (`current_data_epoch - 1`, per [`data-epoch.md`](data-epoch.md) §5) if present; if `event.data_epoch` is older than any retained handle, deterministically expire and remove it from `pending_global_events` with a warning metric (never invoke `on_global_event` under the wrong `data_epoch` and never retain an unexecutable event forever).
 3. **Entity selection:** Collect all locally owned entities with `core.is_active == true` whose position satisfies `CollisionGeometry` overlap ([`../spatial-arbiter/kinematics-collision.md`](../spatial-arbiter/kinematics-collision.md) §5) with `tolerance = 0` (plus `core.radius` when applicable), ordered strictly by **ascending `EntityId`** (`DET-02`).
-4. **Pure callback:** Invoke `on_global_event(ctx, event.payload, affected_entities, recorded_rng)` ([`../game-plugin/interface.md`](../game-plugin/interface.md)) and apply the returned `ActionOutcome` in ascending `EntityId` order.
+4. **Pure callback:** Invoke `on_global_event(ctx, event, affected_entities, world, recorded_rng)` ([`../game-plugin/interface.md`](../game-plugin/interface.md)) and apply the returned `ActionOutcome` in ascending `EntityId` order.
 5. **Removal:** Remove `event_id` from `pending_global_events` after firing so it executes at most once per Arbiter.
 
 ### 2.4 Split & Merge Continuity

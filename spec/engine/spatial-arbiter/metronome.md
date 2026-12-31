@@ -28,7 +28,8 @@ All metronome arithmetic uses signed integer microseconds (`i64`) and integer ti
 | Constant | Value | Meaning |
 | :--- | ---: | :--- |
 | `FRAME_BUDGET_US` | `16666` µs | Nominal 60Hz frame period. |
-| `METRONOME_GAIN_US_PER_TICK` | `200` µs/tick | Proportional negative-feedback gain converting tick drift to target sleep offset (converges a 10-tick lag in ~181 ticks <= 300-tick SLA). |
+| `SYNC_HEARTBEAT_INTERVAL_TICKS` | `6` ticks | Nominal Mesh Controller `SyncHeartbeat` broadcast cadence (`10 Hz`, every `100 ms`). |
+| `METRONOME_GAIN_US_PER_TICK` | `200` µs/tick | Proportional negative-feedback gain converting tick drift to target sleep offset (converges a `±10`-tick lag in ~185 ticks `<= 300`-tick SLA at `10 Hz` cadence). |
 | `METRONOME_OFFSET_CLAMP_US` | `1000` µs | Maximum absolute pacing offset (`±1000` µs, ~6% of frame budget). |
 | `METRONOME_SLEW_CLAMP_US_PER_FRAME` | `50` µs/frame | Maximum change to `frame_pacing_offset_micros` per single tick. |
 | `METRONOME_DECAY_US_PER_FRAME` | `10` µs/frame | Rate at which offset decays toward `0` during heartbeat loss. |
@@ -39,6 +40,10 @@ All metronome arithmetic uses signed integer microseconds (`i64`) and integer ti
 ---
 
 ## 4. Normative Algorithm
+
+### 4.0 Initial Clock Bootstrap (New & Warm-Pool Arbiters)
+
+When an Arbiter first transitions from `Ready` to `Allocated` (warm-pool boot or crash replacement), its initial `current_tick` is bootstrapped directly from `ControllerCommand::AssignJurisdiction.start_tick` (or from `SplitSnapshot.snapshot_tick` during a cell split) **before** its first active 60Hz tick runs. Setting `last_sync_heartbeat_tick = current_tick` at bootstrap ensures a newly allocated Arbiter starts within a few ticks of the shard clock rather than triggering the `METRONOME_DIFF_OUTLIER_TICKS` (`300`) filter.
 
 ### 4.1 `SyncHeartbeat` Ingestion (Pure Step)
 

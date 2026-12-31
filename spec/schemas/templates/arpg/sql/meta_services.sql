@@ -78,8 +78,8 @@ CREATE TABLE inventory.item_instances (
     instance_id         BIGINT PRIMARY KEY CHECK (instance_id >= 0),     -- Snowflake ID or sequence
     base_item_id    INTEGER NOT NULL,      -- References items.json
     quality_tier    INTEGER NOT NULL DEFAULT 0, -- 0=Common, 1=Uncommon, 2=Rare, 3=Epic, 4=Legendary
-    durability      SMALLINT,               -- NULL for non-degradable items
-    max_durability  SMALLINT,               -- NULL for non-degradable items
+    durability      INTEGER CHECK (durability IS NULL OR (durability >= 0 AND durability <= 65535)),     -- NULL for non-degradable items (u16 parity with DurabilityInfo)
+    max_durability  INTEGER CHECK (max_durability IS NULL OR (max_durability >= 0 AND max_durability <= 65535)), -- NULL for non-degradable items (u16 parity with DurabilityInfo)
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     source          TEXT NOT NULL DEFAULT 'drop' -- 'drop', 'quest', 'crafted', 'vendor', 'gm'
 );

@@ -29,9 +29,10 @@ Each call to `tick()` executes the following ordered phases:
 | **1** | Drain staged data epochs | [`../mesh-controller/data-epoch.md`](../mesh-controller/data-epoch.md) | Non-blocking drain of the bounded SPSC queue (cap=2) from the off-tick loader; atomically swap active epoch if valid. |
 | **2** | Drain controller inbox | [`ingress-and-buckets.md`](ingress-and-buckets.md) | Drain `controller_inbox` in FIFO order; schedule `ExecuteGlobalEvent` entries into `pending_global_events`, apply `SyncClock`, `UpdateLiveConfig`, `AssignJurisdiction`, `UpdateNeighbors`, `BeginSplit`, `CommitSplit`, `FinalizeSplit`, `BeginMerge`, `CommitMerge`, `FinalizeMerge`, `AbortPendingHandoffs`, `EdgeNodeDead`, `RotateAuthKey`, `PrepareDataEpoch`, and `DrainAndShutdown`. |
 | **3** | Recompute dilation | [`kinematic-dilation.md`](kinematic-dilation.md) | Compute `dilation_factor = recalculate_dilation(entity_count, live_config.dilation)`. |
-| **4** | Drain internal mesh inbox | [`ingress-and-buckets.md`](ingress-and-buckets.md) | Drain `internal_inbox` (already authenticated per `NET-03`); process handoff control messages, deduplicate `OpaqueRelay` by `(event_id, target_id, impact_tick)` via the idempotency ledger (deferring slightly ahead events via `DeferUntilTick`), and invoke `resolve_internal_relay` in ascending key order for accepted relays. |
-| **5** | Drain external proposals | §3 below & [`ingress-and-buckets.md`](ingress-and-buckets.md) | Combine `stale_proposals_buffer` and `external_inbox`; apply `EngineAction::Movement` using the fixed movement-drain rule (§3); validate epochs, deduplicate, and invoke `resolve_game_action` for discrete intents (`GameIntent`) or handle `InitiateLogout`. |
-| **6** | Advance local NPCs | [`npc-runtime.md`](npc-runtime.md) | Run scheduled `NpcTier` steps and expire `AiDirective` overrides in ascending `EntityId` order; apply resulting `NpcDecision` velocities and queued outcomes. |
+| **4** | Drain internal mesh inbox | [`ingress-and-buckets.md`](ingress-and-buckets.md) | Drain `internal_inbox` (already authenticated per `NET-03`); process `EdgeControlMessage` (`ClaimSessionRoute` / `ReleaseSessionRoute`), handoff control messages, deduplicate `OpaqueRelay` by `(event_id, target_id, impact_tick)` via the idempotency ledger (deferring slightly ahead events via `DeferUntilTick`), and invoke `resolve_internal_relay` in ascending key order for accepted relays. |
+| **5** | Drain external proposals | §3 below & [`ingress-and-buckets.md`](ingress-and-buckets.md) | Combine `stale_proposals_buffer` and `external_inbox`; apply `EngineAction::Movement` using the fixed movement-drain rule (§3); validate `topology_epoch` & `data_epoch`, deduplicate, and invoke `resolve_game_action` for discrete intents (`GameIntent`) or handle `InitiateLogout`. |
+| **6a** | Advance local NPCs | [`npc-runtime.md`](npc-runtime.md) | Run scheduled `NpcTier` steps (`tick_local_npc`) and expire `AiDirective` overrides in ascending `EntityId` order; apply resulting `NpcDecision` velocities and queued outcomes. |
+| **6b** | Per-entity periodic tick | [`../game-plugin/interface.md`](../game-plugin/interface.md) | Invoke `tick_entity(ctx, core, ext, world, recorded_rng)` for every active owned entity (players and NPCs) in strictly ascending `EntityId` order to tick status effects, DoTs/HoTs, cooldowns, and fuses; apply returned `ActionOutcome` in ascending `EntityId` order. |
 | **7** | Kinematics & soft collision | [`kinematics-collision.md`](kinematics-collision.md) | Integrate velocity and `knockback_vel` by `effective_time`, apply knockback decay, enforce `static_grid` checks, and run mass-weighted soft separation in ascending `EntityId` order. |
 | **8** | Projectiles & zones | [`projectiles.md`](projectiles.md) | Advance `ProjectileActor` instances (blended dilation, fuse/TTL decrement, swept collision, `on_projectile_hit`) and `ZoneActor` pulse timers in ascending `EntityId` order. |
 | **9** | Fire due global events | [`../mesh-controller/global-events.md`](../mesh-controller/global-events.md) | Iterate `pending_global_events` in ascending `event_id` order; fire entries where `current_tick >= execute_at_tick` and `data_epoch` matches via `on_global_event`. |
@@ -40,10 +41,10 @@ Each call to `tick()` executes the following ordered phases:
 
 ### 2.1 Pure Callback Outcome Application
 
-Pure callbacks from [`game-plugin/interface.md`](../game-plugin/interface.md) (`resolve_game_action`, `resolve_internal_relay`, `on_projectile_hit`, `on_global_event`) return `ActionOutcome` rather than mutating Arbiter state directly. After each callback returns, the Arbiter:
+Pure callbacks from [`game-plugin/interface.md`](../game-plugin/interface.md) (`resolve_game_action`, `resolve_internal_relay`, `on_projectile_hit`, `on_global_event`, `tick_entity`) return `ActionOutcome` rather than mutating Arbiter state directly. After each callback returns, the Arbiter:
 
 1. Applies `entity_mutations` in strictly ascending `EntityId` order, ignoring IDs not owned by this Arbiter.
-2. Allocates and inserts `spawn_projectiles` and `spawn_zones` using deterministic tick-supplied IDs (`DET-03`).
+2. Allocates and inserts `spawn_projectiles` and `spawn_zones` using deterministic Arbiter-scoped transient IDs `(1u64 << 63) | ((u64(arbiter_id) & 0x7FFF_FFFF) << 32) | u64(local_seq)` (disjoint from Meta-minted persistent `EntityId`s where bit `63 == 0`, `DET-03`).
 3. Emits `outgoing_relays`, `downstream_notifications`, and `global_event_requests` to their bounded outbound queues.
 4. Enqueues `hard_events` onto the off-loop Event Bus publisher channel without blocking (`NO-IO-01`, [`ADR-0002`](../../decisions/0002-event-bus-redpanda.md)).
 
@@ -67,12 +68,14 @@ function drain_movement_proposals(stale_buffer, external_inbox, current_tick):
         key = (p.entity_id, p.action.client_seq),
     )
 
-    // Step C: Insert stale proposals FIRST, then current-tick proposals so fresher inputs win.
+    // Step C: Insert stale proposals FIRST, then current-tick proposals; never let an older client_seq overwrite a newer client_seq.
     coalesced = ordered_map<EntityId, ActionProposal>()
     for p in stale_sorted:
-        coalesced[p.entity_id] = p
+        if p.entity_id not in coalesced or p.action.client_seq >= coalesced[p.entity_id].action.client_seq:
+            coalesced[p.entity_id] = p
     for p in current_sorted:
-        coalesced[p.entity_id] = p
+        if p.entity_id not in coalesced or p.action.client_seq >= coalesced[p.entity_id].action.client_seq:
+            coalesced[p.entity_id] = p
 
     // Step D: Apply in strictly ascending EntityId order; advance EntityCore.last_movement_tick.
     for (entity_id, proposal) in coalesced.items_ascending():
@@ -87,8 +90,8 @@ function drain_movement_proposals(stale_buffer, external_inbox, current_tick):
 
 ### 3.1 Normative Rules
 
-1. **Stale before current:** When both `stale_buffer` and `external_inbox` contain movement for the same `EntityId`, Step C guarantees the current-tick proposal overwrites the buffered proposal.
-2. **Tie-break within a source:** Multiple movement proposals for the same `EntityId` inside the same queue are ordered by ascending `client_seq` (highest `client_seq` wins last-write).
+1. **Stale before current + monotonic `client_seq`:** When both `stale_buffer` and `external_inbox` contain movement for the same `EntityId`, Step C inserts stale entries first and then current-tick entries, overwriting only when `p.action.client_seq >= prev.action.client_seq`. Thus a reordered stale UDP packet with a lower `client_seq` can NEVER clobber a newer buffered movement input.
+2. **Tie-break within a source:** Multiple movement proposals for the same `EntityId` inside the same queue are ordered by ascending `client_seq` (highest `client_seq` wins last-write; on equal `client_seq`, current-tick `external_inbox` wins over `stale_buffer`).
 3. **Final application order:** Because `coalesced` is iterated in ascending `EntityId` order, state mutation and `EntityCore.last_movement_tick` updates are identical across all conforming runtimes.
 4. **No terminal ack for movement:** Per [`invariants.md`](../../invariants.md) `NET-01` and [`ADR-0003`](../../decisions/0003-engine-game-boundary.md), `EngineAction::Movement` does not emit `ActionAck` or `ActionFailed`; rejected illegal moves reconcile via downstream `EntityDelta`.
 

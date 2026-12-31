@@ -131,6 +131,20 @@
       "hex": "e803000000000000b004000000000000fa000000000000002c010000000000002a0001000000020000006500cc00"
     },
     {
+      "type": "ArpgDotPulsePayload",
+      "value": {
+        "ability_id": 1004,
+        "base_damage": 120,
+        "damage_type_id": 1,
+        "caster_damage_multiplier": 5368709120,
+        "armor_penetration_pct": 429496730,
+        "armor_penetration_flat": 5,
+        "is_crit": false,
+        "crit_multiplier": 6442450944
+      },
+      "hex": "ec03000078000000000000000100000040010000009a999919000000000500000000000000000000008001000000"
+    },
+    {
       "type": "AbilityCastPayload",
       "value": {
         "variant": "GroundTargeted",
