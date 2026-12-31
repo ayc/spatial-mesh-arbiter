@@ -1,0 +1,13 @@
+[package]
+name = "mesh-arbiter"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mesh-core = { path = "../mesh-core" }
+mesh-wire = { path = "../mesh-wire" }
+uuid.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true

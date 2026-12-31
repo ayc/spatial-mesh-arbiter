@@ -1,0 +1,4 @@
+disallowed-types = [
+  { path = "f32", reason = "DET-01: floating-point types are forbidden in deterministic simulation and wire crates" },
+  { path = "f64", reason = "DET-01: floating-point types are forbidden in deterministic simulation and wire crates" },
+]

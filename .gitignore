@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 .DS_Store
+.obsidian/
 reference/rust/target/
 reference/blood/build/
 reference/blood/target/

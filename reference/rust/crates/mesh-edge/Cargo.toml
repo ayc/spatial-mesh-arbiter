@@ -1,0 +1,9 @@
+[package]
+name = "mesh-edge"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mesh-core = { path = "../mesh-core" }
+mesh-wire = { path = "../mesh-wire" }
+uuid.workspace = true
