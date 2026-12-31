@@ -28,6 +28,14 @@
       "raw_i64": -214748365
     },
     {
+      "input": "0.75",
+      "raw_i64": 3221225472
+    },
+    {
+      "input": "0.85",
+      "raw_i64": 3650722202
+    },
+    {
       "input": "1.5",
       "raw_i64": 6442450944
     },
@@ -231,6 +239,38 @@
       "x": 9223372036854775807,
       "y": 9223372036854775807,
       "expected": 9223372036854775807
+    }
+  ],
+  "trig_rad": [
+    {
+      "theta_rad": 0,
+      "expected_cos": 4294967296,
+      "expected_sin": -3841946
+    },
+    {
+      "theta_rad": 6746518852,
+      "expected_cos": -3841946,
+      "expected_sin": 4294967296
+    },
+    {
+      "theta_rad": 13493037705,
+      "expected_cos": -4294967296,
+      "expected_sin": 3841946
+    },
+    {
+      "theta_rad": -6746518852,
+      "expected_cos": -3841946,
+      "expected_sin": -4294967296
+    },
+    {
+      "theta_rad": 2248839617,
+      "expected_cos": 3719550187,
+      "expected_sin": 2147331458
+    },
+    {
+      "theta_rad": 3373259426,
+      "expected_cos": 3036985183,
+      "expected_sin": 3036985183
     }
   ]
 }

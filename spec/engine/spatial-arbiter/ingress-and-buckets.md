@@ -65,10 +65,10 @@ function bucket_try_consume(bucket, now_tick: u64, cost: u16, cfg: BootConfig) -
 ```
 
 - **Arithmetic safety:** Intermediate refill addition uses wide unsigned integer arithmetic (≥128-bit) clamped to `proposal_bucket_capacity` so overflow cannot wrap `tokens` to a small value.
-- **Action costs:**
-  - `EngineAction::Movement`: consumes movement token cost (default `1`). On denial, drop/coalesce silently (no `ActionFailed` frame is emitted; latest accepted movement wins).
-  - `EngineAction::GameIntent` and `EngineAction::InitiateLogout`: consume discrete token cost (default `1` or higher template-specified weight when declared). On denial, emit `DownstreamPayload::ActionFailed` with `reason_code = RejectReason::RateLimited` (`3`) and MUST NOT enqueue the proposal.
-- **Garbage collection:** When an entity despawns or hands off away from this Arbiter, its token bucket entry is removed to prevent unbounded map growth (`MEM-01`).
+- **Action costs (`BootConfig`):**
+  - `EngineAction::Movement`: consumes `BootConfig.movement_action_token_cost` (default `1`). On denial, drop/coalesce silently (no `ActionFailed` frame is emitted; latest accepted movement wins).
+  - `EngineAction::GameIntent` and `EngineAction::InitiateLogout`: consume `BootConfig.discrete_action_token_cost` (default `3`, matching legacy rate-limit budget). On denial, emit `DownstreamPayload::ActionFailed` with `reason_code = RejectReason::RateLimited` (`3`) and MUST NOT enqueue the proposal.
+- **Bounded allocation & GC (`MEM-01`):** Token buckets MUST ONLY be created for currently owned entities. Proposals targeting an unknown `entity_id` MUST be rejected with `RejectReason::EntityNotFound` (`7`) **before** allocating any token bucket entry (preventing memory exhaustion via forged entity IDs). When an entity despawns or hands off away from this Arbiter, its token bucket entry MUST be removed immediately.
 
 ---
 
@@ -108,8 +108,9 @@ else:
 ## 5. Proposal Deduplication & Relay Rule
 
 1. **Duplicate external proposals:** After epoch checks pass, non-movement proposals are checked against the Arbiter's deduplication state keyed by `event_id: uuid`. Replayed `event_id` values are suppressed without re-executing `resolve_game_action`.
-2. **Internal relays (`OpaqueRelay`):** Every `MeshInternalEvent::OpaqueRelay` is checked through the [Event Idempotency Ledger](idempotency-ledger.md) using `(relay.event_id, target_id)` and the event's tick bucket.
-   - `Inserted`: invoke `resolve_internal_relay`.
+2. **Internal relays (`OpaqueRelay`):** Every `MeshInternalEvent::OpaqueRelay` is checked through the [Event Idempotency Ledger](idempotency-ledger.md) using `(relay.event_id, relay.target_id)` and `relay.impact_tick`.
+   - `Inserted`: invoke `resolve_internal_relay` on `relay.target_id`.
+   - `DeferUntilTick`: hold in bounded `stale_proposals_buffer` until `current_tick >= relay.impact_tick`.
    - `Duplicate`: suppress silently.
    - `Overflow` or `Expired`: fail closed (drop application; increment `overflow_drop_count` on `Overflow`).
 3. **One-hop limit:** An Arbiter receiving a `MeshInternalEvent` MUST NOT re-relay it as another broadcast hop. Only the originating Arbiter holding the external `ActionProposal` fans out boundary relays.

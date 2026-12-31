@@ -22,7 +22,7 @@ Unlike Spatial Arbiters, Edge Nodes hold **no authoritative simulation state**. 
 3. **Arbiter Pause / Fuse:** Upon receiving the notification, each owning Spatial Arbiter:
    - Halts outbound `DownstreamPayload` RUDP traffic to the dead Edge Node's `udp_endpoint`.
    - For player entities: starts the **`60`-second (`3600`-tick)** wilderness logout fuse while keeping the entity simulated in-world.
-   - For AI Node entities (`AiNodeRegistration`): transitions affected `Tier3Commander` entities to passive/local fallback (`../engine/ai-node/protocol.md` §5).
+   - For AI Node entities (`AiNodeRegistration`): transitions affected external commander entities to passive/local fallback (`../engine/ai-node/protocol.md` §5).
 
 ---
 

@@ -19,8 +19,10 @@ types:
     fields:
       - { name: proposal_bucket_capacity, type: u16, default: 20 }
       - { name: proposal_bucket_refill_per_tick, type: u16, default: 2 }
+      - { name: movement_action_token_cost, type: u16, default: 1 }
+      - { name: discrete_action_token_cost, type: u16, default: 3 }
       - { name: max_event_age_ticks, type: u64, default: 60 }
-      - { name: idempotency_bucket_capacity, type: u32, default: 4096 }
+      - { name: idempotency_bucket_capacity, type: u32, default: 8192 }
       - { name: external_inbox_capacity, type: u32, default: 4096 }
       - { name: internal_inbox_capacity, type: u32, default: 4096 }
       - { name: controller_inbox_capacity, type: u32, default: 256 }
@@ -28,16 +30,18 @@ types:
 
   LiveConfig:
     kind: record
-    doc: "Hot-reloadable Spatial Arbiter tuning knobs."
+    doc: "Hot-reloadable Spatial Arbiter tuning knobs (legacy defaults restored per engine_docs)."
     fields:
-      - { name: combat_radius, type: q32_32, default: "40.0" }
-      - { name: visible_radius, type: q32_32, default: "120.0" }
-      - { name: keyframe_interval_ticks, type: u64, default: 30 }
-      - { name: ghost_anomaly_margin, type: q32_32, default: "1.5" }
-      - { name: ghost_high_speed_threshold, type: q32_32, default: "15.0", doc: "Speed (units/sec) above which source Arbiter tags GhostMovementClass::HighSpeed (resolves T3-02)." }
-      - { name: ghost_teleport_distance, type: q32_32, default: "25.0", doc: "Single-tick displacement (units) above which source Arbiter tags GhostMovementClass::Teleport (resolves T3-02)." }
-      - { name: ghost_degraded_ttl_ticks, type: u64, default: 12 }
-      - { name: ghost_render_ttl_ticks, type: u64, default: 60 }
-      - { name: separation_radius, type: q32_32, default: "1.5" }
-      - { name: max_push_per_tick, type: q32_32, default: "0.3" }
+      - { name: combat_radius, type: q32_32, default: "45.0", doc: "Full 60Hz interest radius (meters); MUST be strictly > max_spell_range." }
+      - { name: visible_radius, type: q32_32, default: "120.0", doc: "Outer cull radius (meters)." }
+      - { name: max_spell_range, type: q32_32, default: "40.0", doc: "Structural constraint for R-Tree min_cell_size (meters)." }
+      - { name: keyframe_interval_ticks, type: u64, default: 10, doc: "Outer-ring and Ghost keyframe emission interval (ticks)." }
+      - { name: ghost_anomaly_margin, type: q32_32, default: "0.75", doc: "Base displacement tolerance margin (meters)." }
+      - { name: ghost_high_speed_threshold, type: q32_32, default: "15.0", doc: "Speed (meters/sec) above which source Arbiter tags GhostMovementClass::HighSpeed (T3-02)." }
+      - { name: ghost_teleport_distance, type: q32_32, default: "25.0", doc: "Single-tick displacement (meters) above which source Arbiter tags GhostMovementClass::Teleport (T3-02)." }
+      - { name: ghost_degraded_ttl_ticks, type: u64, default: 30, doc: "Freeze duration (ticks) after Ghost anomaly rejection." }
+      - { name: ghost_render_ttl_ticks, type: u64, default: 120, doc: "Hard expiry (ticks) for stale Ghosts without fresh updates." }
+      - { name: separation_radius, type: q32_32, default: "1.5", doc: "Personal space radius (meters) for soft separation." }
+      - { name: max_push_per_tick, type: q32_32, default: "0.3", doc: "Max soft-separation push per tick before dilation (meters)." }
+      - { name: knockback_retention, type: q32_32, default: "0.85", doc: "Per-tick Q32.32 knockback velocity retention factor r in (0, 1)." }
       - { name: dilation, type: DilationConfig }

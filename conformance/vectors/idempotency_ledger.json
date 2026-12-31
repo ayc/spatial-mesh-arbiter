@@ -3,6 +3,7 @@
   "profile": "arbiter",
   "generated_by": "tools/spec-oracle/oracle.py",
   "horizon": 60,
+  "max_future_skew_ticks": 15,
   "bucket_capacity": 3,
   "steps": [
     {
@@ -58,6 +59,22 @@
       "current_tick": 100,
       "impact_tick": 40,
       "impact_id": "00000000-0000-4000-8000-000000000005",
+      "target_id": 10,
+      "expected": "Expired"
+    },
+    {
+      "op": "try_record",
+      "current_tick": 100,
+      "impact_tick": 102,
+      "impact_id": "00000000-0000-4000-8000-000000000007",
+      "target_id": 10,
+      "expected": "DeferUntilTick"
+    },
+    {
+      "op": "try_record",
+      "current_tick": 100,
+      "impact_tick": 120,
+      "impact_id": "00000000-0000-4000-8000-000000000008",
       "target_id": 10,
       "expected": "Expired"
     },

@@ -1,25 +1,37 @@
 #!/usr/bin/env python3
 """
-tools/spec-check/check.py — Mechanical specification & schema validator.
+tools/spec-check/check.py — Mechanical specification, schema, SQL, proto & fixture validator.
 
 Enforces:
   1. Strict YAML schema grammar (META.md): no duplicate keys, no aliases, no floats,
-     no leading-zero unquoted ints, valid primitives, required max_len, explicit enum tags,
-     no duplicate type names, no unresolved type refs, no engine -> templates imports.
-  2. Markdown size budgets (AGENTS.md <=100, spec/README.md <=200, engine/templates <=250,
+     no leading-zero unquoted ints, valid primitives, positive integer max_len,
+     explicit enum tags, const_group range & uniqueness checks, no duplicate type names,
+     no unresolved type refs, no engine -> templates imports, and BOUND-01 game-blind
+     engine schema identifiers.
+  2. Worst-case canonical LE encoded wire-size invariants (ADR-0004 + MEM-01):
+     - ArpgEntityExt + 2B version prefix <= EntityRecord.game_ext.max_len (4096)
+     - ArpgEntityDelta + 2B version prefix <= EntityDeltaSnapshot.game_ext_delta.max_len (2048)
+     - HardEventRecord <= DeadLetterRecord.original_payload.max_len (24576)
+     - SnapshotChunk <= 65000 (fits 65507-byte UDP datagram with RUDP + envelope headers)
+  3. Markdown size budgets (AGENTS.md <=100, spec/README.md <=200, engine/templates <=250,
      protocols <=400).
-  3. Zero Rust/C-style struct/enum/trait declarations inside spec/**/*.md.
-  4. GAP(ID) marker <-> spec/gaps/<ID>-*.md bijection.
-  5. Retired-term ban list in normative spec/**/*.md (exempting spec/decisions/ and
-     lines with `spec-check: allow-retired`).
-  6. Broken relative Markdown links inside AGENTS.md and spec/**/*.md.
+  4. Zero Rust/C-style struct/enum/trait declarations inside spec/**/*.md (BOUND-02).
+  5. Prose <-> Schema symbol verification: backticked `Type::Variant` and `Type.field`
+     references in normative spec Markdown must match declared YAML schema types.
+  6. Two-way GAP(ID) marker <-> spec/gaps/<ID>-*.md bijection (no broken refs, no orphan gaps).
+  7. Retired-term ban list & BOUND-01 ARPG leak ban in normative engine/boids Markdown.
+  8. Broken relative Markdown links inside AGENTS.md and spec/**/*.md.
+  9. Strict linting of ai_node.proto (DET-01/BOUND-01), meta_services.sql (syntax, DET-01,
+     u16 width safety), and sample_abilities.json (zero JSON floats, valid geometries/tiers/speeds).
 """
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import sys
+from dataclasses import dataclass, field
 from typing import Any
 
 import yaml
@@ -42,6 +54,26 @@ PRIMITIVES = {
     "bytes",
     "string",
 }
+INT_RANGES: dict[str, tuple[int, int]] = {
+    "u8": (0, 255),
+    "u16": (0, 65535),
+    "u32": (0, (1 << 32) - 1),
+    "u64": (0, (1 << 64) - 1),
+    "i32": (-(1 << 31), (1 << 31) - 1),
+    "i64": (-(1 << 63), (1 << 63) - 1),
+    "q32_32": (-(1 << 63), (1 << 63) - 1),
+}
+PRIMITIVE_FIXED_BYTES: dict[str, int] = {
+    "bool": 1,
+    "u8": 1,
+    "u16": 2,
+    "u32": 4,
+    "u64": 8,
+    "i32": 4,
+    "i64": 8,
+    "q32_32": 8,
+    "uuid": 16,
+}
 FORBIDDEN_TYPES = {"f32", "f64", "usize", "isize", "float", "double", "map", "hashmap"}
 VARIABLE_CONTAINERS = {"bytes", "string"}
 
@@ -62,16 +94,68 @@ ARPG_LEAK_TERMS = [
     "SecondaryAttributes",
 ]
 
+# Exact identifier names forbidden in engine YAML schemas & ai_node.proto (BOUND-01).
+ENGINE_FORBIDDEN_IDENTIFIERS = {
+    "hp",
+    "max_hp",
+    "mana",
+    "max_mana",
+    "loot",
+    "loot_id",
+    "guild",
+    "guild_id",
+    "spell",
+    "spell_id",
+    "spell_data",
+    "combat_context",
+    "offensive_stats",
+    "defensive_stats",
+    "primary_attributes",
+    "secondary_attributes",
+    "item_id",
+    "base_item_id",
+    "monster_type_id",
+    "quest_id",
+    "xp",
+    "talent",
+    "auction",
+    "offensivestats",
+    "defensivestats",
+    "combatcontext",
+    "spelldata",
+    "primaryattributes",
+    "secondaryattributes",
+}
+
+U16_SQL_COLUMNS = {
+    "base_item_id",
+    "monster_type_id",
+    "item_id",
+    "slot_index",
+    "rank_index",
+    "tab_index",
+}
+
 STRUCT_DECL_RE = re.compile(r"^\s*(pub\s+)?(struct|enum|trait)\s+[A-Z][A-Za-z0-9_]*")
 GAP_MARKER_RE = re.compile(r"GAP\(([A-Z0-9-]+)\)")
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
 LEADING_ZERO_INT_RE = re.compile(r"^0[0-9]+$")
+BACKTICK_CODE_RE = re.compile(r"`([^`]+)`")
+TYPE_COLON_REF_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)::([A-Za-z_][A-Za-z0-9_]*)\b")
+TYPE_DOT_REF_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\.([a-zA-Z_][A-Za-z0-9_]*)\b(\s*\()?")
+
+
+@dataclass
+class SchemaIndex:
+    types: dict[str, dict[str, Any]] = field(default_factory=dict)
+    type_files: dict[str, pathlib.Path] = field(default_factory=dict)
+    record_fields: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
+    enum_variants: dict[str, dict[str, dict[str, dict[str, Any]]]] = field(default_factory=dict)
+    const_names: dict[str, set[str]] = field(default_factory=dict)
 
 
 class StrictSchemaLoader(yaml.SafeLoader):
     """YAML loader that rejects duplicate keys, aliases, floats, and leading-zero ints."""
-
-    pass
 
 
 def _reject_float(loader: yaml.Loader, node: yaml.ScalarNode) -> Any:
@@ -126,6 +210,10 @@ StrictSchemaLoader.add_constructor(
 )
 
 
+def _is_strict_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
 def parse_type_expr(type_str: str) -> tuple[str, list[str], bool]:
     """Return (kind_or_base, referenced_type_names, needs_max_len)."""
     t = type_str.strip()
@@ -170,39 +258,107 @@ def parse_type_expr(type_str: str) -> tuple[str, list[str], bool]:
     return ("INVALID", [t], False)
 
 
-def load_strict_yaml(path: pathlib.Path, errors: list[str]) -> dict[str, Any] | None:
+def load_strict_yaml(path: pathlib.Path, errors: list[str], root: pathlib.Path = REPO_ROOT) -> dict[str, Any] | None:
     text = path.read_text(encoding="utf-8")
-    # Reject YAML anchors/aliases strictly.
+    rel = path.relative_to(root) if path.is_relative_to(root) else path
     for lineno, line in enumerate(text.splitlines(), 1):
         stripped = line.split("#", 1)[0]
         if re.search(r"(^|\s)[&*][A-Za-z0-9_-]+", stripped):
-            errors.append(f"{path.relative_to(REPO_ROOT)}:{lineno}: YAML anchors/aliases are forbidden.")
+            errors.append(f"{rel}:{lineno}: YAML anchors/aliases are forbidden.")
     try:
         data = yaml.load(text, Loader=StrictSchemaLoader)
     except yaml.YAMLError as exc:
-        errors.append(f"{path.relative_to(REPO_ROOT)}: YAML error: {exc}")
+        errors.append(f"{rel}: YAML error: {exc}")
         return None
     if not isinstance(data, dict):
-        errors.append(f"{path.relative_to(REPO_ROOT)}: top-level document must be a mapping.")
+        errors.append(f"{rel}: top-level document must be a mapping.")
         return None
     return data
 
 
-def check_schemas(errors: list[str]) -> None:
-    version_file = SPEC_DIR / "VERSION"
-    expected_grammar_version = 1
-    if version_file.exists():
-        vdata = yaml.safe_load(version_file.read_text(encoding="utf-8"))
-        expected_grammar_version = int(vdata.get("schema_grammar_version", 1))
+def compute_max_wire_bytes(
+    type_expr: str,
+    index: SchemaIndex,
+    max_len: int | None = None,
+    visiting: set[str] | None = None,
+) -> int:
+    """Exact worst-case canonical LE encoded wire size in bytes (ADR-0004)."""
+    t = type_expr.strip()
+    if t in PRIMITIVE_FIXED_BYTES:
+        return PRIMITIVE_FIXED_BYTES[t]
+    if t in ("bytes", "string"):
+        if max_len is None:
+            raise ValueError(f"{t} missing max_len")
+        return 4 + max_len
 
-    schema_files = sorted(SCHEMAS_DIR.rglob("*.yaml")) if SCHEMAS_DIR.exists() else []
+    m = re.fullmatch(r"option<(.+)>", t)
+    if m:
+        return 1 + compute_max_wire_bytes(m.group(1), index, max_len=max_len, visiting=visiting)
+
+    m = re.fullmatch(r"vec<(.+)>", t)
+    if m:
+        if max_len is None:
+            raise ValueError(f"{t} missing max_len")
+        return 4 + max_len * compute_max_wire_bytes(m.group(1), index, visiting=visiting)
+
+    m = re.fullmatch(r"array<([^,]+),\s*(\d+)>", t)
+    if m:
+        return int(m.group(2)) * compute_max_wire_bytes(m.group(1), index, visiting=visiting)
+
+    m = re.fullmatch(r"ordered_map<([^,]+),\s*(.+)>", t)
+    if m:
+        if max_len is None:
+            raise ValueError(f"{t} missing max_len")
+        kv = compute_max_wire_bytes(m.group(1), index, visiting=visiting) + compute_max_wire_bytes(
+            m.group(2), index, visiting=visiting
+        )
+        return 4 + max_len * kv
+
+    if t not in index.types:
+        raise ValueError(f"unknown type '{t}'")
+    seen = set() if visiting is None else set(visiting)
+    if t in seen:
+        raise ValueError(f"cyclic type definition involving '{t}'")
+    seen.add(t)
+
+    tdef = index.types[t]
+    kind = tdef["kind"]
+    if kind == "newtype":
+        return compute_max_wire_bytes(str(tdef["inner"]), index, visiting=seen)
+    if kind == "record":
+        return sum(
+            compute_max_wire_bytes(str(f["type"]), index, max_len=f.get("max_len"), visiting=seen)
+            for f in (tdef.get("fields") or [])
+        )
+    if kind == "enum":
+        tag_bytes = 1 if tdef.get("tag_type") == "u8" else 2
+        worst_variant = 0
+        for v in tdef.get("variants") or []:
+            vsize = sum(
+                compute_max_wire_bytes(str(f["type"]), index, max_len=f.get("max_len"), visiting=seen)
+                for f in (v.get("fields") or [])
+            )
+            if vsize > worst_variant:
+                worst_variant = vsize
+        return tag_bytes + worst_variant
+    raise ValueError(f"cannot compute wire size for kind '{kind}' on '{t}'")
+
+
+def validate_schema_dir(
+    schemas_dir: pathlib.Path,
+    errors: list[str],
+    expected_grammar_version: int = 1,
+    root: pathlib.Path = REPO_ROOT,
+    check_size_budgets: bool = True,
+) -> SchemaIndex:
+    index = SchemaIndex()
+    schema_files = sorted(schemas_dir.rglob("*.yaml")) if schemas_dir.exists() else []
     parsed: dict[pathlib.Path, dict[str, Any]] = {}
-    global_types: dict[str, pathlib.Path] = {}
     types_by_file: dict[pathlib.Path, set[str]] = {}
 
     for sf in schema_files:
-        rel = sf.relative_to(REPO_ROOT)
-        doc = load_strict_yaml(sf, errors)
+        rel = sf.relative_to(root) if sf.is_relative_to(root) else sf
+        doc = load_strict_yaml(sf, errors, root=root)
         if doc is None:
             continue
         parsed[sf] = doc
@@ -215,7 +371,7 @@ def check_schemas(errors: list[str]) -> None:
         if not isinstance(ns, str) or not re.fullmatch(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+", ns):
             errors.append(f"{rel}: invalid or missing namespace '{ns}'.")
 
-        is_engine_file = "engine" in sf.relative_to(SCHEMAS_DIR).parts[:1]
+        is_engine_file = "engine" in sf.relative_to(schemas_dir).parts[:1]
         if is_engine_file and isinstance(ns, str) and not ns.startswith("engine."):
             errors.append(f"{rel}: engine schema file must have namespace starting with 'engine.'.")
 
@@ -225,22 +381,28 @@ def check_schemas(errors: list[str]) -> None:
             continue
 
         file_type_names: set[str] = set()
-        for tname in types_map:
+        for tname, tdef in types_map.items():
             if not re.fullmatch(r"[A-Z][A-Za-z0-9_]*", str(tname)):
                 errors.append(f"{rel}: type name '{tname}' must be PascalCase.")
-            if tname in global_types:
+            if is_engine_file and str(tname).lower() in ENGINE_FORBIDDEN_IDENTIFIERS:
                 errors.append(
-                    f"{rel}: duplicate type '{tname}' (already defined in {global_types[tname].relative_to(REPO_ROOT)})."
+                    f"{rel}: BOUND-01 violation: engine type name '{tname}' leaks game-template concept."
                 )
+            if tname in index.type_files:
+                prev = index.type_files[tname]
+                prev_rel = prev.relative_to(root) if prev.is_relative_to(root) else prev
+                errors.append(f"{rel}: duplicate type '{tname}' (already defined in {prev_rel}).")
             else:
-                global_types[tname] = sf
+                index.type_files[tname] = sf
+                if isinstance(tdef, dict):
+                    index.types[tname] = tdef
             file_type_names.add(tname)
         types_by_file[sf] = file_type_names
 
-    # Second pass: imports, fields, enum discriminants, type references.
     for sf, doc in parsed.items():
-        rel = sf.relative_to(REPO_ROOT)
+        rel = sf.relative_to(root) if sf.is_relative_to(root) else sf
         ns = str(doc.get("namespace", ""))
+        is_engine_ns = ns.startswith("engine.")
         visible_types = set(types_by_file.get(sf, set()))
 
         for imp in doc.get("imports", []) or []:
@@ -249,7 +411,7 @@ def check_schemas(errors: list[str]) -> None:
                 errors.append(f"{rel}: broken import '{imp}'.")
                 continue
             imp_ns = str(parsed[imp_path].get("namespace", ""))
-            if ns.startswith("engine.") and not imp_ns.startswith("engine."):
+            if is_engine_ns and not imp_ns.startswith("engine."):
                 errors.append(
                     f"{rel}: BOUND-01 violation: engine namespace '{ns}' cannot import '{imp_ns}' ({imp})."
                 )
@@ -259,33 +421,44 @@ def check_schemas(errors: list[str]) -> None:
         if not isinstance(types_map, dict):
             continue
 
-        def validate_fields(owner: str, fields: Any) -> None:
+        def validate_fields(owner: str, fields: Any) -> dict[str, dict[str, Any]]:
+            field_map: dict[str, dict[str, Any]] = {}
             if not isinstance(fields, list):
                 errors.append(f"{rel}: {owner}.fields must be an ordered YAML list.")
-                return
-            seen_fields: set[str] = set()
+                return field_map
             for idx, f in enumerate(fields):
                 if not isinstance(f, dict) or "name" not in f or "type" not in f:
                     errors.append(f"{rel}: {owner}.fields[{idx}] must have 'name' and 'type'.")
                     continue
                 fname = str(f["name"])
-                if fname in seen_fields:
+                if fname in field_map:
                     errors.append(f"{rel}: {owner} has duplicate field '{fname}'.")
-                seen_fields.add(fname)
+                field_map[fname] = f
+                if is_engine_ns and fname.lower() in ENGINE_FORBIDDEN_IDENTIFIERS:
+                    errors.append(
+                        f"{rel}: BOUND-01 violation: engine field '{owner}.{fname}' leaks game-template concept."
+                    )
                 kind, refs, needs_max = parse_type_expr(str(f["type"]))
                 if kind == "FORBIDDEN":
                     errors.append(f"{rel}: {owner}.{fname} uses forbidden type '{f['type']}'.")
                 elif kind == "INVALID":
                     errors.append(f"{rel}: {owner}.{fname} has invalid type expression '{f['type']}'.")
-                if needs_max and not isinstance(f.get("max_len"), int):
+                if "max_len" in f:
+                    ml = f["max_len"]
+                    if not _is_strict_int(ml) or ml <= 0:
+                        errors.append(
+                            f"{rel}: {owner}.{fname} max_len '{ml}' MUST be a positive integer (> 0)."
+                        )
+                if needs_max and (not _is_strict_int(f.get("max_len")) or f["max_len"] <= 0):
                     errors.append(
-                        f"{rel}: {owner}.{fname} ({f['type']}) MUST declare integer 'max_len' (MEM-01)."
+                        f"{rel}: {owner}.{fname} ({f['type']}) MUST declare positive integer 'max_len' (MEM-01)."
                     )
                 for r in refs:
                     if r not in visible_types:
                         errors.append(
                             f"{rel}: {owner}.{fname} references unknown/unimported type '{r}'."
                         )
+            return field_map
 
         for tname, tdef in types_map.items():
             if not isinstance(tdef, dict) or "kind" not in tdef:
@@ -301,7 +474,7 @@ def check_schemas(errors: list[str]) -> None:
                     if r not in visible_types:
                         errors.append(f"{rel}: {tname}.inner references unknown type '{r}'.")
             elif kind == "record":
-                validate_fields(tname, tdef.get("fields"))
+                index.record_fields[tname] = validate_fields(tname, tdef.get("fields"))
             elif kind == "enum":
                 tag_type = tdef.get("tag_type")
                 if tag_type not in ("u8", "u16"):
@@ -311,7 +484,7 @@ def check_schemas(errors: list[str]) -> None:
                     errors.append(f"{rel}: enum '{tname}' must have a non-empty 'variants' list.")
                     continue
                 seen_ids: set[int] = set()
-                seen_vnames: set[str] = set()
+                vmap: dict[str, dict[str, dict[str, Any]]] = {}
                 max_tag = 255 if tag_type == "u8" else 65535
                 for v in variants:
                     if not isinstance(v, dict) or "id" not in v or "name" not in v:
@@ -319,16 +492,20 @@ def check_schemas(errors: list[str]) -> None:
                         continue
                     vid = v["id"]
                     vname = str(v["name"])
-                    if not isinstance(vid, int) or vid < 0 or vid > max_tag:
+                    if is_engine_ns and vname.lower() in ENGINE_FORBIDDEN_IDENTIFIERS:
+                        errors.append(
+                            f"{rel}: BOUND-01 violation: engine enum variant '{tname}::{vname}' leaks game-template concept."
+                        )
+                    if not _is_strict_int(vid) or vid < 0 or vid > max_tag:
                         errors.append(f"{rel}: enum '{tname}.{vname}' id '{vid}' out of range for {tag_type}.")
                     elif vid in seen_ids:
                         errors.append(f"{rel}: enum '{tname}' duplicate discriminant id {vid}.")
                     seen_ids.add(vid)
-                    if vname in seen_vnames:
+                    if vname in vmap:
                         errors.append(f"{rel}: enum '{tname}' duplicate variant '{vname}'.")
-                    seen_vnames.add(vname)
-                    if "fields" in v:
-                        validate_fields(f"{tname}::{vname}", v["fields"])
+                    vfields = validate_fields(f"{tname}::{vname}", v["fields"]) if "fields" in v else {}
+                    vmap[vname] = vfields
+                index.enum_variants[tname] = vmap
             elif kind == "const_group":
                 ctype = str(tdef.get("type", ""))
                 if ctype not in PRIMITIVES:
@@ -336,8 +513,141 @@ def check_schemas(errors: list[str]) -> None:
                 vals = tdef.get("values")
                 if not isinstance(vals, list) or not vals:
                     errors.append(f"{rel}: const_group '{tname}' must have a non-empty 'values' list.")
+                    continue
+                seen_cnames: set[str] = set()
+                seen_cvals: set[Any] = set()
+                bounds = INT_RANGES.get(ctype)
+                for entry in vals:
+                    if not isinstance(entry, dict) or "name" not in entry or "value" not in entry:
+                        errors.append(f"{rel}: const_group '{tname}' entry must have 'name' and 'value'.")
+                        continue
+                    cname = str(entry["name"])
+                    cval = entry["value"]
+                    if cname in seen_cnames:
+                        errors.append(f"{rel}: const_group '{tname}' duplicate constant name '{cname}'.")
+                    seen_cnames.add(cname)
+                    if bounds is not None:
+                        if not _is_strict_int(cval):
+                            errors.append(
+                                f"{rel}: const_group '{tname}.{cname}' value '{cval}' must be an integer for {ctype}."
+                            )
+                        else:
+                            lo, hi = bounds
+                            if cval < lo or cval > hi:
+                                errors.append(
+                                    f"{rel}: const_group '{tname}.{cname}' value {cval} out of range [{lo}, {hi}] for {ctype}."
+                                )
+                            if cval in seen_cvals:
+                                errors.append(
+                                    f"{rel}: const_group '{tname}' duplicate constant value {cval} on '{cname}'."
+                                )
+                            seen_cvals.add(cval)
+                index.const_names[tname] = seen_cnames
             else:
                 errors.append(f"{rel}: type '{tname}' has unknown kind '{kind}'.")
+
+    if check_size_budgets and not errors:
+        _check_wire_size_budgets(index, errors)
+
+    return index
+
+
+def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
+    def check_pair(
+        payload_type: str,
+        container_type: str,
+        container_field: str,
+        extra_prefix_bytes: int = 0,
+    ) -> None:
+        if payload_type not in index.types or container_type not in index.record_fields:
+            return
+        fdef = index.record_fields[container_type].get(container_field)
+        if not fdef or not _is_strict_int(fdef.get("max_len")):
+            return
+        cap = fdef["max_len"]
+        worst = compute_max_wire_bytes(payload_type, index) + extra_prefix_bytes
+        if worst > cap:
+            errors.append(
+                f"MEM-01 wire-size overflow: worst-case '{payload_type}' (+{extra_prefix_bytes}B prefix) = "
+                f"{worst}B exceeds {container_type}.{container_field}.max_len ({cap}B)."
+            )
+
+    check_pair("ArpgEntityExt", "EntityRecord", "game_ext", extra_prefix_bytes=2)
+    check_pair("ArpgEntityDelta", "EntityDeltaSnapshot", "game_ext_delta", extra_prefix_bytes=2)
+    check_pair("HardEventRecord", "DeadLetterRecord", "original_payload", extra_prefix_bytes=0)
+    if "SnapshotChunk" in index.types:
+        chunk_max = compute_max_wire_bytes("SnapshotChunk", index)
+        # 65,507B UDP max payload - 63B RUDP header - 8B envelope - 16B enum/outer framing = 65,420B
+        if chunk_max > 65000:
+            errors.append(
+                f"MEM-01 UDP MTU overflow: worst-case 'SnapshotChunk' = {chunk_max}B exceeds 65000B UDP-safe budget."
+            )
+
+
+def check_schemas(errors: list[str]) -> SchemaIndex:
+    version_file = SPEC_DIR / "VERSION"
+    expected_grammar_version = 1
+    if version_file.exists():
+        vdata = yaml.safe_load(version_file.read_text(encoding="utf-8"))
+        expected_grammar_version = int(vdata.get("schema_grammar_version", 1))
+    return validate_schema_dir(SCHEMAS_DIR, errors, expected_grammar_version=expected_grammar_version)
+
+
+def validate_prose_symbols(
+    rel_str: str,
+    lines: list[str],
+    index: SchemaIndex,
+    errors: list[str],
+) -> None:
+    """Verify backticked `Type::Member` and `Type.field` refs match declared YAML schema types."""
+    in_code_fence = False
+    for lineno, line in enumerate(lines, 1):
+        if line.strip().startswith("```"):
+            in_code_fence = not in_code_fence
+            continue
+        if in_code_fence or "spec-check: allow-symbol" in line:
+            continue
+
+        for bm in BACKTICK_CODE_RE.finditer(line):
+            snippet = bm.group(1)
+            for m in TYPE_COLON_REF_RE.finditer(snippet):
+                tname, member = m.group(1), m.group(2)
+                if tname not in index.types:
+                    continue
+                kind = index.types[tname].get("kind")
+                if kind == "enum" and member not in index.enum_variants.get(tname, {}):
+                    errors.append(
+                        f"{rel_str}:{lineno}: prose references unknown variant '{tname}::{member}'."
+                    )
+                elif kind == "const_group" and member not in index.const_names.get(tname, set()):
+                    errors.append(
+                        f"{rel_str}:{lineno}: prose references unknown constant '{tname}::{member}'."
+                    )
+
+            for m in TYPE_DOT_REF_RE.finditer(snippet):
+                tname, member, is_call = m.group(1), m.group(2), m.group(3)
+                if is_call or tname not in index.types:
+                    continue
+                kind = index.types[tname].get("kind")
+                if kind == "record":
+                    if member not in index.record_fields.get(tname, {}):
+                        errors.append(
+                            f"{rel_str}:{lineno}: prose references unknown field '{tname}.{member}'."
+                        )
+                elif kind == "const_group":
+                    if member not in index.const_names.get(tname, set()):
+                        errors.append(
+                            f"{rel_str}:{lineno}: prose references unknown constant '{tname}.{member}'."
+                        )
+                elif kind == "enum":
+                    vmap = index.enum_variants.get(tname, {})
+                    valid_enum_members = set(vmap.keys())
+                    for vfields in vmap.values():
+                        valid_enum_members.update(vfields.keys())
+                    if member not in valid_enum_members:
+                        errors.append(
+                            f"{rel_str}:{lineno}: prose references unknown enum member '{tname}.{member}'."
+                        )
 
 
 def line_budget_for(rel: pathlib.Path) -> int | None:
@@ -353,7 +663,7 @@ def line_budget_for(rel: pathlib.Path) -> int | None:
     return None
 
 
-def check_markdown(errors: list[str]) -> set[str]:
+def check_markdown(index: SchemaIndex, errors: list[str]) -> tuple[set[str], set[str]]:
     md_files: list[pathlib.Path] = []
     for root_md in (REPO_ROOT / "AGENTS.md", REPO_ROOT / "GEMINI.md", REPO_ROOT / "CLAUDE.md"):
         if root_md.exists():
@@ -361,7 +671,8 @@ def check_markdown(errors: list[str]) -> set[str]:
     if SPEC_DIR.exists():
         md_files.extend(sorted(SPEC_DIR.rglob("*.md")))
 
-    referenced_gaps: set[str] = set()
+    all_referenced_gaps: set[str] = set()
+    normative_referenced_gaps: set[str] = set()
 
     for mf in md_files:
         rel = mf.relative_to(REPO_ROOT)
@@ -374,9 +685,16 @@ def check_markdown(errors: list[str]) -> set[str]:
 
         is_decision = rel_str.startswith("spec/decisions/")
         is_ledger = rel_str == "spec/MIGRATION_LEDGER.md"
+        is_gap_file = rel_str.startswith("spec/gaps/")
+        is_normative = rel_str.startswith(
+            ("spec/engine/", "spec/protocols/", "spec/templates/", "spec/ops/")
+        )
         is_engine_normative = rel_str.startswith("spec/engine/") or rel_str.startswith(
             "spec/templates/boids-benchmark/"
         )
+
+        if is_normative:
+            validate_prose_symbols(rel_str, lines, index, errors)
 
         in_code_fence = False
         for lineno, line in enumerate(lines, 1):
@@ -384,23 +702,23 @@ def check_markdown(errors: list[str]) -> set[str]:
                 in_code_fence = not in_code_fence
                 continue
 
-            # Collect GAP(...) markers everywhere in spec/
             for m in GAP_MARKER_RE.finditer(line):
                 gid = m.group(1)
                 if gid != "ID":
-                    referenced_gaps.add(gid)
+                    all_referenced_gaps.add(gid)
+                    if is_normative:
+                        normative_referenced_gaps.add(gid)
 
-            # Ban struct/enum/trait declarations in spec/**/*.md
             if rel_str.startswith("spec/") and STRUCT_DECL_RE.match(line):
                 errors.append(
                     f"{rel_str}:{lineno}: BOUND-02 violation: type declaration forbidden in Markdown ('{line.strip()}')."
                 )
 
-            # Retired terms check (exempt ADRs, migration ledger, and explicit inline waivers)
             if (
                 rel_str.startswith("spec/")
                 and not is_decision
                 and not is_ledger
+                and not is_gap_file
                 and "spec-check: allow-retired" not in line
             ):
                 for term in RETIRED_TERMS:
@@ -409,7 +727,6 @@ def check_markdown(errors: list[str]) -> set[str]:
                             f"{rel_str}:{lineno}: retired term '{term}' found in normative spec."
                         )
 
-            # Engine ARPG leak check
             if is_engine_normative and "spec-check: allow-arpg-ref" not in line:
                 for leak in ARPG_LEAK_TERMS:
                     if leak in line:
@@ -417,7 +734,6 @@ def check_markdown(errors: list[str]) -> set[str]:
                             f"{rel_str}:{lineno}: BOUND-01 violation: ARPG identifier '{leak}' in engine/boids spec."
                         )
 
-            # Relative link check (outside code fences)
             if not in_code_fence:
                 for lm in MD_LINK_RE.finditer(line):
                     target = lm.group(1).strip()
@@ -427,29 +743,161 @@ def check_markdown(errors: list[str]) -> set[str]:
                     if not resolved.exists():
                         errors.append(f"{rel_str}:{lineno}: broken relative link '{target}'.")
 
-    return referenced_gaps
+    return all_referenced_gaps, normative_referenced_gaps
 
 
-def check_gaps(referenced_gaps: set[str], errors: list[str]) -> None:
-    open_gap_files: dict[str, pathlib.Path] = {}
+def validate_gaps(
+    all_referenced_gaps: set[str],
+    normative_referenced_gaps: set[str],
+    open_gap_ids: set[str],
+    errors: list[str],
+) -> None:
+    for gid in sorted(all_referenced_gaps):
+        if gid not in open_gap_ids:
+            errors.append(f"GAP({gid}) marker referenced in spec/ but no spec/gaps/{gid}-*.md exists.")
+    for gid in sorted(open_gap_ids):
+        if gid not in normative_referenced_gaps:
+            errors.append(
+                f"Orphan gap file spec/gaps/{gid}-*.md is never cited by GAP({gid}) in normative spec/."
+            )
+
+
+def check_gaps(
+    all_referenced_gaps: set[str],
+    normative_referenced_gaps: set[str],
+    errors: list[str],
+) -> None:
+    open_gap_ids: set[str] = set()
     if GAPS_DIR.exists():
         for gf in sorted(GAPS_DIR.glob("*.md")):
             if gf.name == "README.md":
                 continue
             m = re.match(r"^([A-Z]\d+-\d+)-", gf.name)
             if m:
-                open_gap_files[m.group(1)] = gf
+                open_gap_ids.add(m.group(1))
+    validate_gaps(all_referenced_gaps, normative_referenced_gaps, open_gap_ids, errors)
 
-    for gid in sorted(referenced_gaps):
-        if gid not in open_gap_files:
-            errors.append(f"GAP({gid}) marker referenced in spec/ but no spec/gaps/{gid}-*.md exists.")
+
+def validate_proto_text(rel_str: str, text: str, errors: list[str]) -> None:
+    for lineno, line in enumerate(text.splitlines(), 1):
+        code = line.split("//", 1)[0]
+        if re.search(r"\b(float|double)\b", code):
+            errors.append(
+                f"{rel_str}:{lineno}: DET-01 violation: float/double field forbidden in Protobuf ('{code.strip()}')."
+            )
+        for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", code):
+            if tok.lower() in ENGINE_FORBIDDEN_IDENTIFIERS:
+                errors.append(
+                    f"{rel_str}:{lineno}: BOUND-01 violation: game-template identifier '{tok}' in engine proto."
+                )
+
+
+def validate_sql_text(rel_str: str, text: str, errors: list[str]) -> None:
+    # Strip -- line comments and '...' string literals for structural checks.
+    cleaned_lines: list[str] = []
+    depth = 0
+    for lineno, line in enumerate(text.splitlines(), 1):
+        no_comment = line.split("--", 1)[0]
+        no_str = re.sub(r"'([^']|'')*'", "''", no_comment)
+        cleaned_lines.append(no_str)
+
+        if re.search(r"\b(FLOAT|FLOAT4|FLOAT8|DOUBLE\s+PRECISION|REAL)\b", no_str, re.IGNORECASE):
+            errors.append(f"{rel_str}:{lineno}: DET-01 violation: floating-point SQL column forbidden.")
+
+        for col in U16_SQL_COLUMNS:
+            if re.search(rf"\b{col}\s+SMALLINT\b", no_str, re.IGNORECASE):
+                errors.append(
+                    f"{rel_str}:{lineno}: u16 column '{col}' MUST NOT use signed SMALLINT (max 32767 < 65535); use INTEGER."
+                )
+
+        for ch in no_str:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    errors.append(f"{rel_str}:{lineno}: unmatched closing parenthesis ')'.")
+                    depth = 0
+
+    if depth != 0:
+        errors.append(f"{rel_str}: unbalanced parentheses (net depth {depth}).")
+
+    joined = "\n".join(cleaned_lines)
+    if re.search(r",\s*\)", joined):
+        errors.append(f"{rel_str}: trailing comma before ')' is invalid PostgreSQL DDL.")
+
+
+def validate_sample_abilities_text(
+    rel_str: str,
+    text: str,
+    valid_npc_tiers: set[str],
+    errors: list[str],
+) -> None:
+    def _forbid_float(s: str) -> Any:
+        raise ValueError(f"DET-01 violation: JSON float literal '{s}' is forbidden; use raw q32_32 integer.")
+
+    try:
+        data = json.loads(text, parse_float=_forbid_float)
+    except ValueError as exc:
+        errors.append(f"{rel_str}: {exc}")
+        return
+
+    if not isinstance(data, dict):
+        errors.append(f"{rel_str}: top-level JSON must be an object.")
+        return
+
+    for idx, ab in enumerate(data.get("abilities") or []):
+        aid = ab.get("ability_id", idx)
+        geom = ab.get("geometry") or {}
+        gtype = geom.get("type")
+        if gtype not in {"Circle", "Cone", "Box"}:
+            errors.append(
+                f"{rel_str}: ability {aid} has invalid geometry.type '{gtype}' (expected Circle|Cone|Box)."
+            )
+        se = ab.get("status_effect_id")
+        if se is not None and (not _is_strict_int(se) or se < 0 or se > 65535):
+            errors.append(
+                f"{rel_str}: ability {aid} status_effect_id '{se}' must be null or u16 integer."
+            )
+        if ab.get("targeting") == "DirectionalProjectile":
+            spd = ab.get("projectile_speed_q32_32")
+            if not _is_strict_int(spd) or spd <= 0:
+                errors.append(
+                    f"{rel_str}: DirectionalProjectile ability {aid} must have positive projectile_speed_q32_32."
+                )
+
+    for idx, npc in enumerate(data.get("npc_archetypes") or []):
+        tier = npc.get("default_npc_tier")
+        if valid_npc_tiers and tier not in valid_npc_tiers:
+            errors.append(
+                f"{rel_str}: npc_archetypes[{idx}] has invalid default_npc_tier '{tier}' "
+                f"(valid: {sorted(valid_npc_tiers)})."
+            )
+
+
+def check_extra_artifacts(index: SchemaIndex, errors: list[str]) -> None:
+    for proto in sorted(SCHEMAS_DIR.rglob("*.proto")):
+        validate_proto_text(proto.relative_to(REPO_ROOT).as_posix(), proto.read_text(encoding="utf-8"), errors)
+    for sql in sorted(SCHEMAS_DIR.rglob("*.sql")):
+        validate_sql_text(sql.relative_to(REPO_ROOT).as_posix(), sql.read_text(encoding="utf-8"), errors)
+
+    sample_json = SPEC_DIR / "templates" / "arpg" / "data" / "sample_abilities.json"
+    if sample_json.exists():
+        valid_tiers = set(index.enum_variants.get("NpcTier", {}).keys())
+        validate_sample_abilities_text(
+            sample_json.relative_to(REPO_ROOT).as_posix(),
+            sample_json.read_text(encoding="utf-8"),
+            valid_tiers,
+            errors,
+        )
 
 
 def main() -> int:
     errors: list[str] = []
-    check_schemas(errors)
-    referenced_gaps = check_markdown(errors)
-    check_gaps(referenced_gaps, errors)
+    index = check_schemas(errors)
+    all_gaps, norm_gaps = check_markdown(index, errors)
+    check_gaps(all_gaps, norm_gaps, errors)
+    check_extra_artifacts(index, errors)
 
     if errors:
         print(f"spec-check FAILED ({len(errors)} error(s)):", file=sys.stderr)
@@ -459,7 +907,12 @@ def main() -> int:
 
     schema_count = len(list(SCHEMAS_DIR.rglob("*.yaml"))) if SCHEMAS_DIR.exists() else 0
     spec_md_count = len(list(SPEC_DIR.rglob("*.md"))) if SPEC_DIR.exists() else 0
-    print(f"spec-check PASSED ({schema_count} schema file(s), {spec_md_count} spec markdown file(s)).")
+    proto_count = len(list(SCHEMAS_DIR.rglob("*.proto"))) if SCHEMAS_DIR.exists() else 0
+    sql_count = len(list(SCHEMAS_DIR.rglob("*.sql"))) if SCHEMAS_DIR.exists() else 0
+    print(
+        f"spec-check PASSED ({schema_count} YAML schema(s), {proto_count} proto, {sql_count} SQL, "
+        f"{spec_md_count} spec markdown file(s); prose symbols, wire size budgets & two-way gaps verified)."
+    )
     return 0
 
 

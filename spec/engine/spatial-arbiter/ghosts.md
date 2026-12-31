@@ -39,7 +39,7 @@ Before emitting a `GhostUpdate`, the source Arbiter computes `EntityCore.movemen
 To minimize intra-mesh bandwidth, Arbiters do NOT send a `GhostUpdate` every tick for steady straight-line motion:
 
 1. **Delta emission:** Send a `GhostUpdate` over `RudpChannel::Unreliable` whenever kinematics change (velocity delta, `movement_class` transition, or discrete reset).
-2. **Keyframe cadence:** Regardless of delta status, emit a `GhostUpdate` with `is_keyframe = true` whenever `current_tick % live_config.keyframe_interval_ticks == 0` (default `30` ticks = 0.5s at 60Hz).
+2. **Keyframe cadence:** Regardless of delta status, emit a `GhostUpdate` with `is_keyframe = true` whenever `current_tick % live_config.keyframe_interval_ticks == 0` (default `10` ticks = 166ms at 60Hz).
 3. **Auth header (`NET-03`):** Every intra-mesh datagram carrying `MeshInternalEvent::GhostUpdate` carries a verified `MeshAuthHeader` per [`ADR-0006`](../../decisions/0006-transport-and-spec-versioning.md).
 
 ---
@@ -67,36 +67,41 @@ function validate_ghost_update(ghost, update, live_config, static_grid, current_
         fx_sub_sat(update.position.y, ghost.position.y),
     )
 
-    base_speed = max(fx_hypot_floor(update.velocity.x, update.velocity.y), ghost_ref_speed)
-    base_margin = live_config.ghost_anomaly_margin   // Default "1.5"
+    base_speed = max(
+        fx_hypot_floor(update.velocity.x, update.velocity.y),
+        fx_hypot_floor(ghost.velocity.x, ghost.velocity.y),
+    )   // meters/second (canonical velocity unit)
+    base_margin = live_config.ghost_anomaly_margin   // Default "0.75" meters
     margin = if update.movement_class == HighSpeed:
         fx_mul_floor_sat(base_margin, fx_from_i32(2))
     else:
         base_margin
 
-    // Convert speed (units/sec) to per-tick distance using 60Hz denominator if velocity is per-sec,
-    // or per-tick velocity directly per shard convention; cap gap by MAX_GHOST_GAP_TICKS.
-    expected_max = fx_add_sat(fx_mul_floor_sat(base_speed, fx_from_i32(dt_ticks)), margin)
+    // Convert speed (meters/sec) over dt_ticks at 60Hz to meters; cap gap by MAX_GHOST_GAP_TICKS (15).
+    expected_max = fx_add_sat(
+        fx_div_trunc_sat(fx_mul_floor_sat(base_speed, fx_from_i32(dt_ticks)), fx_from_i32(60)),
+        margin,
+    )
 
     anomaly = (observed > expected_max) or (update.movement_class == HighSpeed)
     if anomaly:
         candidates = static_grid.query_segment_aabb(ghost.position, update.position)
         if segment_intersects_any(ghost.position, update.position, candidates):
-            // Invalid wall tunnel: freeze at last valid pose and request reliable keyframe.
+            // Invalid wall tunnel: freeze at last valid pose and send MeshInternalEvent::RequestGhostKeyframe.
             ghost.position = ghost.last_valid_position
             ghost.velocity = Vec2F(0, 0)
             ghost.quality = Degraded
             ghost.degraded_until_tick = current_tick + live_config.ghost_degraded_ttl_ticks
-            request_reliable_ghost_keyframe(update.entity_id, update.source_arbiter_id)
+            emit MeshInternalEvent::RequestGhostKeyframe(update.entity_id, self.arbiter_id)
             return
 
     if update.movement_class == Normal and observed > expected_max:
-        // Non-wall excessive drift: freeze and request reliable correction.
+        // Non-wall excessive drift: freeze and send MeshInternalEvent::RequestGhostKeyframe.
         ghost.position = ghost.last_valid_position
         ghost.velocity = Vec2F(0, 0)
         ghost.quality = Degraded
         ghost.degraded_until_tick = current_tick + live_config.ghost_degraded_ttl_ticks
-        request_reliable_ghost_keyframe(update.entity_id, update.source_arbiter_id)
+        emit MeshInternalEvent::RequestGhostKeyframe(update.entity_id, self.arbiter_id)
         return
 
     accept_ghost_state(ghost, update, quality = Healthy)
@@ -105,9 +110,9 @@ function validate_ghost_update(ghost, update, live_config, static_grid, current_
 ### 3.1 Summary of `T3-02` Rules
 
 - **Gap clamping:** `dt_ticks = min(source_tick - last_tick, 15)` prevents long UDP packet loss gaps from inflating `expected_max` so far that genuine teleports slip through unflagged, while allowing normal jitter bursts up to 250ms to reconcile cleanly.
-- **`HighSpeed` margin:** Allows `2 * live_config.ghost_anomaly_margin` (default `"3.0"` units) and still triggers the broadphase `query_segment_aabb` anti-tunneling sweep.
+- **`HighSpeed` margin:** Allows `2 * live_config.ghost_anomaly_margin` (default `"1.5"` meters) and still triggers the broadphase `query_segment_aabb` anti-tunneling sweep.
 - **`Teleport` snap:** Bypasses drift rejection and snaps directly to `update.position`, restoring `GhostQuality::Healthy`.
-- **Degraded repair:** Any rejected tunnel or anomaly marks the Ghost `GhostQuality::Degraded` for `live_config.ghost_degraded_ttl_ticks` (default `12` ticks = 200ms) and requests a reliable keyframe (`is_keyframe = true`) over `RudpChannel::ReliableUnordered` from `source_arbiter_id`.
+- **Degraded repair:** Any rejected tunnel or anomaly marks the Ghost `GhostQuality::Degraded` for `live_config.ghost_degraded_ttl_ticks` (default `30` ticks = 500ms) and sends `MeshInternalEvent::RequestGhostKeyframe` over `RudpChannel::ReliableUnordered` to `source_arbiter_id`.
 
 ---
 
@@ -117,11 +122,11 @@ On every tick (Step 10 of [`tick-loop.md`](tick-loop.md)):
 
 | State / Condition | Behavior |
 | :--- | :--- |
-| **`GhostQuality::Healthy`** | Dead-reckon position by adding `velocity` (`q32_32` saturating addition) and update spatial lookup grid. |
+| **`GhostQuality::Healthy`** | Dead-reckon position by adding `fx_div_trunc_sat(velocity, fx_from_i32(60))` (`q32_32` saturating addition, meters/sec → meters/tick) and update spatial lookup grid. |
 | **`GhostQuality::Degraded`** (`current_tick < degraded_until_tick`) | Hold position frozen at `last_valid_position` (zero extrapolation) to avoid tunneling artifacts until a reliable correction keyframe arrives. |
 | **Degraded TTL elapsed** (`current_tick >= degraded_until_tick`) | Remain at `last_valid_position` until either a fresh valid update restores `Healthy` or `ghost_render_ttl_ticks` expires. |
-| **Render TTL expiry** (`u64_sub_sat(current_tick, last_update_tick) > live_config.ghost_render_ttl_ticks`) | Remove Ghost from local memory and spatial index (default `60` ticks = 1.0s). Emit `DownstreamPayload::EntityDespawn` if previously sent to an Edge observer. |
-| **Arbiter crash cleanup** | On `UpdateNeighbors` / crash notification per [`ADR-0005`](../../decisions/0005-v1-arbiter-crash-model.md), purge all Ghosts whose `source_arbiter_id` matches the dead Arbiter immediately. |
+| **Render TTL expiry** (`u64_sub_sat(current_tick, last_update_tick) > live_config.ghost_render_ttl_ticks`) | Remove Ghost from local memory and spatial index (default `120` ticks = 2.0s). Emit `DownstreamPayload::EntityDespawn` if previously sent to an Edge observer. |
+| **Arbiter crash cleanup** | On `ControllerCommand::UpdateNeighbors` / `ControllerCommand::AbortPendingHandoffs` per [`ADR-0005`](../../decisions/0005-v1-arbiter-crash-model.md), purge all Ghosts whose `source_arbiter_id` matches the dead Arbiter immediately. |
 | **Ghost-to-Real promotion** | During [`entity-handoff`](../../protocols/entity-handoff.md) or [`merge`](../../protocols/merge.md), remove the local Ghost atomically in the same tick that installs the authoritative `EntityRecord`—never hold both simultaneously. |
 
 ---
@@ -130,9 +135,9 @@ On every tick (Step 10 of [`tick-loop.md`](tick-loop.md)):
 
 | Parameter | Default | Purpose |
 | :--- | :--- | :--- |
-| `keyframe_interval_ticks` | `30` | Periodic keyframe emission interval (0.5s at 60Hz). |
-| `ghost_anomaly_margin` | `"1.5"` | Base displacement tolerance margin (doubled for `HighSpeed`). |
-| `ghost_high_speed_threshold` | `"15.0"` | Speed threshold (units/sec) for `GhostMovementClass::HighSpeed`. |
-| `ghost_teleport_distance` | `"25.0"` | Single-tick displacement threshold (units) for `GhostMovementClass::Teleport`. |
-| `ghost_degraded_ttl_ticks` | `12` | Freeze window after anomaly rejection (0.2s at 60Hz). |
-| `ghost_render_ttl_ticks` | `60` | Stale Ghost eviction timeout (1.0s at 60Hz). |
+| `keyframe_interval_ticks` | `10` | Periodic keyframe emission interval (166ms at 60Hz). |
+| `ghost_anomaly_margin` | `"0.75"` | Base displacement tolerance margin in meters (doubled for `HighSpeed`). |
+| `ghost_high_speed_threshold` | `"15.0"` | Speed threshold (meters/sec) for `GhostMovementClass::HighSpeed`. |
+| `ghost_teleport_distance` | `"25.0"` | Single-tick displacement threshold (meters) for `GhostMovementClass::Teleport`. |
+| `ghost_degraded_ttl_ticks` | `30` | Freeze window after anomaly rejection (500ms at 60Hz). |
+| `ghost_render_ttl_ticks` | `120` | Stale Ghost eviction timeout (2.0s at 60Hz). |

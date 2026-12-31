@@ -20,6 +20,7 @@ Before running or modifying any implementation code, validate schemas, invariant
 
 ```bash
 python3 tools/spec-check/check.py
+python3 tools/spec-oracle/oracle.py verify
 python3 tools/spec-oracle/test_mutants.py
 ```
 
@@ -63,6 +64,8 @@ For multi-node topology, R-Tree splitting/merging, session lifecycle, and Event 
 
 ---
 
-## 5. Conformance Scenarios
+## 5. Conformance Scenarios & Debug Visualization
 
 Before merging networking, topology, or runtime changes, verify the conformance suite documented in [`conformance/scenarios/README.md`](../../conformance/scenarios/README.md) (Scenarios A–T), including white-box test-control scenarios P, Q, and R ([`ADR-0006`](../decisions/0006-transport-and-spec-versioning.md)).
+
+- **Live 2D Debug Canvas (`GAP(T4-03)`):** Read-only telemetry streaming and interactive 2D visualization overlays for local/staging mesh inspection remain open in [`spec/gaps/T4-03-debug-canvas-spec.md`](../gaps/T4-03-debug-canvas-spec.md).

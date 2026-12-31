@@ -3,13 +3,15 @@
 tools/spec-oracle/oracle.py — Independent Python reference oracle for Spatial Mesh Arbiter.
 
 Provides:
-  1. Bit-exact Q32.32 fixed-point arithmetic matching ADR-0001.
+  1. Bit-exact Q32.32 fixed-point arithmetic & deterministic trig matching ADR-0001.
   2. Kinematic Dilation & cross-boundary blend reference evaluator.
-  3. Bounded EventIdempotencyLedger (including combined H+T merge-union saturation).
-  4. Movement drain ordering reference (newest wins + ascending EntityId drain).
+  3. Bounded EventIdempotencyLedger (including causal future-skew deferral & H+T merge saturation).
+  4. Movement drain ordering, CollisionGeometry (Circle/Cone/rotated Box), half-open LOS,
+     mass-weighted soft separation (with coincident X-axis tie-break), negative-feedback
+     metronome slew + 300-tick closed-loop convergence, lazy token bucket, and Ghost T3-02.
   5. Canonical binary encoder/decoder driven directly by spec/schemas/**/*.yaml
-     (ADR-0004 + ADR-0006 63-byte RUDP HMAC-SHA256 framing).
-  6. Golden & malformed-input vector generator writing conformance/vectors/*.json.
+     (ADR-0004 + ADR-0006 63-byte RUDP HMAC-SHA256 framing, strict ordered_map uniqueness).
+  6. Golden & malformed-input vector generator (`generate`) and byte-exact drift gate (`verify`).
 """
 
 from __future__ import annotations
@@ -37,10 +39,15 @@ I64_MAX = (1 << 63) - 1
 I32_MIN = -(1 << 31)
 I32_MAX = (1 << 31) - 1
 ONE = 1 << 32
+PI_Q32 = 13493037705
+HALF_PI_Q32 = 6746518852
+TWO_PI_Q32 = 26986075409
+MAX_FUTURE_SKEW_TICKS = 15
+FRAME_BUDGET_US = 16666
 
 
 # ---------------------------------------------------------------------------
-# 1. Exact Q32.32 Fixed-Point Math (ADR-0001)
+# 1. Exact Q32.32 Fixed-Point Math & Trig (ADR-0001 + kinematics-collision.md)
 # ---------------------------------------------------------------------------
 
 def _clamp_i64(v: int) -> int:
@@ -74,7 +81,6 @@ def fx_sub_sat(a: int, b: int) -> int:
 
 
 def fx_mul_floor_sat(a: int, b: int) -> int:
-    # Exact arbitrary-precision product; arithmetic right-shift floors toward -inf.
     return _clamp_i64((a * b) >> 32)
 
 
@@ -131,6 +137,34 @@ def fx_parse_decimal(s: str) -> int:
     return _clamp_i64(raw)
 
 
+def deg_to_rad(deg: int) -> int:
+    return fx_div_trunc_sat(fx_mul_floor_sat(deg, PI_Q32), fx_from_i32(180))
+
+
+def fx_cos_rad(theta: int) -> int:
+    """Canonical 4-term Q32.32 Taylor polynomial cosine with range reduction to [0, pi/2]."""
+    reduced = ((theta + PI_Q32) % TWO_PI_Q32) - PI_Q32
+    x = abs(reduced)
+    if x > HALF_PI_Q32:
+        sign = -1
+        u = fx_sub_sat(PI_Q32, x)
+    else:
+        sign = 1
+        u = x
+    u2 = fx_mul_floor_sat(u, u)
+    u4 = fx_mul_floor_sat(u2, u2)
+    u6 = fx_mul_floor_sat(u4, u2)
+    t2 = fx_div_trunc_sat(u2, fx_from_i32(2))
+    t4 = fx_div_trunc_sat(u4, fx_from_i32(24))
+    t6 = fx_div_trunc_sat(u6, fx_from_i32(720))
+    cos_u = fx_sub_sat(fx_add_sat(fx_sub_sat(ONE, t2), t4), t6)
+    return fx_clamp(cos_u * sign, -ONE, ONE)
+
+
+def fx_sin_rad(theta: int) -> int:
+    return fx_cos_rad(fx_sub_sat(theta, HALF_PI_Q32))
+
+
 # ---------------------------------------------------------------------------
 # 2. Kinematic Dilation (KiDi)
 # ---------------------------------------------------------------------------
@@ -170,7 +204,7 @@ def compute_blend_dilation(
 
 
 # ---------------------------------------------------------------------------
-# 3. Bounded Event Idempotency Ledger (including H+T merge saturation)
+# 3. Bounded Event Idempotency Ledger (future-skew guard + H+T merge saturation)
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -205,7 +239,11 @@ class IdempotencyLedger:
         self.buckets[current_tick % self.horizon].clear()
 
     def try_record(self, current_tick: int, impact_tick: int, impact_id: str, target_id: int) -> str:
-        if current_tick >= impact_tick and (current_tick - impact_tick) >= self.horizon:
+        if impact_tick > current_tick:
+            if (impact_tick - current_tick) > MAX_FUTURE_SKEW_TICKS:
+                return "Expired"
+            return "DeferUntilTick"
+        if (current_tick - impact_tick) >= self.horizon:
             return "Expired"
         res = self.buckets[impact_tick % self.horizon].try_insert((impact_id, target_id))
         if res == "Overflow":
@@ -246,61 +284,129 @@ class IdempotencyLedger:
 # 3b. Phase 2 Reference Evaluators (Collision, Metronome, Token Bucket, Ghost T3-02)
 # ---------------------------------------------------------------------------
 
-def circle_overlaps_point(cx: int, cy: int, radius: int, px: int, py: int) -> bool:
-    return fx_hypot_floor(fx_sub_sat(px, cx), fx_sub_sat(py, cy)) <= radius
+def circle_overlaps_point(cx: int, cy: int, radius: int, px: int, py: int, tol: int = 0) -> bool:
+    return fx_hypot_floor(fx_sub_sat(px, cx), fx_sub_sat(py, cy)) <= fx_add_sat(radius, tol)
+
+
+def cone_overlaps_point(
+    ox: int, oy: int, radius: int, angle_deg: int, dir_x: int, dir_y: int, px: int, py: int, tol: int = 0
+) -> bool:
+    rx = fx_sub_sat(px, ox)
+    ry = fx_sub_sat(py, oy)
+    dist = fx_hypot_floor(rx, ry)
+    if dist > fx_add_sat(radius, tol):
+        return False
+    if dist == 0:
+        return True
+    dir_len = fx_hypot_floor(dir_x, dir_y)
+    if dir_len == 0:
+        return False
+    r_ux = fx_div_trunc_sat(rx, dist)
+    r_uy = fx_div_trunc_sat(ry, dist)
+    d_ux = fx_div_trunc_sat(dir_x, dir_len)
+    d_uy = fx_div_trunc_sat(dir_y, dir_len)
+    dot = fx_add_sat(fx_mul_floor_sat(r_ux, d_ux), fx_mul_floor_sat(r_uy, d_uy))
+    half_angle_rad = deg_to_rad(fx_div_trunc_sat(angle_deg, fx_from_i32(2)))
+    return dot >= fx_cos_rad(half_angle_rad)
+
+
+def rotated_box_overlaps_point(
+    ox: int, oy: int, width: int, length: int, rotation_rad: int, px: int, py: int, tol: int = 0
+) -> bool:
+    rx = fx_sub_sat(px, ox)
+    ry = fx_sub_sat(py, oy)
+    c = fx_cos_rad(rotation_rad)
+    s = fx_sin_rad(rotation_rad)
+    local_x = fx_add_sat(fx_mul_floor_sat(rx, c), fx_mul_floor_sat(ry, s))
+    local_y = fx_add_sat(fx_mul_floor_sat(-rx, s), fx_mul_floor_sat(ry, c))
+    half_w = fx_add_sat(fx_div_trunc_sat(width, fx_from_i32(2)), tol)
+    half_l = fx_add_sat(fx_div_trunc_sat(length, fx_from_i32(2)), tol)
+    return abs(local_x) <= half_w and abs(local_y) <= half_l
 
 
 def query_segment_aabb(
     p0x: int, p0y: int, p1x: int, p1y: int, min_x: int, min_y: int, max_x: int, max_y: int
 ) -> bool:
-    """Deterministic Q32.32 slab test; returns True if segment [p0, p1] hits AABB [min, max]."""
-    tmin = 0
-    tmax = ONE
-    for p0, p1, bmin, bmax in ((p0x, p1x, min_x, max_x), (p0y, p1y, min_y, max_y)):
-        d = fx_sub_sat(p1, p0)
+    """Deterministic Q32.32 slab test for half-open AABB [min_x, max_x) x [min_y, max_y)."""
+    t_enter = 0
+    t_exit = ONE
+    dx = fx_sub_sat(p1x, p0x)
+    dy = fx_sub_sat(p1y, p0y)
+    for p0, d, bmin, bmax in ((p0x, dx, min_x, max_x), (p0y, dy, min_y, max_y)):
         if d == 0:
-            if p0 < bmin or p0 > bmax:
+            if p0 < bmin or p0 >= bmax:
                 return False
         else:
-            t1 = fx_div_trunc_sat(fx_sub_sat(bmin, p0), d)
-            t2 = fx_div_trunc_sat(fx_sub_sat(bmax, p0), d)
-            lo, hi = (t1, t2) if t1 <= t2 else (t2, t1)
-            if lo > tmin:
-                tmin = lo
-            if hi < tmax:
-                tmax = hi
-            if tmin > tmax:
+            t0 = fx_div_trunc_sat(fx_sub_sat(bmin, p0), d)
+            t1 = fx_div_trunc_sat(fx_sub_sat(bmax, p0), d)
+            lo, hi = (t0, t1) if t0 <= t1 else (t1, t0)
+            if lo > t_enter:
+                t_enter = lo
+            if hi < t_exit:
+                t_exit = hi
+            if t_enter > t_exit:
                 return False
-    return True
+
+    def _in_half_open(t: int) -> bool:
+        px = fx_add_sat(p0x, fx_mul_floor_sat(dx, t))
+        py = fx_add_sat(p0y, fx_mul_floor_sat(dy, t))
+        return (min_x <= px < max_x) and (min_y <= py < max_y)
+
+    t_mid = fx_div_trunc_sat(fx_add_sat(t_enter, t_exit), fx_from_i32(2))
+    return _in_half_open(t_mid) or _in_half_open(t_enter) or _in_half_open(t_exit)
 
 
 def soft_separation_push(
-    ax: int, ay: int, weight_a: int, bx: int, by: int, weight_b: int, sep_radius: int, max_push: int
+    ax: int,
+    ay: int,
+    weight_a: int,
+    bx: int,
+    by: int,
+    weight_b: int,
+    sep_radius: int,
+    max_push: int,
+    dilation_factor: int = ONE,
+    entity_id_a: int = 2,
+    entity_id_b: int = 1,
 ) -> tuple[int, int, int, int]:
-    """Mass-weighted deterministic separation push along (A - B)."""
+    """Mass-weighted deterministic separation push matching kinematics-collision.md §4."""
+    eps = 4294967  # "0.001" raw q32_32
+    w_a = max(weight_a, eps)
+    w_b = max(weight_b, eps)
     dx = fx_sub_sat(ax, bx)
     dy = fx_sub_sat(ay, by)
     dist = fx_hypot_floor(dx, dy)
-    if dist >= sep_radius or dist == 0:
+    if dist >= sep_radius:
         return (0, 0, 0, 0)
-    overlap = fx_sub_sat(sep_radius, dist)
-    nx = fx_div_trunc_sat(dx, dist)
-    ny = fx_div_trunc_sat(dy, dist)
-    total_w = fx_add_sat(weight_a, weight_b)
-    if total_w <= 0:
-        share_a = fx_parse_decimal("0.5")
-        share_b = fx_parse_decimal("0.5")
+
+    if dist <= eps:
+        prox = ONE
+        nx_a = ONE if entity_id_a > entity_id_b else -ONE
+        ny_a = 0
     else:
-        share_a = fx_div_trunc_sat(weight_b, total_w)
-        share_b = fx_div_trunc_sat(weight_a, total_w)
-    mag_a = min(fx_mul_floor_sat(overlap, share_a), max_push)
-    mag_b = min(fx_mul_floor_sat(overlap, share_b), max_push)
-    return (
-        fx_mul_floor_sat(nx, mag_a),
-        fx_mul_floor_sat(ny, mag_a),
-        -fx_mul_floor_sat(nx, mag_b),
-        -fx_mul_floor_sat(ny, mag_b),
-    )
+        prox = fx_div_trunc_sat(fx_sub_sat(sep_radius, dist), sep_radius)
+        nx_a = fx_div_trunc_sat(dx, dist)
+        ny_a = fx_div_trunc_sat(dy, dist)
+
+    total_w = fx_add_sat(w_a, w_b)
+    ratio_a = fx_div_trunc_sat(w_b, total_w)
+    ratio_b = fx_div_trunc_sat(w_a, total_w)
+    dilated_max = fx_mul_floor_sat(max_push, dilation_factor)
+
+    def _compute_push(nx: int, ny: int, ratio: int) -> tuple[int, int]:
+        strength = fx_mul_floor_sat(prox, ratio)
+        px = fx_mul_floor_sat(nx, strength)
+        py = fx_mul_floor_sat(ny, strength)
+        mag = fx_hypot_floor(px, py)
+        if mag > dilated_max and mag > 0:
+            scale = fx_div_trunc_sat(dilated_max, mag)
+            px = fx_mul_floor_sat(px, scale)
+            py = fx_mul_floor_sat(py, scale)
+        return px, py
+
+    pax, pay = _compute_push(nx_a, ny_a, ratio_a)
+    pbx, pby = _compute_push(-nx_a, -ny_a, ratio_b)
+    return (pax, pay, pbx, pby)
 
 
 def metronome_step(
@@ -309,24 +415,72 @@ def metronome_step(
     current_offset_us: int,
     ticks_since_heartbeat: int,
 ) -> dict[str, Any]:
-    """Bounded slew (<=50 us/frame), clamp (<=1000 us), outlier filter (>300 ticks)."""
+    """Negative-feedback metronome: -diff * 200 us/tick, clamp +-1000 us, slew 50 us/frame, loss decay 10 us/frame."""
     degraded = ticks_since_heartbeat >= 600
     ignored_outlier = False
     if controller_tick is None:
-        desired = 0 if ticks_since_heartbeat >= 180 else current_offset_us
-    else:
-        diff = controller_tick - local_tick
-        if abs(diff) > 300:
-            ignored_outlier = True
-            desired = current_offset_us
+        if ticks_since_heartbeat >= 180:
+            # Decay monotonically toward 0 at 10 us/frame (metronome.md §4).
+            step = max(-10, min(10, -current_offset_us))
+            next_offset = current_offset_us + step
         else:
-            desired = max(-1000, min(1000, diff * 200))
+            next_offset = current_offset_us
+        return {
+            "next_offset_us": next_offset,
+            "ignored_outlier": False,
+            "degraded_warning": degraded,
+        }
+
+    diff = controller_tick - local_tick
+    if abs(diff) > 300:
+        ignored_outlier = True
+        desired = current_offset_us
+    else:
+        # Negative feedback: behind (diff > 0) -> negative offset -> shorter sleep -> catches up!
+        desired = max(-1000, min(1000, -(diff * 200)))
     delta = max(-50, min(50, desired - current_offset_us))
     next_offset = max(-1000, min(1000, current_offset_us + delta))
     return {
         "next_offset_us": next_offset,
         "ignored_outlier": ignored_outlier,
         "degraded_warning": degraded,
+    }
+
+
+def simulate_metronome_convergence(
+    initial_lag_ticks: int = 10,
+    max_ticks: int = 300,
+    gain_us_per_tick: int = -200,
+) -> dict[str, Any]:
+    """Closed-loop 60Hz convergence proof: Arbiter starts behind by initial_lag_ticks."""
+    ctrl_wall_us = 0
+    arb_wall_us = 0
+    ctrl_tick = 100 + initial_lag_ticks
+    arb_tick = 100
+    offset_us = 0
+    converged_at_step: int | None = None
+
+    for step in range(1, max_ticks + 1):
+        # Advance controller wall clock by 1 tick (16666 us) while arbiter sleeps 16666 + offset_us.
+        ctrl_wall_us += FRAME_BUDGET_US
+        ctrl_tick += 1
+        while arb_wall_us + (FRAME_BUDGET_US + offset_us) <= ctrl_wall_us:
+            arb_wall_us += FRAME_BUDGET_US + offset_us
+            arb_tick += 1
+            diff = ctrl_tick - arb_tick
+            desired = max(-1000, min(1000, diff * gain_us_per_tick))
+            delta = max(-50, min(50, desired - offset_us))
+            offset_us = max(-1000, min(1000, offset_us + delta))
+        if converged_at_step is None and abs(ctrl_tick - arb_tick) <= 1:
+            converged_at_step = step
+
+    return {
+        "initial_lag_ticks": initial_lag_ticks,
+        "max_sla_ticks": max_ticks,
+        "gain_us_per_tick": gain_us_per_tick,
+        "converged_at_controller_step": converged_at_step,
+        "final_tick_diff": ctrl_tick - arb_tick,
+        "final_offset_us": offset_us,
     }
 
 
@@ -354,16 +508,21 @@ def validate_ghost_update(
     last_tick: int,
     new_x: int,
     new_y: int,
+    new_vx: int,
+    new_vy: int,
     source_tick: int,
     movement_class: str,
-    anomaly_margin: int = fx_parse_decimal("1.5"),
+    anomaly_margin: int = fx_parse_decimal("0.75"),
 ) -> str:
     if movement_class == "Teleport":
         return "AcceptSnap"
     dt_ticks = min(max(source_tick - last_tick, 1), 15)
-    margin = fx_add_sat(anomaly_margin, anomaly_margin) if movement_class == "HighSpeed" else anomaly_margin
-    step_per_tick = fx_div_trunc_sat(fx_hypot_floor(last_vx, last_vy), fx_from_i32(60))
-    expected_max = fx_add_sat(fx_mul_floor_sat(step_per_tick, fx_from_i32(dt_ticks)), margin)
+    margin = fx_mul_floor_sat(anomaly_margin, fx_from_i32(2)) if movement_class == "HighSpeed" else anomaly_margin
+    base_speed = max(fx_hypot_floor(new_vx, new_vy), fx_hypot_floor(last_vx, last_vy))
+    expected_max = fx_add_sat(
+        fx_div_trunc_sat(fx_mul_floor_sat(base_speed, fx_from_i32(dt_ticks)), fx_from_i32(60)),
+        margin,
+    )
     disp = fx_hypot_floor(fx_sub_sat(new_x, last_x), fx_sub_sat(new_y, last_y))
     return "AcceptHealthy" if disp <= expected_max else "DegradeGhost"
 
@@ -443,6 +602,9 @@ class SchemaCodec:
             if max_len is not None and len(value) > max_len:
                 raise ValueError("ordered_map exceeds max_len")
             pairs = sorted(value, key=lambda kv: kv[0])
+            for i in range(1, len(pairs)):
+                if pairs[i][0] == pairs[i - 1][0]:
+                    raise ValueError(f"ordered_map duplicate key: {pairs[i][0]!r}")
             out = [struct.pack("<I", len(pairs))]
             for k, v in pairs:
                 out.append(self.encode_type(m.group(1), k))
@@ -621,12 +783,14 @@ def build_rudp_datagram(
 
 
 # ---------------------------------------------------------------------------
-# 5. Golden Vector Generation
+# 5. Golden Vector Builder (Shared by `generate` and `verify`)
 # ---------------------------------------------------------------------------
 
-def generate_all() -> None:
-    VECTORS_DIR.mkdir(parents=True, exist_ok=True)
-    (VECTORS_DIR / "wire_frames").mkdir(parents=True, exist_ok=True)
+def build_all_vectors() -> dict[pathlib.Path, str]:
+    outputs: dict[pathlib.Path, str] = {}
+
+    def emit(rel_path: str, payload: dict[str, Any]) -> None:
+        outputs[VECTORS_DIR / rel_path] = json.dumps(payload, indent=2) + "\n"
 
     # A. fixed_q32_32.json
     fixed_vectors = {
@@ -635,15 +799,15 @@ def generate_all() -> None:
         "generated_by": "tools/spec-oracle/oracle.py",
         "decimal_parse": [
             {"input": s, "raw_i64": fx_parse_decimal(s)}
-            for s in ["0", "1", "-1", "0.2", "0.05", "-0.05", "1.5", "-1.5", "4.0", "0.3", "-123.456"]
+            for s in ["0", "1", "-1", "0.2", "0.05", "-0.05", "0.75", "0.85", "1.5", "-1.5", "4.0", "0.3", "-123.456"]
         ],
         "to_i32_floor": [
             {"a": a, "expected": fx_to_i32_floor(a)}
             for a in [
                 0,
                 fx_parse_decimal("1.5"),
-                fx_parse_decimal("-1.5"),  # -2 (floor toward -inf, catches trunc-to-zero bug!)
-                -1,                        # -1 (floor toward -inf!)
+                fx_parse_decimal("-1.5"),
+                -1,
                 fx_from_i32(42),
                 I64_MAX,
                 I64_MIN,
@@ -670,10 +834,10 @@ def generate_all() -> None:
             {"a": a, "b": b, "expected": fx_mul_floor_sat(a, b)}
             for a, b in [
                 (fx_parse_decimal("1.5"), fx_parse_decimal("2.0")),
-                (-1, fx_parse_decimal("0.5")),        # -1 (floor toward -inf, catches trunc-to-zero!)
+                (-1, fx_parse_decimal("0.5")),
                 (fx_parse_decimal("-1.5"), fx_parse_decimal("0.5")),
-                (fx_from_i32(100_000), fx_from_i32(100_000)),  # saturates to I64_MAX
-                (fx_from_i32(-100_000), fx_from_i32(100_000)), # saturates to I64_MIN
+                (fx_from_i32(100_000), fx_from_i32(100_000)),
+                (fx_from_i32(-100_000), fx_from_i32(100_000)),
             ]
         ],
         "div_trunc_sat": [
@@ -681,11 +845,11 @@ def generate_all() -> None:
             for a, b in [
                 (fx_from_i32(3), fx_from_i32(2)),
                 (fx_from_i32(-3), fx_from_i32(2)),
-                (-1, fx_from_i32(2)),                 # 0 (trunc toward 0, differs from mul!)
-                (fx_from_i32(1), 0),                  # I64_MAX
-                (fx_from_i32(-1), 0),                 # I64_MIN
-                (0, 0),                               # 0
-                (I64_MIN, -ONE),                      # I64_MAX saturation
+                (-1, fx_from_i32(2)),
+                (fx_from_i32(1), 0),
+                (fx_from_i32(-1), 0),
+                (0, 0),
+                (I64_MIN, -ONE),
             ]
         ],
         "sqrt_floor": [
@@ -698,13 +862,15 @@ def generate_all() -> None:
                 (fx_from_i32(3), fx_from_i32(4)),
                 (fx_from_i32(-3), fx_from_i32(4)),
                 (fx_from_i32(1), fx_from_i32(1)),
-                (I64_MAX, I64_MAX),  # saturates cleanly without 128-bit overflow
+                (I64_MAX, I64_MAX),
             ]
         ],
+        "trig_rad": [
+            {"theta_rad": th, "expected_cos": fx_cos_rad(th), "expected_sin": fx_sin_rad(th)}
+            for th in [0, HALF_PI_Q32, PI_Q32, -HALF_PI_Q32, deg_to_rad(fx_from_i32(30)), deg_to_rad(fx_from_i32(45))]
+        ],
     }
-    (VECTORS_DIR / "fixed_q32_32.json").write_text(
-        json.dumps(fixed_vectors, indent=2) + "\n", encoding="utf-8"
-    )
+    emit("fixed_q32_32.json", fixed_vectors)
 
     # B. dilation_curve.json
     dilation_cases = []
@@ -739,22 +905,18 @@ def generate_all() -> None:
                 "expected_effective_dilation": eff,
             }
         )
-    (VECTORS_DIR / "dilation_curve.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "profile": "core-math",
-                "generated_by": "tools/spec-oracle/oracle.py",
-                "curve_cases": dilation_cases,
-                "cross_boundary_blend_cases": blend_cases,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+    emit(
+        "dilation_curve.json",
+        {
+            "schema_version": 1,
+            "profile": "core-math",
+            "generated_by": "tools/spec-oracle/oracle.py",
+            "curve_cases": dilation_cases,
+            "cross_boundary_blend_cases": blend_cases,
+        },
     )
 
-    # C. idempotency_ledger.json (including H+T merge-union saturation)
+    # C. idempotency_ledger.json (includes future-skew DeferUntilTick + H+T merge saturation)
     ledger = IdempotencyLedger(horizon=60, bucket_capacity=3)
     steps = []
     for tick, impact_tick, uid, target in [
@@ -762,9 +924,11 @@ def generate_all() -> None:
         (100, 100, "00000000-0000-4000-8000-000000000001", 10),  # Duplicate
         (100, 100, "00000000-0000-4000-8000-000000000002", 10),
         (100, 100, "00000000-0000-4000-8000-000000000003", 10),  # Fills bucket (3/3)
-        (100, 100, "00000000-0000-4000-8000-000000000001", 10),  # Duplicate MUST beat Overflow!
+        (100, 100, "00000000-0000-4000-8000-000000000001", 10),  # Duplicate MUST beat Overflow
         (100, 100, "00000000-0000-4000-8000-000000000004", 10),  # Overflow (fail-closed)
         (100, 40, "00000000-0000-4000-8000-000000000005", 10),   # Expired (100 - 40 >= 60)
+        (100, 102, "00000000-0000-4000-8000-000000000007", 10),  # Slightly ahead -> DeferUntilTick
+        (100, 120, "00000000-0000-4000-8000-000000000008", 10),  # Excessive future skew (>15) -> Expired
     ]:
         res = ledger.try_record(tick, impact_tick, uid, target)
         steps.append(
@@ -777,7 +941,6 @@ def generate_all() -> None:
                 "expected": res,
             }
         )
-    # Advance to tick 160 -> rotates slot 40 (100 % 60 == 40) -> recovers!
     ledger.on_tick_start(160)
     res_after_rotate = ledger.try_record(160, 160, "00000000-0000-4000-8000-000000000006", 10)
     steps.append({"op": "on_tick_start", "current_tick": 160})
@@ -791,7 +954,6 @@ def generate_all() -> None:
             "expected": res_after_rotate,
         }
     )
-    # Combined Scenarios H + T: winner has 2 keys in tick 161, loser merges 2 new keys -> capacity 3 overflows!
     ledger.try_record(161, 161, "00000000-0000-4000-8000-000000000011", 1)
     ledger.try_record(161, 161, "00000000-0000-4000-8000-000000000012", 2)
     merge_res = ledger.merge_bucket_snapshot(
@@ -803,36 +965,33 @@ def generate_all() -> None:
         ],
     )
     post_merge_unknown = ledger.try_record(162, 161, "00000000-0000-4000-8000-000000000014", 4)
-    (VECTORS_DIR / "idempotency_ledger.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "profile": "arbiter",
-                "generated_by": "tools/spec-oracle/oracle.py",
-                "horizon": 60,
-                "bucket_capacity": 3,
-                "steps": steps,
-                "merge_overflow_scenario_H_plus_T": {
-                    "winner_initial_tick": 161,
-                    "winner_keys": [
-                        ["00000000-0000-4000-8000-000000000011", 1],
-                        ["00000000-0000-4000-8000-000000000012", 2],
-                    ],
-                    "loser_keys": [
-                        ["00000000-0000-4000-8000-000000000013", 3],
-                        ["00000000-0000-4000-8000-000000000014", 4],
-                    ],
-                    "expected_merge_result": merge_res,
-                    "replay_dropped_key_at_tick_162_expected": post_merge_unknown,
-                },
+    emit(
+        "idempotency_ledger.json",
+        {
+            "schema_version": 1,
+            "profile": "arbiter",
+            "generated_by": "tools/spec-oracle/oracle.py",
+            "horizon": 60,
+            "max_future_skew_ticks": MAX_FUTURE_SKEW_TICKS,
+            "bucket_capacity": 3,
+            "steps": steps,
+            "merge_overflow_scenario_H_plus_T": {
+                "winner_initial_tick": 161,
+                "winner_keys": [
+                    ["00000000-0000-4000-8000-000000000011", 1],
+                    ["00000000-0000-4000-8000-000000000012", 2],
+                ],
+                "loser_keys": [
+                    ["00000000-0000-4000-8000-000000000013", 3],
+                    ["00000000-0000-4000-8000-000000000014", 4],
+                ],
+                "expected_merge_result": merge_res,
+                "replay_dropped_key_at_tick_162_expected": post_merge_unknown,
             },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+        },
     )
 
-    # D. movement_drain_ordering.json (catches legacy 03-mesh-arbiter-state.md:427 stale-overwrites-new & HashMap order bugs)
+    # D. movement_drain_ordering.json
     stale_movements = [
         {"actor_id": 200, "origin_tick": 98, "arrival_tick": 99, "x": fx_from_i32(10)},
         {"actor_id": 100, "origin_tick": 97, "arrival_tick": 99, "x": fx_from_i32(5)},
@@ -841,8 +1000,6 @@ def generate_all() -> None:
         {"actor_id": 200, "origin_tick": 100, "arrival_tick": 100, "x": fx_from_i32(25)},
         {"actor_id": 50, "origin_tick": 100, "arrival_tick": 100, "x": fx_from_i32(1)},
     ]
-    # Canonical rule: coalesce stale FIRST, then fresh (so newest origin_tick/arrival wins),
-    # then drain in strictly ascending actor_id order (DET-02).
     coalesced: dict[int, dict[str, Any]] = {}
     for item in stale_movements + fresh_movements:
         prev = coalesced.get(item["actor_id"])
@@ -852,23 +1009,19 @@ def generate_all() -> None:
         ):
             coalesced[item["actor_id"]] = item
     expected_drain = [coalesced[aid] for aid in sorted(coalesced)]
-    (VECTORS_DIR / "movement_drain_ordering.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "profile": "arbiter",
-                "generated_by": "tools/spec-oracle/oracle.py",
-                "stale_buffer_movements": stale_movements,
-                "external_inbox_movements": fresh_movements,
-                "expected_ordered_drain": expected_drain,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+    emit(
+        "movement_drain_ordering.json",
+        {
+            "schema_version": 1,
+            "profile": "arbiter",
+            "generated_by": "tools/spec-oracle/oracle.py",
+            "stale_buffer_movements": stale_movements,
+            "external_inbox_movements": fresh_movements,
+            "expected_ordered_drain": expected_drain,
+        },
     )
 
-    # E. wire_frames/pilot_frames.json (canonical LE bytes + 63-byte RUDP HMAC GhostUpdate + malformed inputs)
+    # E. wire_frames/pilot_frames.json
     codec = SchemaCodec()
     vec2_val = {"x": fx_parse_decimal("12.5"), "y": fx_parse_decimal("-3.25")}
     vec2_bytes = codec.encode_type("Vec2F", vec2_val)
@@ -898,7 +1051,7 @@ def generate_all() -> None:
         "source_arbiter_id": 11,
         "source_tick": 1200,
         "position": {"x": fx_parse_decimal("100.5"), "y": fx_parse_decimal("-50.25")},
-        "velocity": {"x": fx_parse_decimal("0.25"), "y": fx_parse_decimal("-0.5")},
+        "velocity": {"x": fx_parse_decimal("6.0"), "y": fx_parse_decimal("-3.0")},
         "movement_class": "HighSpeed",
         "is_keyframe": True,
     }
@@ -909,7 +1062,7 @@ def generate_all() -> None:
     rudp_datagram, rudp_tag = build_rudp_datagram(
         key=test_key,
         wire_version=1,
-        channel=0,  # Unreliable
+        channel=0,  # Unreliable (dedicated per-channel seq space; ack fields reserved for ReliableUnordered)
         auth_epoch=3,
         sender_id=11,
         seq=99,
@@ -944,7 +1097,6 @@ def generate_all() -> None:
             "expected_error": "MalformedFrame",
         },
     ]
-    # Verify oracle itself rejects every malformed case with expected_error!
     for mc in malformed_cases:
         try:
             codec.decode_strict(mc["type"], bytes.fromhex(mc["hex"]))
@@ -952,41 +1104,38 @@ def generate_all() -> None:
         except WireDecodeError as exc:
             assert exc.code == mc["expected_error"], (mc["name"], exc.code)
 
-    (VECTORS_DIR / "wire_frames" / "pilot_frames.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "profile": "wire",
-                "generated_by": "tools/spec-oracle/oracle.py",
-                "valid_records": [
-                    {"type": "Vec2F", "value": vec2_val, "hex": vec2_bytes.hex()},
-                    {"type": "DilationConfig", "value": dilation_val, "hex": dilation_bytes.hex()},
-                    {"type": "CollisionGeometry", "value": cone_val, "hex": cone_bytes.hex()},
-                    {"type": "GhostUpdate", "value": ghost_val, "hex": ghost_payload.hex()},
-                ],
-                "authenticated_rudp_ghost_update": {
-                    "hmac_key_hex": test_key.hex(),
-                    "wire_version": 1,
-                    "channel": 0,
-                    "auth_epoch": 3,
-                    "sender_id": 11,
-                    "seq": 99,
-                    "ack_seq": 95,
-                    "ack_bits": 15,
-                    "envelope_msg_type": 10,
-                    "payload_value": ghost_val,
-                    "envelope_hex": ghost_envelope.hex(),
-                    "expected_hmac_tag_hex": rudp_tag.hex(),
-                    "full_datagram_hex": rudp_datagram.hex(),
-                },
-                "malformed_records": malformed_cases,
+    emit(
+        "wire_frames/pilot_frames.json",
+        {
+            "schema_version": 1,
+            "profile": "wire",
+            "generated_by": "tools/spec-oracle/oracle.py",
+            "valid_records": [
+                {"type": "Vec2F", "value": vec2_val, "hex": vec2_bytes.hex()},
+                {"type": "DilationConfig", "value": dilation_val, "hex": dilation_bytes.hex()},
+                {"type": "CollisionGeometry", "value": cone_val, "hex": cone_bytes.hex()},
+                {"type": "GhostUpdate", "value": ghost_val, "hex": ghost_payload.hex()},
+            ],
+            "authenticated_rudp_ghost_update": {
+                "hmac_key_hex": test_key.hex(),
+                "wire_version": 1,
+                "channel": 0,
+                "auth_epoch": 3,
+                "sender_id": 11,
+                "seq": 99,
+                "ack_seq": 95,
+                "ack_bits": 15,
+                "envelope_msg_type": 10,
+                "payload_value": ghost_val,
+                "envelope_hex": ghost_envelope.hex(),
+                "expected_hmac_tag_hex": rudp_tag.hex(),
+                "full_datagram_hex": rudp_datagram.hex(),
             },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+            "malformed_records": malformed_cases,
+        },
     )
-    # F. collision_geometry.json (Circle overlap, query_segment_aabb LoS, mass-weighted soft separation)
+
+    # F. collision_geometry.json (Circle, Cone, rotated Box, half-open LOS, normalized & coincident soft separation)
     circle_cases = [
         {"cx": 0, "cy": 0, "radius": fx_from_i32(5), "px": fx_from_i32(3), "py": fx_from_i32(4), "expected": True},
         {"cx": 0, "cy": 0, "radius": fx_from_i32(5), "px": fx_from_i32(4), "py": fx_from_i32(4), "expected": False},
@@ -995,62 +1144,93 @@ def generate_all() -> None:
     for cc in circle_cases:
         assert circle_overlaps_point(cc["cx"], cc["cy"], cc["radius"], cc["px"], cc["py"]) == cc["expected"]
 
+    cone_cases = [
+        # Facing +X, 60-deg cone (half-angle 30 deg), point at (4, 1) -> inside (~14 deg)
+        {"ox": 0, "oy": 0, "radius": fx_from_i32(5), "angle_degrees": fx_from_i32(60), "dir_x": ONE, "dir_y": 0, "px": fx_from_i32(4), "py": fx_from_i32(1), "expected": True},
+        # Point at (1, 4) -> outside (~76 deg)
+        {"ox": 0, "oy": 0, "radius": fx_from_i32(5), "angle_degrees": fx_from_i32(60), "dir_x": ONE, "dir_y": 0, "px": fx_from_i32(1), "py": fx_from_i32(4), "expected": False},
+        # Point at (-1, 0) -> behind cone -> outside
+        {"ox": 0, "oy": 0, "radius": fx_from_i32(5), "angle_degrees": fx_from_i32(60), "dir_x": ONE, "dir_y": 0, "px": fx_from_i32(-1), "py": 0, "expected": False},
+        # Coincident point at origin -> inside
+        {"ox": 0, "oy": 0, "radius": fx_from_i32(5), "angle_degrees": fx_from_i32(60), "dir_x": ONE, "dir_y": 0, "px": 0, "py": 0, "expected": True},
+    ]
+    for cn in cone_cases:
+        assert cone_overlaps_point(cn["ox"], cn["oy"], cn["radius"], cn["angle_degrees"], cn["dir_x"], cn["dir_y"], cn["px"], cn["py"]) == cn["expected"]
+
+    box_cases = [
+        # Axis-aligned box 4x2 centered at (0,0) -> (1.5, 0.5) inside
+        {"ox": 0, "oy": 0, "width": fx_from_i32(4), "length": fx_from_i32(2), "rotation_rad": 0, "px": fx_parse_decimal("1.5"), "py": fx_parse_decimal("0.5"), "expected": True},
+        # Rotated 90 deg (pi/2): long axis now along Y -> (0.5, 1.8) inside, (1.8, 0.5) outside!
+        {"ox": 0, "oy": 0, "width": fx_from_i32(4), "length": fx_from_i32(2), "rotation_rad": HALF_PI_Q32, "px": fx_parse_decimal("0.5"), "py": fx_parse_decimal("1.8"), "expected": True},
+        {"ox": 0, "oy": 0, "width": fx_from_i32(4), "length": fx_from_i32(2), "rotation_rad": HALF_PI_Q32, "px": fx_parse_decimal("1.8"), "py": fx_parse_decimal("0.5"), "expected": False},
+    ]
+    for bx in box_cases:
+        assert rotated_box_overlaps_point(bx["ox"], bx["oy"], bx["width"], bx["length"], bx["rotation_rad"], bx["px"], bx["py"]) == bx["expected"]
+
     los_cases = [
-        # Segment crosses obstacle [4,4]-[6,6]
+        # Crosses interior of [4, 6) x [4, 6)
         {"p0x": 0, "p0y": 0, "p1x": fx_from_i32(10), "p1y": fx_from_i32(10), "min_x": fx_from_i32(4), "min_y": fx_from_i32(4), "max_x": fx_from_i32(6), "max_y": fx_from_i32(6), "expected_blocked": True},
-        # Segment misses obstacle
+        # Misses obstacle completely
         {"p0x": 0, "p0y": 0, "p1x": fx_from_i32(10), "p1y": 0, "min_x": fx_from_i32(4), "min_y": fx_from_i32(2), "max_x": fx_from_i32(6), "max_y": fx_from_i32(6), "expected_blocked": False},
         # Vertical segment inside x-slab hitting y-slab
         {"p0x": fx_from_i32(5), "p0y": 0, "p1x": fx_from_i32(5), "p1y": fx_from_i32(10), "min_x": fx_from_i32(4), "min_y": fx_from_i32(4), "max_x": fx_from_i32(6), "max_y": fx_from_i32(6), "expected_blocked": True},
+        # Vertical segment along inclusive min_x=4 -> blocked!
+        {"p0x": fx_from_i32(4), "p0y": 0, "p1x": fx_from_i32(4), "p1y": fx_from_i32(10), "min_x": fx_from_i32(4), "min_y": fx_from_i32(4), "max_x": fx_from_i32(6), "max_y": fx_from_i32(6), "expected_blocked": True},
+        # Vertical segment along EXCLUSIVE max_x=6 -> NOT blocked!
+        {"p0x": fx_from_i32(6), "p0y": 0, "p1x": fx_from_i32(6), "p1y": fx_from_i32(10), "min_x": fx_from_i32(4), "min_y": fx_from_i32(4), "max_x": fx_from_i32(6), "max_y": fx_from_i32(6), "expected_blocked": False},
+        # Horizontal segment starting at EXCLUSIVE max_x=6 moving outward -> NOT blocked!
+        {"p0x": fx_from_i32(6), "p0y": fx_from_i32(5), "p1x": fx_from_i32(10), "p1y": fx_from_i32(5), "min_x": fx_from_i32(4), "min_y": fx_from_i32(4), "max_x": fx_from_i32(6), "max_y": fx_from_i32(6), "expected_blocked": False},
     ]
     for lc in los_cases:
         assert query_segment_aabb(lc["p0x"], lc["p0y"], lc["p1x"], lc["p1y"], lc["min_x"], lc["min_y"], lc["max_x"], lc["max_y"]) == lc["expected_blocked"]
 
     sep_push_cases = []
-    for ax, ay, wa, bx, by, wb in [
-        (fx_parse_decimal("0.5"), 0, fx_from_i32(1), 0, 0, fx_from_i32(3)),
-        (fx_parse_decimal("1.0"), 0, fx_from_i32(2), 0, 0, fx_from_i32(2)),
-        (fx_parse_decimal("3.0"), 0, fx_from_i32(1), 0, 0, fx_from_i32(1)),
+    for aid, ax, ay, wa, bid, bx, by, wb in [
+        (2, fx_parse_decimal("0.5"), 0, fx_from_i32(1), 1, 0, 0, fx_from_i32(3)),
+        (2, fx_parse_decimal("1.0"), 0, fx_from_i32(2), 1, 0, 0, fx_from_i32(2)),
+        (2, fx_parse_decimal("3.0"), 0, fx_from_i32(1), 1, 0, 0, fx_from_i32(1)),
+        # Coincident tie-break: A (id=20) > B (id=10) pushes A +X, B -X
+        (20, fx_from_i32(5), fx_from_i32(5), fx_from_i32(2), 10, fx_from_i32(5), fx_from_i32(5), fx_from_i32(2)),
     ]:
         pax, pay, pbx, pby = soft_separation_push(
-            ax, ay, wa, bx, by, wb, fx_parse_decimal("1.5"), fx_parse_decimal("0.3")
+            ax, ay, wa, bx, by, wb, fx_parse_decimal("1.5"), fx_parse_decimal("0.3"),
+            dilation_factor=ONE, entity_id_a=aid, entity_id_b=bid,
         )
         sep_push_cases.append(
             {
-                "ax": ax, "ay": ay, "weight_a": wa,
-                "bx": bx, "by": by, "weight_b": wb,
+                "entity_id_a": aid, "ax": ax, "ay": ay, "weight_a": wa,
+                "entity_id_b": bid, "bx": bx, "by": by, "weight_b": wb,
                 "separation_radius": fx_parse_decimal("1.5"),
                 "max_push_per_tick": fx_parse_decimal("0.3"),
+                "dilation_factor": ONE,
                 "expected_push_a": {"x": pax, "y": pay},
                 "expected_push_b": {"x": pbx, "y": pby},
             }
         )
-    (VECTORS_DIR / "collision_geometry.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "profile": "core-math",
-                "generated_by": "tools/spec-oracle/oracle.py",
-                "circle_point_cases": circle_cases,
-                "segment_aabb_los_cases": los_cases,
-                "soft_separation_cases": sep_push_cases,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+    emit(
+        "collision_geometry.json",
+        {
+            "schema_version": 1,
+            "profile": "core-math",
+            "generated_by": "tools/spec-oracle/oracle.py",
+            "circle_point_cases": circle_cases,
+            "cone_point_cases": cone_cases,
+            "rotated_box_point_cases": box_cases,
+            "segment_aabb_los_cases": los_cases,
+            "soft_separation_cases": sep_push_cases,
+        },
     )
 
-    # G. metronome_slew.json (Scenario P deterministic slew & outlier filter)
+    # G. metronome_slew.json (Negative feedback + 10 us/frame loss decay + 300-tick closed-loop convergence SLA)
     metro_cases = []
     offset = 0
     for local_tick, ctrl_tick, since_hb in [
-        (100, 110, 0),    # +10 ticks -> desired +1000, slewed +50
-        (101, 111, 0),    # slewed +100
-        (102, 500, 0),    # +398 outlier -> ignored, stays +100
-        (103, 103, 0),    # aligned -> desired 0, slewed +50
-        (104, None, 180), # 3s loss -> decays to 0
-        (105, None, 600), # 10s loss -> degraded warning
+        (100, 110, 0),    # behind by 10 -> desired -1000, slewed -50 (shorter sleep catches up!)
+        (101, 111, 0),    # slewed -100
+        (102, 500, 0),    # +398 outlier -> ignored, holds -100
+        (103, 103, 0),    # aligned -> desired 0, slewed -50
+        (104, None, 180), # 3s heartbeat loss -> decays toward 0 at 10 us/frame (-40)
+        (105, None, 600), # 10s loss -> decays to -30 & sets degraded_warning=True
     ]:
         res = metronome_step(local_tick, ctrl_tick, offset, since_hb)
         metro_cases.append(
@@ -1063,43 +1243,44 @@ def generate_all() -> None:
             }
         )
         offset = res["next_offset_us"]
-    (VECTORS_DIR / "metronome_slew.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "profile": "arbiter",
-                "generated_by": "tools/spec-oracle/oracle.py",
-                "max_slew_us_per_frame": 50,
-                "max_abs_offset_us": 1000,
-                "outlier_threshold_ticks": 300,
-                "cases": metro_cases,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+
+    conv = simulate_metronome_convergence(initial_lag_ticks=10, max_ticks=300, gain_us_per_tick=-200)
+    assert conv["converged_at_controller_step"] is not None and conv["converged_at_controller_step"] <= 300
+    emit(
+        "metronome_slew.json",
+        {
+            "schema_version": 1,
+            "profile": "arbiter",
+            "generated_by": "tools/spec-oracle/oracle.py",
+            "gain_us_per_tick": -200,
+            "max_slew_us_per_frame": 50,
+            "heartbeat_loss_decay_us_per_frame": 10,
+            "max_abs_offset_us": 1000,
+            "outlier_threshold_ticks": 300,
+            "cases": metro_cases,
+            "convergence_300_tick_sla": conv,
+        },
     )
 
-    # H. token_bucket.json (per-entity proposal rate limiting)
-    tb_cap, tb_refill = 4, 1
+    # H. token_bucket.json (lazy elapsed-tick refill; movement cost=1, discrete cost=3)
+    tb_cap, tb_refill = 6, 2
     tb_tokens = tb_cap
+    tb_last_tick = 1
     tb_steps = []
-    for tick, do_refill, cost in [
-        (1, False, 1),
-        (1, False, 1),
-        (1, False, 1),
-        (1, False, 1),
-        (1, False, 1),  # empty -> reject!
-        (2, True, 1),   # refill +1 -> 1, accept -> 0
-        (3, True, 2),   # refill +1 -> 1, cost 2 -> reject (fail-closed, remains 1!)
-        (4, True, 2),   # refill +1 -> 2, cost 2 -> accept -> 0
-        (10, True, 0),  # cap check
+    for tick, cost in [
+        (1, 3),  # discrete -> 6 - 3 = 3
+        (1, 3),  # discrete -> 3 - 3 = 0
+        (1, 1),  # movement when empty -> reject, stays 0
+        (2, 1),  # +2 lazy refill -> 2, movement -> 1
+        (2, 3),  # discrete (cost 3 > 1) -> reject (fail-closed, remains 1!)
+        (3, 3),  # +2 lazy refill -> 3, discrete -> 0
+        (10, 1), # +14 lazy refill capped at 6, movement -> 5
     ]:
-        if do_refill:
-            tb_tokens = min(tb_cap, tb_tokens + tb_refill)
-        if cost == 0:
-            accepted = True
-        elif tb_tokens >= cost:
+        elapsed = max(0, tick - tb_last_tick)
+        if elapsed > 0:
+            tb_tokens = min(tb_cap, tb_tokens + elapsed * tb_refill)
+            tb_last_tick = tick
+        if tb_tokens >= cost:
             tb_tokens -= cost
             accepted = True
         else:
@@ -1107,29 +1288,27 @@ def generate_all() -> None:
         tb_steps.append(
             {
                 "tick": tick,
-                "refill_before_consume": do_refill,
                 "cost": cost,
                 "expected_accepted": accepted,
                 "expected_remaining_tokens": tb_tokens,
             }
         )
-    (VECTORS_DIR / "token_bucket.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "profile": "arbiter",
-                "generated_by": "tools/spec-oracle/oracle.py",
-                "capacity": tb_cap,
-                "refill_per_tick": tb_refill,
-                "steps": tb_steps,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+    emit(
+        "token_bucket.json",
+        {
+            "schema_version": 1,
+            "profile": "arbiter",
+            "generated_by": "tools/spec-oracle/oracle.py",
+            "capacity": tb_cap,
+            "refill_per_tick": tb_refill,
+            "movement_action_token_cost": 1,
+            "discrete_action_token_cost": 3,
+            "initial_tick": 1,
+            "steps": tb_steps,
+        },
     )
 
-    # I. ghost_classification.json (T3-02 thresholds + lag-spike vs teleport validation)
+    # I. ghost_classification.json (T3-02 thresholds + m/s lag-spike vs anomaly with 0.75m margin)
     ghost_class_cases = [
         {"delta_x": fx_parse_decimal("0.2"), "delta_y": 0, "vel_x": fx_parse_decimal("6.0"), "vel_y": 0, "discrete_teleport": False},
         {"delta_x": fx_parse_decimal("0.5"), "delta_y": 0, "vel_x": fx_parse_decimal("20.0"), "vel_y": 0, "discrete_teleport": False},
@@ -1141,71 +1320,47 @@ def generate_all() -> None:
             gc["delta_x"], gc["delta_y"], gc["vel_x"], gc["vel_y"], gc["discrete_teleport"]
         )
     ghost_val_cases = [
-        # Normal 1-tick step within margin
-        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(6), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("0.1"), "new_y": 0, "source_tick": 101, "movement_class": "Normal"},
-        # 10-tick lag spike moving at 12 u/s -> 2.0u + 1.5u margin = 3.5u -> AcceptHealthy!
-        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(12), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("2.0"), "new_y": 0, "source_tick": 110, "movement_class": "Normal"},
-        # Excessive jump with Normal class -> DegradeGhost!
-        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(6), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("10.0"), "new_y": 0, "source_tick": 101, "movement_class": "Normal"},
-        # Explicit Teleport -> AcceptSnap!
-        {"last_x": 0, "last_y": 0, "last_vx": 0, "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("50.0"), "new_y": 0, "source_tick": 101, "movement_class": "Teleport"},
+        # Normal 1-tick step at 6 m/s -> 0.1m <= 0.1 + 0.75 = 0.85m -> AcceptHealthy
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(6), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("0.1"), "new_y": 0, "new_vx": fx_from_i32(6), "new_vy": 0, "source_tick": 101, "movement_class": "Normal"},
+        # 10-tick lag spike moving at 12 m/s -> 2.0m <= 2.0 + 0.75 = 2.75m -> AcceptHealthy
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(12), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("2.0"), "new_y": 0, "new_vx": fx_from_i32(12), "new_vy": 0, "source_tick": 110, "movement_class": "Normal"},
+        # Excessive jump with Normal class (1.2m > 0.1 + 0.75 = 0.85m) -> DegradeGhost
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(6), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("1.2"), "new_y": 0, "new_vx": fx_from_i32(6), "new_vy": 0, "source_tick": 101, "movement_class": "Normal"},
+        # HighSpeed class doubles margin to 1.5m: 1.5m <= 18*1/60 + 1.5 = 1.8m -> AcceptHealthy
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(18), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("1.5"), "new_y": 0, "new_vx": fx_from_i32(18), "new_vy": 0, "source_tick": 101, "movement_class": "HighSpeed"},
+        # Explicit Teleport -> AcceptSnap
+        {"last_x": 0, "last_y": 0, "last_vx": 0, "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("50.0"), "new_y": 0, "new_vx": 0, "new_vy": 0, "source_tick": 101, "movement_class": "Teleport"},
     ]
     for gv in ghost_val_cases:
         gv["expected_result"] = validate_ghost_update(
             gv["last_x"], gv["last_y"], gv["last_vx"], gv["last_vy"], gv["last_tick"],
-            gv["new_x"], gv["new_y"], gv["source_tick"], gv["movement_class"],
+            gv["new_x"], gv["new_y"], gv["new_vx"], gv["new_vy"], gv["source_tick"], gv["movement_class"],
         )
-    (VECTORS_DIR / "ghost_classification.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "profile": "arbiter",
-                "generated_by": "tools/spec-oracle/oracle.py",
-                "ghost_high_speed_threshold": fx_parse_decimal("15.0"),
-                "ghost_teleport_distance": fx_parse_decimal("25.0"),
-                "ghost_anomaly_margin": fx_parse_decimal("1.5"),
-                "max_ghost_gap_ticks": 15,
-                "source_classification_cases": ghost_class_cases,
-                "receiver_validation_cases": ghost_val_cases,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+    emit(
+        "ghost_classification.json",
+        {
+            "schema_version": 1,
+            "profile": "arbiter",
+            "generated_by": "tools/spec-oracle/oracle.py",
+            "ghost_high_speed_threshold": fx_parse_decimal("15.0"),
+            "ghost_teleport_distance": fx_parse_decimal("25.0"),
+            "ghost_anomaly_margin": fx_parse_decimal("0.75"),
+            "max_ghost_gap_ticks": 15,
+            "source_classification_cases": ghost_class_cases,
+            "receiver_validation_cases": ghost_val_cases,
+        },
     )
 
-    # J. wire_frames/engine_frames.json (Phase 2 engine wire schemas + ordered_map/max_len/UTF-8 malformed tests)
-    client_env_val = {
-        "wire_version": 1,
-        "lane": "Action",
-        "client_seq": 42,
-        "client_tick": 600,
-        "intent_id": 1,
-        "event_id": "11111111-2222-4333-8444-555555555555",
-        "payload": "deadbeef",
-    }
-    client_env_bytes = codec.encode_type("ClientEnvelope", client_env_val)
-    assert codec.decode_strict("ClientEnvelope", client_env_bytes) == client_env_val
-
-    action_prop_val = {
-        "event_id": "11111111-2222-4333-8444-555555555555",
-        "entity_id": (1 << 32) | 7,
-        "client_tick": 600,
-        "data_epoch": 2,
-        "action": {
-            "variant": "Movement",
-            "move_dir_x": ONE,
-            "move_dir_y": -fx_parse_decimal("0.5"),
-            "client_seq": 42,
-        },
-    }
-    action_prop_bytes = codec.encode_type("ActionProposal", action_prop_val)
-    assert codec.decode_strict("ActionProposal", action_prop_bytes) == action_prop_val
+    # J. wire_frames/engine_frames.json (comprehensive coverage across all engine wire boundaries)
+    def encode_roundtrip(tname: str, val: Any) -> dict[str, Any]:
+        raw = codec.encode_type(tname, val)
+        assert codec.decode_strict(tname, raw) == val
+        return {"type": tname, "value": val, "hex": raw.hex()}
 
     sample_core = {
         "entity_id": 10,
         "position": {"x": fx_from_i32(1), "y": fx_from_i32(2)},
-        "velocity": {"x": 0, "y": 0},
+        "velocity": {"x": fx_from_i32(6), "y": 0},
         "facing": 0,
         "knockback_vel": {"x": 0, "y": 0},
         "move_speed": fx_from_i32(6),
@@ -1217,10 +1372,77 @@ def generate_all() -> None:
         "movement_class": "Normal",
     }
     sample_core_2 = dict(sample_core, entity_id=20)
+    sample_bounds = {"min": {"x": 0, "y": 0}, "max": {"x": fx_from_i32(100), "y": fx_from_i32(100)}}
+    sample_proj_actor = {
+        "projectile_id": (2 << 32) | 5,
+        "owner_id": 10,
+        "position": {"x": fx_from_i32(49), "y": fx_from_i32(20)},
+        "velocity": {"x": fx_from_i32(18), "y": 0},
+        "collision": {"variant": "Circle", "radius": fx_parse_decimal("0.5")},
+        "homing_target": None,
+        "pierce_remaining": 1,
+        "fuse_remaining_ticks": 0,
+        "ttl_ticks": 90,
+        "origin_arbiter_id": 1,
+        "impact_sequence": 0,
+        "data_epoch": 2,
+        "game_payload": "0100cafe",
+    }
+    sample_proj_snap = {
+        "actor": sample_proj_actor,
+        "source_arbiter_id": 1,
+        "target_arbiter_id": 2,
+        "handoff_tick": 605,
+    }
+    sample_entity_snap = {
+        "record": {"core": sample_core, "game_ext": "0100aabb"},
+        "source_arbiter_id": 1,
+        "target_arbiter_id": 2,
+        "handoff_tick": 605,
+        "data_epoch": 2,
+        "recent_ledger_keys": [
+            {"event_id": "11111111-2222-4333-8444-555555555555", "target_id": 10, "impact_tick": 604}
+        ],
+    }
+
+    client_env_val = {
+        "wire_version": 1,
+        "lane": "Action",
+        "client_seq": 42,
+        "client_tick": 600,
+        "intent_id": 1,
+        "event_id": "11111111-2222-4333-8444-555555555555",
+        "payload": "deadbeef",
+    }
+    client_move_val = {
+        "client_seq": 42,
+        "move_dir_x": ONE,
+        "move_dir_y": 0,
+        "aim_x": ONE,
+        "aim_y": 0,
+        "flags": 1,
+    }
+    action_prop_val = {
+        "event_id": "11111111-2222-4333-8444-555555555555",
+        "entity_id": (1 << 32) | 7,
+        "client_tick": 600,
+        "topology_epoch": 4,
+        "data_epoch": 2,
+        "action": {
+            "variant": "Movement",
+            "client_seq": 42,
+            "position": {"x": fx_parse_decimal("10.5"), "y": fx_parse_decimal("2.0")},
+            "velocity": {"x": fx_from_i32(6), "y": 0},
+            "facing": 0,
+            "aim_x": ONE,
+            "aim_y": 0,
+            "flags": 1,
+        },
+    }
     outcome_val = {
         "entity_mutations": [
-            [10, {"core": sample_core, "game_ext": "aabb"}],
-            [20, {"core": sample_core_2, "game_ext": "ccdd"}],
+            [10, {"core": sample_core, "game_ext": "0100aabb"}],
+            [20, {"core": sample_core_2, "game_ext": "0100ccdd"}],
         ],
         "spawn_projectiles": [],
         "spawn_zones": [],
@@ -1229,30 +1451,23 @@ def generate_all() -> None:
         "downstream_notifications": [],
         "global_event_requests": [],
     }
-    outcome_bytes = codec.encode_type("ActionOutcome", outcome_val)
-    assert codec.decode_strict("ActionOutcome", outcome_bytes) == outcome_val
-
-    # Build an unsorted ordered_map mutant by swapping the two entries manually!
-    unsorted_outcome_bytes = (
-        struct.pack("<I", 2)
-        + codec.encode_type("EntityId", 20)
-        + codec.encode_type("EntityRecord", {"core": sample_core_2, "game_ext": "ccdd"})
-        + codec.encode_type("EntityId", 10)
-        + codec.encode_type("EntityRecord", {"core": sample_core, "game_ext": "aabb"})
-        + struct.pack("<IIIIII", 0, 0, 0, 0, 0, 0)
-    )
-
-    # Invalid UTF-8 in DownstreamPayload::ActionFailed
-    invalid_utf8_failed = (
-        struct.pack("<B", 3)  # ActionFailed variant id=3
-        + uuid.UUID("11111111-2222-4333-8444-555555555555").bytes
-        + struct.pack("<H", 4)
-        + struct.pack("<I", 2)
-        + b"\xff\xfe"
-    )
-    # Oversized ClientEnvelope.payload (> 65000 max_len)
-    oversized_client_env = client_env_bytes[:-8] + struct.pack("<I", 65001) + b"\x00"
-
+    downstream_delta_val = {
+        "variant": "EntityDelta",
+        "entity_id": 10,
+        "server_tick": 601,
+        "last_acked_client_seq": 42,
+        "core": sample_core,
+        "game_ext_delta": "010002",
+    }
+    downstream_topo_val = {
+        "variant": "TopologyUpdate",
+        "topology_epoch": 5,
+        "data_epoch": 2,
+        "bounds": sample_bounds,
+        "dilation_factor": fx_parse_decimal("0.8"),
+        "neighbors": [],
+        "redirect_arbiter_id": 2,
+    }
     edge_ws_val = {
         "variant": "WorldSnapshot",
         "server_tick": 601,
@@ -1261,18 +1476,16 @@ def generate_all() -> None:
         "entities": [
             {
                 "entity_id": 10,
+                "last_acked_client_seq": 42,
                 "position": {"x": 100, "y": -200},
-                "velocity": {"x": 10, "y": 0},
+                "velocity": {"x": 600, "y": 0},
                 "facing_quantized": 0,
                 "is_active": True,
-                "game_ext_delta": "0102",
+                "game_ext_delta": "010002",
             }
         ],
         "despawned": [99],
     }
-    edge_ws_bytes = codec.encode_type("EdgeEnvelope", edge_ws_val)
-    assert codec.decode_strict("EdgeEnvelope", edge_ws_bytes) == edge_ws_val
-
     ctrl_epoch_val = {
         "variant": "PrepareDataEpoch",
         "manifest": {
@@ -1281,14 +1494,159 @@ def generate_all() -> None:
             "sha256": "aa" * 32,
         },
     }
-    ctrl_epoch_bytes = codec.encode_type("ControllerCommand", ctrl_epoch_val)
-    assert codec.decode_strict("ControllerCommand", ctrl_epoch_bytes) == ctrl_epoch_val
+    ctrl_abort_val = {"variant": "AbortPendingHandoffs", "crashed_arbiter_id": 7}
+    opaque_relay_val = {
+        "target_arbiter_id": 2,
+        "event_id": "33333333-4444-4555-8666-777777777777",
+        "target_id": 20,
+        "impact_tick": 605,
+        "payload": "0100beef",
+    }
+    ledger_bucket_val = {
+        "tick_bucket": 605,
+        "entries": [{"event_id": "33333333-4444-4555-8666-777777777777", "target_id": 20}],
+        "saturated_fail_closed": False,
+    }
+    proj_prepare_val = {
+        "variant": "Prepare",
+        "handoff_id": "44444444-5555-4666-8777-888888888888",
+        "handoff_seq": 1,
+        "topology_epoch": 4,
+        "source_tick": 605,
+        "commit_tick": 607,
+        "prepare_expiry_tick": 667,
+        "snapshot": sample_proj_snap,
+    }
+    proj_commit_val = {
+        "variant": "Commit",
+        "handoff_id": "44444444-5555-4666-8777-888888888888",
+        "handoff_seq": 1,
+        "commit_tick": 607,
+        "final_snapshot": sample_proj_snap,
+    }
+    ent_prepare_val = {
+        "variant": "Prepare",
+        "handoff_id": "55555555-6666-4777-8888-999999999999",
+        "handoff_seq": 2,
+        "topology_epoch": 4,
+        "source_tick": 605,
+        "commit_tick": 607,
+        "prepare_expiry_tick": 667,
+        "snapshot": sample_entity_snap,
+    }
+    ent_commit_val = {
+        "variant": "Commit",
+        "handoff_id": "55555555-6666-4777-8888-999999999999",
+        "handoff_seq": 2,
+        "commit_tick": 607,
+        "final_snapshot": sample_entity_snap,
+    }
+    split_chunk_val = {
+        "variant": "SnapshotChunk",
+        "chunk": {
+            "transfer_id": "66666666-7777-4888-8999-aaaaaaaaaaaa",
+            "chunk_index": 0,
+            "total_chunks": 2,
+            "chunk_bytes": "deadbeef",
+        },
+    }
+    merge_chunk_val = {
+        "variant": "SnapshotChunk",
+        "chunk": {
+            "transfer_id": "77777777-8888-4999-8aaa-bbbbbbbbbbbb",
+            "chunk_index": 1,
+            "total_chunks": 2,
+            "chunk_bytes": "cafebabe",
+        },
+    }
+    mesh_keyframe_req_val = {
+        "variant": "RequestGhostKeyframe",
+        "entity_id": 10,
+        "requester_arbiter_id": 2,
+    }
+    session_map_val = {
+        "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
+        "account_id": "99999999-aaaa-4bbb-8ccc-dddddddddddd",
+        "entity_id": 10,
+        "edge_node_id": 3,
+        "arbiter_id": 1,
+        "data_epoch": 2,
+        "status": "Active",
+        "created_tick": 500,
+    }
+    dlq_val = {
+        "event_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        "source_topic": "world.hard_events",
+        "source_partition": 3,
+        "source_offset": 987654,
+        "consumer_service": "meta-inventory",
+        "attempt_count": 5,
+        "error_code": 500,
+        "error_message": "serialization_failure",
+        "failed_unix_us": 1700000000000000,
+        "original_payload": "01020304",
+    }
+
+    engine_valid = [
+        encode_roundtrip("ClientEnvelope", client_env_val),
+        encode_roundtrip("ClientMovementInput", client_move_val),
+        encode_roundtrip("ActionProposal", action_prop_val),
+        encode_roundtrip("ActionOutcome", outcome_val),
+        encode_roundtrip("DownstreamPayload", downstream_delta_val),
+        encode_roundtrip("DownstreamPayload", downstream_topo_val),
+        encode_roundtrip("EdgeEnvelope", edge_ws_val),
+        encode_roundtrip("ControllerCommand", ctrl_epoch_val),
+        encode_roundtrip("ControllerCommand", ctrl_abort_val),
+        encode_roundtrip("OpaqueRelay", opaque_relay_val),
+        encode_roundtrip("LedgerBucketSnapshot", ledger_bucket_val),
+        encode_roundtrip("ProjectileHandoffMessage", proj_prepare_val),
+        encode_roundtrip("ProjectileHandoffMessage", proj_commit_val),
+        encode_roundtrip("EntityHandoffMessage", ent_prepare_val),
+        encode_roundtrip("EntityHandoffMessage", ent_commit_val),
+        encode_roundtrip("SplitHandoffMessage", split_chunk_val),
+        encode_roundtrip("MergeHandoffMessage", merge_chunk_val),
+        encode_roundtrip("MeshInternalEvent", mesh_keyframe_req_val),
+        encode_roundtrip("SessionMapping", session_map_val),
+        encode_roundtrip("DeadLetterRecord", dlq_val),
+    ]
+
+    client_env_bytes = bytes.fromhex(engine_valid[0]["hex"])
+    unsorted_outcome_bytes = (
+        struct.pack("<I", 2)
+        + codec.encode_type("EntityId", 20)
+        + codec.encode_type("EntityRecord", {"core": sample_core_2, "game_ext": "0100ccdd"})
+        + codec.encode_type("EntityId", 10)
+        + codec.encode_type("EntityRecord", {"core": sample_core, "game_ext": "0100aabb"})
+        + struct.pack("<IIIIII", 0, 0, 0, 0, 0, 0)
+    )
+    duplicate_key_outcome_bytes = (
+        struct.pack("<I", 2)
+        + codec.encode_type("EntityId", 10)
+        + codec.encode_type("EntityRecord", {"core": sample_core, "game_ext": "0100aabb"})
+        + codec.encode_type("EntityId", 10)
+        + codec.encode_type("EntityRecord", {"core": sample_core, "game_ext": "0100ccdd"})
+        + struct.pack("<IIIIII", 0, 0, 0, 0, 0, 0)
+    )
+    invalid_utf8_failed = (
+        struct.pack("<B", 3)
+        + uuid.UUID("11111111-2222-4333-8444-555555555555").bytes
+        + struct.pack("<H", 4)
+        + struct.pack("<I", 2)
+        + b"\xff\xfe"
+    )
+    oversized_client_env = client_env_bytes[:-8] + struct.pack("<I", 65001) + b"\x00"
 
     engine_malformed = [
         {
             "name": "action_outcome_unsorted_ordered_map",
             "type": "ActionOutcome",
             "hex": unsorted_outcome_bytes.hex(),
+            "expected_error": "MalformedFrame",
+        },
+        {
+            "name": "action_outcome_duplicate_ordered_map_key",
+            "type": "ActionOutcome",
+            "hex": duplicate_key_outcome_bytes.hex(),
             "expected_error": "MalformedFrame",
         },
         {
@@ -1311,28 +1669,18 @@ def generate_all() -> None:
         except WireDecodeError as exc:
             assert exc.code == mc["expected_error"], (mc["name"], exc.code)
 
-    (VECTORS_DIR / "wire_frames" / "engine_frames.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "profile": "wire",
-                "generated_by": "tools/spec-oracle/oracle.py",
-                "valid_records": [
-                    {"type": "ClientEnvelope", "value": client_env_val, "hex": client_env_bytes.hex()},
-                    {"type": "ActionProposal", "value": action_prop_val, "hex": action_prop_bytes.hex()},
-                    {"type": "ActionOutcome", "value": outcome_val, "hex": outcome_bytes.hex()},
-                    {"type": "EdgeEnvelope", "value": edge_ws_val, "hex": edge_ws_bytes.hex()},
-                    {"type": "ControllerCommand", "value": ctrl_epoch_val, "hex": ctrl_epoch_bytes.hex()},
-                ],
-                "malformed_records": engine_malformed,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+    emit(
+        "wire_frames/engine_frames.json",
+        {
+            "schema_version": 1,
+            "profile": "wire",
+            "generated_by": "tools/spec-oracle/oracle.py",
+            "valid_records": engine_valid,
+            "malformed_records": engine_malformed,
+        },
     )
 
-    # K. wire_frames/arpg_frames.json (canonical LE round-trip for ARPG template schemas)
+    # K. wire_frames/arpg_frames.json
     arpg_ext_val = {
         "hp": 1000,
         "max_hp": 1200,
@@ -1395,25 +1743,27 @@ def generate_all() -> None:
         "resurrect_window_ticks": None,
         "logout_fuse_ticks": 600,
     }
-    arpg_ext_bytes = codec.encode_type("ArpgEntityExt", arpg_ext_val)
-    assert codec.decode_strict("ArpgEntityExt", arpg_ext_bytes) == arpg_ext_val
-
+    arpg_delta_val = {
+        "hp": 1000,
+        "max_hp": 1200,
+        "resource": 250,
+        "max_resource": 300,
+        "level": 42,
+        "faction_id": 1,
+        "is_dead": False,
+        "is_invulnerable": False,
+        "active_effect_ids": [101, 204],
+    }
     arpg_cast_val = {
         "variant": "GroundTargeted",
         "destination": {"x": fx_parse_decimal("42.5"), "y": fx_parse_decimal("-10.25")},
         "ability_id": 1001,
     }
-    arpg_cast_bytes = codec.encode_type("AbilityCastPayload", arpg_cast_val)
-    assert codec.decode_strict("AbilityCastPayload", arpg_cast_bytes) == arpg_cast_val
-
     arpg_meta_val = {
         "variant": "LfgEnqueue",
         "activity": {"variant": "Dungeon", "dungeon_id": 7},
         "role": "Tank",
     }
-    arpg_meta_bytes = codec.encode_type("ArpgMetaRequest", arpg_meta_val)
-    assert codec.decode_strict("ArpgMetaRequest", arpg_meta_bytes) == arpg_meta_val
-
     arpg_hard_val = {
         "variant": "PendingTransactionResult",
         "tx_id": "22222222-3333-4444-8555-666666666666",
@@ -1421,8 +1771,14 @@ def generate_all() -> None:
         "status": "Confirmed",
         "reason": "ok",
     }
-    arpg_hard_bytes = codec.encode_type("ArpgHardEvent", arpg_hard_val)
-    assert codec.decode_strict("ArpgHardEvent", arpg_hard_bytes) == arpg_hard_val
+
+    arpg_valid = [
+        encode_roundtrip("ArpgEntityExt", arpg_ext_val),
+        encode_roundtrip("ArpgEntityDelta", arpg_delta_val),
+        encode_roundtrip("AbilityCastPayload", arpg_cast_val),
+        encode_roundtrip("ArpgMetaRequest", arpg_meta_val),
+        encode_roundtrip("ArpgHardEvent", arpg_hard_val),
+    ]
 
     arpg_malformed = [
         {
@@ -1457,26 +1813,46 @@ def generate_all() -> None:
         except WireDecodeError as exc:
             assert exc.code == mc["expected_error"], (mc["name"], exc.code)
 
-    (VECTORS_DIR / "wire_frames" / "arpg_frames.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "profile": "arpg",
-                "generated_by": "tools/spec-oracle/oracle.py",
-                "valid_records": [
-                    {"type": "ArpgEntityExt", "value": arpg_ext_val, "hex": arpg_ext_bytes.hex()},
-                    {"type": "AbilityCastPayload", "value": arpg_cast_val, "hex": arpg_cast_bytes.hex()},
-                    {"type": "ArpgMetaRequest", "value": arpg_meta_val, "hex": arpg_meta_bytes.hex()},
-                    {"type": "ArpgHardEvent", "value": arpg_hard_val, "hex": arpg_hard_bytes.hex()},
-                ],
-                "malformed_records": arpg_malformed,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+    emit(
+        "wire_frames/arpg_frames.json",
+        {
+            "schema_version": 1,
+            "profile": "arpg",
+            "generated_by": "tools/spec-oracle/oracle.py",
+            "valid_records": arpg_valid,
+            "malformed_records": arpg_malformed,
+        },
     )
-    print("spec-oracle: generated 11 conformance vector files in conformance/vectors/.")
+    return outputs
+
+
+def generate_all() -> None:
+    VECTORS_DIR.mkdir(parents=True, exist_ok=True)
+    (VECTORS_DIR / "wire_frames").mkdir(parents=True, exist_ok=True)
+    outputs = build_all_vectors()
+    for path, text in outputs.items():
+        path.write_text(text, encoding="utf-8")
+    print(f"spec-oracle: generated {len(outputs)} conformance vector files in conformance/vectors/.")
+
+
+def verify_all() -> int:
+    outputs = build_all_vectors()
+    drifted: list[str] = []
+    for path, expected_text in sorted(outputs.items()):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if not path.exists():
+            drifted.append(f"{rel}: missing on disk")
+            continue
+        actual_text = path.read_text(encoding="utf-8")
+        if actual_text != expected_text:
+            drifted.append(f"{rel}: byte mismatch vs oracle (run `python3 tools/spec-oracle/oracle.py generate`)")
+    if drifted:
+        print(f"spec-oracle VERIFY FAILED ({len(drifted)} file(s)):", file=sys.stderr)
+        for d in drifted:
+            print(f"  - {d}", file=sys.stderr)
+        return 1
+    print(f"spec-oracle VERIFY PASSED ({len(outputs)} conformance vector files match oracle byte-for-byte).")
+    return 0
 
 
 def main() -> int:
@@ -1484,7 +1860,9 @@ def main() -> int:
     if cmd == "generate":
         generate_all()
         return 0
-    print(f"unknown command: {cmd}", file=sys.stderr)
+    if cmd == "verify":
+        return verify_all()
+    print(f"unknown command: {cmd} (expected 'generate' or 'verify')", file=sys.stderr)
     return 2
 
 

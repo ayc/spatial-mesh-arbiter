@@ -30,7 +30,7 @@ Full cross-process steps (Controller `AbortPendingHandoffs`, Ghost cleanup, and 
 Unlike Arbiter crashes, an Edge Node crash preserves all authoritative entity state on the owning Spatial Arbiter:
 
 1. **Detection (`session-manager.md`):** Redis heartbeat expiry (`6s` TTL / `3` missed `2s` beats) marks the Edge Node dead and bulk-transitions its `SessionMapping` records to `Orphaned`.
-2. **Arbiter Pause / Fuse:** Meta notifies affected Arbiters so they halt wasted downstream `DownstreamPayload` traffic to the dead Edge Node and arm the `60s` wilderness logout fuse (or passive fallback for `Tier3Commander` AI entities).
+2. **Arbiter Pause / Fuse:** Meta notifies affected Arbiters via `ControllerCommand::EdgeNodeDead` so they halt wasted downstream `DownstreamPayload` traffic to the dead Edge Node and arm the `60s` wilderness logout fuse (or passive fallback for AI-Node-driven `T0CombatCritical` commander entities).
 3. **Fast-Path `ResumeSession`:** When the client reconnects with `AuthRequest { resume_session_id: Some(session_id) }` to a healthy Edge Node within the `300s` orphan grace window, Meta validates the `Orphaned` mapping, updates `SessionMapping.edge_node_id`, and instructs the owning Arbiter to switch downstream RUDP routing and emit a fresh bootstrap `WorldSnapshot`.
 
 Full client/Edge/Arbiter failover sequencing is normative in [`../../protocols/edge-crash.md`](../../protocols/edge-crash.md).

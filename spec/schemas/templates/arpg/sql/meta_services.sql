@@ -75,9 +75,9 @@ CREATE TABLE lifecycle.save_zones (
 
 -- Item instances: every non-stackable item in the game.
 CREATE TABLE inventory.item_instances (
-    instance_id     BIGINT PRIMARY KEY,     -- Snowflake ID or sequence
-    base_item_id    SMALLINT NOT NULL,      -- References items.json
-    quality_tier    SMALLINT NOT NULL DEFAULT 0, -- 0=Common, 1=Uncommon, 2=Rare, 3=Epic, 4=Legendary
+    instance_id         BIGINT PRIMARY KEY CHECK (instance_id >= 0),     -- Snowflake ID or sequence
+    base_item_id    INTEGER NOT NULL,      -- References items.json
+    quality_tier    INTEGER NOT NULL DEFAULT 0, -- 0=Common, 1=Uncommon, 2=Rare, 3=Epic, 4=Legendary
     durability      SMALLINT,               -- NULL for non-degradable items
     max_durability  SMALLINT,               -- NULL for non-degradable items
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -86,7 +86,7 @@ CREATE TABLE inventory.item_instances (
 
 -- Rolled affixes on item instances. Uniques store fixed_affixes with slot_type = 'fixed'.
 CREATE TABLE inventory.item_affixes (
-    instance_id     BIGINT NOT NULL REFERENCES inventory.item_instances ON DELETE CASCADE,
+    instance_id         BIGINT NOT NULL CHECK (instance_id >= 0) REFERENCES inventory.item_instances ON DELETE CASCADE,
     affix_id        TEXT NOT NULL,          -- References affixes.json
     tier            SMALLINT NOT NULL,
     slot_type       TEXT NOT NULL,          -- 'prefix', 'suffix', 'implicit', 'fixed'
@@ -99,8 +99,8 @@ CREATE TABLE inventory.item_affixes (
 -- Equipment uses instance_id with quantity = 1.
 CREATE TABLE inventory.bags (
     character_id    UUID NOT NULL,
-    slot            SMALLINT NOT NULL,
-    base_item_id    SMALLINT NOT NULL,
+    slot            INTEGER NOT NULL,
+    base_item_id    INTEGER NOT NULL,
     instance_id     BIGINT REFERENCES inventory.item_instances,
     quantity        INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (character_id, slot),
@@ -114,7 +114,7 @@ CREATE TABLE inventory.bags (
 CREATE TABLE inventory.equipment (
     character_id    UUID NOT NULL,
     slot_name       TEXT NOT NULL,          -- 'head', 'chest', 'main_hand', etc.
-    instance_id     BIGINT NOT NULL REFERENCES inventory.item_instances,
+    instance_id         BIGINT NOT NULL CHECK (instance_id >= 0) REFERENCES inventory.item_instances,
     PRIMARY KEY (character_id, slot_name)
 );
 
@@ -149,10 +149,10 @@ CREATE INDEX idx_item_affixes_instance ON inventory.item_affixes (instance_id);
 CREATE TABLE loot.drops (
     drop_id             UUID PRIMARY KEY,
     table_id            TEXT NOT NULL,      -- Which drop table produced this
-    monster_type_id     SMALLINT NOT NULL,
-    instance_id         BIGINT NOT NULL,    -- References inventory.item_instances
-    base_item_id        SMALLINT NOT NULL,  -- Denormalized for quick queries
-    quality_tier        SMALLINT NOT NULL,
+    monster_type_id     INTEGER NOT NULL,
+    instance_id         BIGINT NOT NULL CHECK (instance_id >= 0),    -- References inventory.item_instances
+    base_item_id        INTEGER NOT NULL,  -- Denormalized for quick queries
+    quality_tier        INTEGER NOT NULL,
     quantity            INTEGER NOT NULL DEFAULT 1,
     location_x          BIGINT NOT NULL,    -- Vec2F.x as Q32.32 raw i64 bits
     location_y          BIGINT NOT NULL,    -- Vec2F.y as Q32.32 raw i64 bits
@@ -175,7 +175,7 @@ CREATE TABLE loot.drops (
 CREATE TABLE loot.pity_counters (
     character_id        UUID NOT NULL,
     table_id            TEXT NOT NULL,
-    item_id             SMALLINT NOT NULL,
+    item_id             INTEGER NOT NULL,
     kill_count          INTEGER NOT NULL DEFAULT 0,
     last_drop_at        TIMESTAMPTZ,
     PRIMARY KEY (character_id, table_id, item_id)
@@ -184,7 +184,7 @@ CREATE TABLE loot.pity_counters (
 -- World boss lockouts (prevents kill-cycling for loot).
 CREATE TABLE loot.boss_lockouts (
     character_id        UUID NOT NULL,
-    monster_type_id     SMALLINT NOT NULL,
+    monster_type_id     INTEGER NOT NULL,
     locked_until        TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (character_id, monster_type_id)
 );
@@ -210,7 +210,7 @@ CREATE TABLE currency.wallets (
 CREATE TABLE currency.auction_listings (
     listing_id      UUID PRIMARY KEY,
     seller_id       UUID NOT NULL,
-    item_id         SMALLINT NOT NULL,
+    item_id         INTEGER NOT NULL,
     quantity        INTEGER NOT NULL,
     buyout_price    BIGINT NOT NULL,
     currency_id     TEXT NOT NULL DEFAULT 'gold',
@@ -227,7 +227,7 @@ CREATE TABLE transactions.pending (
     tx_id           UUID PRIMARY KEY,
     character_id    UUID NOT NULL,
     tx_type         TEXT NOT NULL,          -- e.g., 'ConsumeItem'
-    item_id         SMALLINT,
+    item_id         INTEGER,
     quantity        INTEGER NOT NULL DEFAULT 1,
     arbiter_id      INTEGER NOT NULL,
     status          TEXT NOT NULL DEFAULT 'PENDING', -- PENDING|CONFIRMED|REFUNDED
@@ -238,7 +238,7 @@ CREATE TABLE transactions.pending (
 CREATE TABLE transactions.recovery_inbox (
     entry_id        UUID PRIMARY KEY,
     character_id    UUID NOT NULL,
-    item_id         SMALLINT NOT NULL,
+    item_id         INTEGER NOT NULL,
     quantity        INTEGER NOT NULL DEFAULT 1,
     reason          TEXT NOT NULL,          -- Maps to InboxReason enum
     source_tx_id    UUID,                   -- Links back to pending transaction
@@ -476,18 +476,18 @@ CREATE TABLE social.guild_members (
 
 CREATE TABLE social.guild_bank_tabs (
     guild_id        UUID NOT NULL REFERENCES social.guilds ON DELETE CASCADE,
-    tab_index       SMALLINT NOT NULL,
+    tab_index       INTEGER NOT NULL CHECK (tab_index >= 0 AND tab_index <= 65535),
     tab_name        TEXT NOT NULL DEFAULT 'Tab',
     PRIMARY KEY (guild_id, tab_index)
 );
 
 CREATE TABLE social.guild_bank_items (
     guild_id        UUID NOT NULL,
-    tab_index       SMALLINT NOT NULL,
-    slot_index      SMALLINT NOT NULL,
-    base_item_id    SMALLINT NOT NULL,
+    tab_index       INTEGER NOT NULL CHECK (tab_index >= 0 AND tab_index <= 65535),
+    slot_index      INTEGER NOT NULL CHECK (slot_index >= 0 AND slot_index <= 65535),
+    base_item_id    INTEGER NOT NULL,
     quantity        INT NOT NULL DEFAULT 1,
-    instance_id     BIGINT,
+    instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id >= 0),
     PRIMARY KEY (guild_id, tab_index, slot_index),
     FOREIGN KEY (guild_id, tab_index) REFERENCES social.guild_bank_tabs (guild_id, tab_index)
 );
@@ -497,11 +497,11 @@ CREATE TABLE social.guild_bank_log (
     guild_id        UUID NOT NULL,
     character_id    UUID NOT NULL,
     action          TEXT NOT NULL,          -- 'deposit', 'withdraw'
-    base_item_id    SMALLINT NOT NULL,
+    base_item_id    INTEGER NOT NULL,
     quantity        INT NOT NULL,
-    instance_id     BIGINT,
-    tab_index       SMALLINT NOT NULL,
-    slot_index      SMALLINT NOT NULL,
+    instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id >= 0),
+    tab_index       INTEGER NOT NULL CHECK (tab_index >= 0 AND tab_index <= 65535),
+    slot_index      INTEGER NOT NULL CHECK (slot_index >= 0 AND slot_index <= 65535),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX idx_guild_bank_log ON social.guild_bank_log (guild_id, created_at DESC);

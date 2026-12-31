@@ -29,10 +29,10 @@ All variants travel inside `MeshInternalEvent::ProjectileHandoff` (`../schemas/e
 
 | Phase | Direction | Payload | State Transition |
 | :--- | :--- | :--- | :--- |
-| **1. `Prepare`** | Sender → Receiver | `{ handoff_id: uuid, snapshot: ProjectileSnapshot }` | Sender enters `TransferPending` with `prepare_expiry_tick = commit_tick + MAX_EVENT_AGE_TICKS`; continues simulating. Receiver validates epoch/bounds and stages `ShadowPendingCommit` (non-simulating). |
-| **2. `Ack`** | Receiver → Sender | `{ handoff_id: uuid, accepted: bool }` | If `accepted == true`, sender latches `acked = true` and schedules ownership flip at `commit_tick`. If `accepted == false`, sender aborts transfer and retains/cancels locally. |
-| **3. `Commit`** | Sender → Receiver | `{ handoff_id: uuid }` | Emitted when `current_tick >= commit_tick` and `acked == true`. Sender transitions projectile to inactive `Shadow` (stops simulating). Receiver promotes `ShadowPendingCommit` to `Owned` and begins simulating on subsequent ticks. |
-| **3b. `Abort`** | Sender → Receiver | `{ handoff_id: uuid, reason: u8 }` | Sent on sender-side timeout, expiry, or cancellation. Receiver immediately purges `ShadowPendingCommit` without ever simulating it. |
+| **1. `Prepare`** | Sender → Receiver | `{ handoff_id, handoff_seq, topology_epoch, source_tick, commit_tick, prepare_expiry_tick, snapshot: ProjectileSnapshot }` | Sender enters `TransferPending` with `prepare_expiry_tick = commit_tick + MAX_EVENT_AGE_TICKS`; continues simulating. Receiver validates `topology_epoch`/bounds and stages `ShadowPendingCommit` (non-simulating). |
+| **2. `Ack`** | Receiver → Sender | `{ handoff_id, handoff_seq, commit_tick, accepted: bool }` | If `accepted == true`, sender latches `acked = true` and schedules ownership flip at `commit_tick`. If `accepted == false`, sender aborts transfer and retains/cancels locally. |
+| **3. `Commit`** | Sender → Receiver | `{ handoff_id, handoff_seq, commit_tick, final_snapshot: ProjectileSnapshot }` | Emitted when `current_tick >= commit_tick` and `acked == true`. Sender transitions projectile to inactive `Shadow` (stops simulating). Receiver applies `final_snapshot` (eliminating prepare-to-commit drift), promotes `ShadowPendingCommit` to `Owned`, and begins simulating on subsequent ticks. |
+| **3b. `Abort`** | Sender → Receiver | `{ handoff_id, handoff_seq, reason: u8 }` | Sent on sender-side timeout, expiry, or cancellation. Receiver immediately purges `ShadowPendingCommit` without ever simulating it. |
 
 ### 3.1 Ownership Fence Rules
 
@@ -57,5 +57,5 @@ All variants travel inside `MeshInternalEvent::ProjectileHandoff` (`../schemas/e
 | :--- | :--- |
 | **`Prepare` or `Ack` lost past `prepare_expiry_tick`** | Sender never transfers ownership (`acked == false`): sender emits `Abort` and deterministically cancels the projectile (`ttl_ticks = 0`) rather than risking split-brain. |
 | **`Commit` lost after `Ack`** | Receiver holds `ShadowPendingCommit` until `prepare_expiry_tick` (`commit_tick + MAX_EVENT_AGE_TICKS`), then garbage-collects it silently without simulating (`NET-02`). |
-| **Sender crashes mid-handoff** | Mesh Controller broadcasts `AbortPendingHandoffs` (`arbiter-crash.md`); receiver immediately purges all `ShadowPendingCommit` entries with `snapshot.source_arbiter_id == crashed_arbiter_id`. |
+| **Sender crashes mid-handoff** | Mesh Controller broadcasts `ControllerCommand::AbortPendingHandoffs` (`arbiter-crash.md`); receiver immediately purges all `ShadowPendingCommit` entries with `snapshot.source_arbiter_id == crashed_arbiter_id`. |
 | **Topology epoch mismatch** | If `snapshot` arrives during a concurrent split/merge drain, receiver rejects (`Ack { accepted: false }`) or routes per active drain window (`split.md`, `merge.md`); uncommitted transfers never promote across unresolved epoch mismatches. |

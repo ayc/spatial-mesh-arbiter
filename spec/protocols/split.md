@@ -21,25 +21,27 @@ The parent acts as a **zero-downtime surrogate** throughout streaming and catch-
 1. Mesh Controller allocates `child_arbiter_id` from the warm pool (`../engine/mesh-controller/warm-pool.md`) in shadow mode.
 2. Controller sends `ControllerCommand::BeginSplit { split_id, child_arbiter_id, child_tcp_endpoint, parent_bounds, child_bounds }` over length-prefixed TCP (`ADR-0006` §2.1) to the parent Arbiter (and initializes `child_arbiter_id` with its split target).
 
-### Phase 2: `SplitSnapshot` (`SplitHandoffMessage::Prepare`)
-1. Parent captures a deterministic point-in-time snapshot at `snapshot_tick` partitioned for `child_bounds` in **strictly ascending ID order** (`DET-02`):
+### Phase 2: `SplitSnapshot` (`SplitHandoffMessage::Prepare` / `SnapshotChunk`)
+1. Parent captures a deterministic point-in-time snapshot at `snapshot_tick` (stamped with `topology_epoch` and `data_epoch`) partitioned for `child_bounds` in **strictly ascending ID order** (`DET-02`):
    - `entities: vec<EntityRecord>` (`max_len: 4096`)
    - `projectiles: vec<ProjectileActor>` (`max_len: 4096`)
    - `zones: vec<ZoneActor>` (`max_len: 512`)
+   - `pending_global_events: vec<GlobalEventEnvelope>` (`max_len: 64`)
    - `ledger_buckets: vec<LedgerBucketSnapshot>` (`max_len: 64`) covering all live `MAX_EVENT_AGE_TICKS` buckets (`../engine/spatial-arbiter/idempotency-ledger.md`)
-2. Parent sends `SplitHandoffMessage::Prepare { snapshot: SplitSnapshot }` (via `MeshInternalEvent::SplitHandoff`) to `child_arbiter_id`.
+2. Parent streams `SplitSnapshot` over the direct TCP link (`child_tcp_endpoint`, `SplitHandoffMessage::Prepare`) or, when using RUDP (`MeshInternalEvent::SplitHandoff`), fragments the canonical binary snapshot into UDP-safe `SplitHandoffMessage::SnapshotChunk` frames (`chunk_bytes` `max_len: 32768`, well below the 65,507-byte UDP limit).
 3. Parent continues running 60Hz ticks as sole authoritative simulator (`NET-02`).
 
 ### Phase 3: Continuous WAL Catch-Up (`SplitWalDelta`)
-1. For each tick `T > snapshot_tick`, parent emits `SplitHandoffMessage::WalDelta(SplitWalDelta)` containing `{ split_id, tick: T, entity_updates, removed_entities, ledger_entries }` plus any recorded deterministic inputs/RNG (`DET-03`) needed for bit-identical convergence.
+1. For each tick `T > snapshot_tick`, parent emits `SplitHandoffMessage::WalDelta(SplitWalDelta)` containing `{ split_id, topology_epoch, tick: T, entity_updates, removed_entities, ledger_entries }` plus any recorded deterministic inputs/RNG (`DET-03`) needed for bit-identical convergence.
 2. Child applies `SplitSnapshot`, replays buffered `SplitWalDelta` frames in strict ascending `tick` order, and when synchronized sends `SplitHandoffMessage::Ack { split_id, last_applied_tick }`.
 3. Parent/child report readiness to the Mesh Controller.
 
 ### Phase 4: Atomic `Commit` at `cutover_tick`
-1. Mesh Controller assigns `cutover_tick` (with sufficient lead time for delivery) and advances `topology_epoch`, sending `SplitHandoffMessage::Commit { split_id, cutover_tick }` and `ControllerCommand::UpdateNeighbors` to the parent, child, and adjacent siblings.
+1. Mesh Controller assigns `cutover_tick` (with sufficient lead time for delivery), advances `topology_epoch`, and sends `ControllerCommand::CommitSplit`, `SplitHandoffMessage::Commit { split_id, topology_epoch, cutover_tick }`, and `ControllerCommand::UpdateNeighbors` to the parent, child, and adjacent siblings.
 2. **At `current_tick == cutover_tick`:**
-   - **Parent:** Removes `child_bounds` entities/projectiles from authoritative ownership (installing Ghosts for border visibility), emits downstream topology/redirect notices to Edge Proxy Actors whose `entity_id` now resides in `child_bounds`, and enters a `MAX_EVENT_AGE_TICKS` forwarding drain window for late packets targeting `child_bounds`.
-   - **Child:** Atomically promotes staged `child_bounds` entities, projectiles, zones, and `EventIdempotencyLedger` buckets to active authoritative ownership, becoming the sole 60Hz simulator for `child_bounds`.
+   - **Parent:** Removes `child_bounds` entities/projectiles from authoritative ownership (installing Ghosts for border visibility), emits `DownstreamPayload::TopologyUpdate` (`redirect_arbiter_id = child_arbiter_id`, `topology_epoch`) to Edge Proxy Actors whose `entity_id` now resides in `child_bounds`, and enters a `MAX_EVENT_AGE_TICKS` forwarding drain window for late packets targeting `child_bounds`.
+   - **Child:** Atomically promotes staged `child_bounds` entities, projectiles, zones, `pending_global_events`, and `EventIdempotencyLedger` buckets to active authoritative ownership, becoming the sole 60Hz simulator for `child_bounds`.
+3. Once the drain window completes, the Mesh Controller issues `ControllerCommand::FinalizeSplit` to release parent split-drain bookkeeping.
 
 ---
 

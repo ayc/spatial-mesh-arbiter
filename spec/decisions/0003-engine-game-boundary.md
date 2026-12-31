@@ -53,8 +53,8 @@ This ADR resolves the three incompatible legacy movement shapes (`ActionPayload:
 
 | Stage | Record Name | Fields | Validation & Authority |
 | :--- | :--- | :--- | :--- |
-| **Client → Edge** | `ClientMovementInput` | `move_dir_x`, `move_dir_y`, `aim_x`, `aim_y`, `flags` | Normalized zero-trust client intent (`"0x0001"` / `engine.movement`). |
-| **Edge → Arbiter** | `EngineMovementProposal` | `position`, `velocity`, `rotation` | Edge-predicted step validated by Arbiter against `EntityCore.move_speed` and `static_grid`. |
+| **Client → Edge** | `ClientMovementInput` | `client_seq`, `move_dir_x`, `move_dir_y`, `aim_x`, `aim_y`, `flags` | Zero-trust client intent (`"0x0001"` / `engine.movement`). |
+| **Edge → Arbiter** | `EngineMovementProposal` | `entity_id`, `client_seq`, `client_tick`, `position`, `velocity`, `facing`, `aim_x`, `aim_y`, `flags` | Edge-predicted step validated by Arbiter against `EntityCore.move_speed` (m/s) and `static_grid`. |
 
 ---
 
@@ -66,20 +66,20 @@ Every legacy boundary leak between `docs/1-architecture/` and `docs/2-contracts-
 
 | Component | Owner | Exact Fields | Notes / Removed Leaks |
 | :--- | :--- | :--- | :--- |
-| `EntityCore` | **Engine** (`engine.primitives`) | `entity_id`, `position`, `velocity`, `knockback_velocity`, `rotation`, `last_movement_tick`, `move_speed`, `weight`, `time_scale`, `is_active` (`bool`) | Strictly spatial, kinematic, and neutral lifecycle. Engine homing, collision, and simulation checks inspect `is_active` instead of `is_dead`. |
+| `EntityCore` | **Engine** (`engine.entity_core`) | `entity_id`, `position`, `velocity`, `facing`, `knockback_vel`, `move_speed`, `weight`, `time_scale`, `radius`, `last_movement_tick`, `is_active` (`bool`), `movement_class` | Strictly spatial, kinematic (`m` and `m/s`), and neutral lifecycle. Engine homing, collision, and simulation checks inspect `is_active` instead of `is_dead`. |
 | `EntityExt` (`game_ext`) | **Game Template** (`templates.arpg`, opaque `bytes` to engine) | `hp`, `max_hp`, `resource`, `max_resource`, `is_dead`, `is_invulnerable`, `defense` (`DefensiveStats`), `active_status_effects`, `resurrect_window_ticks`, `logout_fuse_ticks`, `offense` (`OffensiveStats`), `secondary` (`SecondaryAttributes`) | Never read by engine physics, Ghosts, or handoff serialization; carried opaquely across splits, merges, and boundary handoffs. |
 
 ### 6.2 `ProjectileActor`
 
 | Owner | Exact Fields | Notes / Removed Leaks |
 | :--- | :--- | :--- |
-| **Engine** (`engine.arbiter`) | `projectile_id`, `owner_id`, `target_id`, `position`, `velocity`, `speed`, `remaining_lifetime_ticks`, `fuse_remaining_ticks`, `pierce_remaining`, `homing`, `geometry` (`CollisionGeometry`), `handoff_state` (plus handoff epoch/seq/arbiter fields), `impact_sequence`, `data_epoch`, `game_payload` (`bytes`) | Engine runs steering (targeting `EntityCore.is_active`), swept collision, boundary handoffs, and fuse/lifetime expiry. Legacy embedded `spell_data: SpellData`, `damage_origin`, and `proc_depth` are **removed** from engine; ARPG packs `CombatContext` / ability metadata inside `game_payload` (never a full `SpellData` dictionary). |
+| **Engine** (`engine.entity_core`) | `projectile_id`, `owner_id`, `position`, `velocity`, `collision` (`CollisionGeometry`), `homing_target`, `pierce_remaining`, `fuse_remaining_ticks`, `ttl_ticks`, `origin_arbiter_id`, `impact_sequence`, `data_epoch`, `game_payload` (`bytes`) | Engine runs steering (targeting `EntityCore.is_active`), swept collision, boundary handoffs, and fuse/lifetime expiry. Legacy embedded `spell_data: SpellData`, `damage_origin`, and `proc_depth` are **removed** from engine; ARPG packs `CombatContext` / ability metadata inside `game_payload` (never a full `SpellData` dictionary). |
 
 ### 6.3 `ControllerCommand::ExecuteGlobalEvent`
 
 | Owner | Exact Fields | Notes / Removed Leaks |
 | :--- | :--- | :--- |
-| **Engine Controller** (`engine.controller`) | `event_id`, `caster_id`, `data_epoch`, `epicenter`, `geometry` (`CollisionGeometry`), `pulse_interval_ticks`, `duration_ticks`, `execute_at_tick`, `game_payload` (`bytes`) | Legacy `context: CombatContext`, `ability_id`, and game-specific `target_filters` are **removed** from Controller schemas and packed opaquely inside `game_payload`. |
+| **Engine Controller** (`engine.entity_core` / `engine.envelopes`) | `GlobalEventEnvelope`: `event_id`, `caster_id`, `execute_at_tick`, `center`, `collision` (`CollisionGeometry`), `data_epoch`, `payload` (`bytes`) | Legacy `context: CombatContext`, `ability_id`, and game-specific `target_filters` are **removed** from Controller schemas and packed opaquely inside `payload`. |
 
 ### 6.4 `ai_node.proto` (`EntityState` & Sidecar Actions)
 

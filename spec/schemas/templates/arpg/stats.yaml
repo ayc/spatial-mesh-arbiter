@@ -171,14 +171,14 @@ types:
       - { name: debuff_bonus_damage, type: q32_32, default: "0.0" }
       - { name: ambush_damage_multiplier, type: q32_32, default: "1.0" }
       - { name: counter_attack_chance, type: q32_32, default: "0.0" }
-      - { name: conversion_table, type: "array<q32_32, 16>", doc: "Elemental damage conversion fractions indexed by DamageType discriminant." }
-      - { name: conditionals, type: "vec<OffensiveCondition>", max_len: 16 }
+      - { name: conversion_table, type: "array<q32_32, 16>", doc: "Elemental damage conversion fractions indexed by DamageType discriminant 0..=15. DamageType::TrueDamage (99) and DamageType::Healing (100) bypass conversion and MUST NOT index this array." }
+      - { name: conditionals, type: "vec<OffensiveCondition>", max_len: 8 }
 
   DefensiveStats:
     kind: record
     doc: "Meta-compiled base defensive stats evaluated during Phase 2 hit mitigation."
     fields:
-      - { name: resistances, type: "array<q32_32, 16>", doc: "Per-element resistance values indexed by DamageType discriminant." }
+      - { name: resistances, type: "array<q32_32, 16>", doc: "Per-element resistance values indexed by DamageType discriminant 0..=15. DamageType::TrueDamage (99) and DamageType::Healing (100) bypass resistance lookup and MUST NOT index this array." }
       - { name: evasion_rating, type: q32_32, default: "0.0" }
       - { name: block_chance, type: q32_32, default: "0.0" }
       - { name: block_effectiveness, type: q32_32, default: "0.5" }
@@ -217,12 +217,12 @@ types:
       - { name: next_pulse_tick, type: u64 }
       - { name: data_epoch, type: u32 }
       - { name: stacks, type: u16 }
-      - { name: modifiers, type: "vec<StatModifier>", max_len: 16 }
-      - { name: pulse_payload, type: "option<bytes>", max_len: 512, doc: "Opaque encoded CombatContext for periodic DoT/HoT pulses." }
+      - { name: modifiers, type: "vec<StatModifier>", max_len: 4 }
+      - { name: pulse_payload, type: "option<bytes>", max_len: 64, doc: "Compact encoded periodic pulse parameters (ability/power summary) bounded so ArpgEntityExt strictly fits EntityRecord.game_ext (4096 B)." }
 
   ArpgEntityExt:
     kind: record
-    doc: "Opaque ARPG game extension carried inside engine EntityRecord.game_ext (ADR-0003 §6.1)."
+    doc: "Opaque ARPG game extension carried inside engine EntityRecord.game_ext (ADR-0003 §6.1). Worst-case encoded size with 2-byte game_schema_version prefix is 3586 bytes <= 4096 bytes."
     fields:
       - { name: hp, type: i64 }
       - { name: max_hp, type: i64 }
@@ -233,9 +233,23 @@ types:
       - { name: is_dead, type: bool }
       - { name: offensive, type: OffensiveStats }
       - { name: defensive, type: DefensiveStats }
-      - { name: active_effects, type: "vec<ActiveStatusEffect>", max_len: 64 }
-      - { name: cooldowns, type: "ordered_map<u32, u64>", max_len: 64, doc: "Map from ability_id to absolute tick when cooldown expires." }
+      - { name: active_effects, type: "vec<ActiveStatusEffect>", max_len: 12 }
+      - { name: cooldowns, type: "ordered_map<u32, u64>", max_len: 32, doc: "Map from ability_id to absolute tick when cooldown expires." }
       - { name: secondary, type: SecondaryAttributes }
       - { name: is_invulnerable, type: bool, default: false }
       - { name: resurrect_window_ticks, type: "option<u32>" }
       - { name: logout_fuse_ticks, type: "option<u32>" }
+
+  ArpgEntityDelta:
+    kind: record
+    doc: "Compact observer-replicated ARPG state projection returned by filter_ext_for_observer for EntityDeltaSnapshot.game_ext_delta (worst-case <= 128 bytes << 2048 B cap)."
+    fields:
+      - { name: hp, type: i64 }
+      - { name: max_hp, type: i64 }
+      - { name: resource, type: i64 }
+      - { name: max_resource, type: i64 }
+      - { name: level, type: u16 }
+      - { name: faction_id, type: u16 }
+      - { name: is_dead, type: bool }
+      - { name: is_invulnerable, type: bool }
+      - { name: active_effect_ids, type: "vec<u16>", max_len: 12 }

@@ -20,7 +20,7 @@ Because the engine is game-blind (`BOUND-01`), the ledger stores only deduplicat
 | Parameter / Field | Source | Default | Meaning |
 | :--- | :--- | :--- | :--- |
 | `MAX_EVENT_AGE_TICKS` | `LedgerLimits` in [`primitives.yaml`](../../schemas/engine/primitives.yaml) | `60` | Fixed ring horizon (1 second at 60Hz). |
-| `idempotency_bucket_capacity` | `BootConfig` in [`config.yaml`](../../schemas/engine/config.yaml) | `4096` | Maximum distinct keys stored in any single tick bucket. |
+| `idempotency_bucket_capacity` | `BootConfig` in [`config.yaml`](../../schemas/engine/config.yaml) | `8192` | Maximum distinct keys stored in any single tick bucket. |
 | `buckets[0..60]` | Runtime ring | Empty | Fixed array of `MAX_EVENT_AGE_TICKS` buckets; each holds `entries` (ordered unique set of `(impact_id, target_id)`) and `saturated_fail_closed: bool`. |
 | `overflow_drop_count` | Telemetry counter (`u64`) | `0` | Incremented on each live `try_record` returning `Overflow`. |
 | `merge_overflow_drop_count` | Telemetry counter (`u64`) | `0` | Incremented on each merge-imported key returning `Overflow`. |
@@ -43,14 +43,23 @@ Every event carrying `impact_tick` maps to a ring slot via modulo arithmetic:
 idx = impact_tick % MAX_EVENT_AGE_TICKS
 ```
 
-Before touching the ring, the Arbiter enforces the age discard horizon using saturating unsigned subtraction (`invariants.md` §6):
+Before touching the ring, the Arbiter enforces BOTH the age discard horizon and the causal future-skew guard:
 
 ```text
-if u64_sub_sat(current_tick, impact_tick) >= MAX_EVENT_AGE_TICKS:
+const MAX_FUTURE_SKEW_TICKS: u64 = 15
+
+// 1. Future-tick guard (prevents ring slot collision & receiver-lag double-apply):
+if impact_tick > current_tick:
+    if impact_tick - current_tick > MAX_FUTURE_SKEW_TICKS:
+        return Expired   // Reject excessive future clock skew
+    return DeferUntilTick(impact_tick)   // Hold in bounded stale buffer until current_tick >= impact_tick
+
+// 2. Age discard horizon (impact_tick <= current_tick guaranteed here):
+if current_tick - impact_tick >= MAX_EVENT_AGE_TICKS:
     return Expired   // Reject before inspecting or mutating any bucket
 ```
 
-An `Expired` event is silently rejected from application (it MUST NOT enter the ledger or invoke game-plugin callbacks).
+Deferring slightly ahead events (`0 < impact_tick - current_tick <= 15`) until `current_tick >= impact_tick` guarantees `impact_tick <= current_tick` at every ledger insertion. Therefore `ring[impact_tick % 60]` NEVER collides with a future tick and `on_tick_start(current_tick)` NEVER wipes a live key inserted early by a lagging receiver. An `Expired` event is silently rejected from application (it MUST NOT enter the ledger or invoke game-plugin callbacks).
 
 ### 3.2 Tick Step 0: Slot Rotation (`on_tick_start`)
 
@@ -88,8 +97,13 @@ function try_insert(bucket, key: (uuid, EntityId), capacity: u32) -> LedgerInser
 ### 3.4 Live Event Recording (`try_record`)
 
 ```text
-function try_record(ledger, current_tick: u64, impact_tick: u64, key) -> LedgerInsertResult | Expired:
-    if u64_sub_sat(current_tick, impact_tick) >= MAX_EVENT_AGE_TICKS:
+function try_record(ledger, current_tick: u64, impact_tick: u64, key) -> LedgerInsertResult | Expired | DeferUntilTick:
+    if impact_tick > current_tick:
+        if impact_tick - current_tick > MAX_FUTURE_SKEW_TICKS:
+            return Expired
+        return DeferUntilTick(impact_tick)
+
+    if current_tick - impact_tick >= MAX_EVENT_AGE_TICKS:
         return Expired
 
     idx = impact_tick % MAX_EVENT_AGE_TICKS
@@ -109,7 +123,7 @@ function try_record(ledger, current_tick: u64, impact_tick: u64, key) -> LedgerI
 
 ## 4. Merge-Union Rule (Combined Scenarios H + T)
 
-During a sibling cell merge, the loser Arbiter transfers its live ring contents to the winner as a sequence of `LedgerBucketSnapshot` records, each tagged with its **absolute `bucket_tick: u64`**, its sorted `entries`, and its `source_saturated: bool` flag.
+During a sibling cell merge, the loser Arbiter transfers its live ring contents to the winner as a sequence of `LedgerBucketSnapshot` records ([`handoffs.yaml`](../../schemas/engine/handoffs.yaml)), each tagged with its **absolute `tick_bucket: u64`**, its sorted `entries: vec<LedgerEntrySnapshot>` (`(event_id, target_id)`), and its `saturated_fail_closed: bool` flag.
 
 The winner merges each snapshot deterministically:
 

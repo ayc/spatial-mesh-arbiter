@@ -14,16 +14,18 @@ All deterministic engine tuning knobs and memory guardrails are centralized in s
 
 | Canonical Key (`config.yaml`) | Type | Default | Operational Role |
 | :--- | :--- | :--- | :--- |
-| `combat_radius` | `q32_32` | `"40.0"` | Full 60Hz interest ring radius (m). |
+| `combat_radius` | `q32_32` | `"45.0"` | Full 60Hz interest ring radius (m); MUST be strictly `> max_spell_range`. |
 | `visible_radius` | `q32_32` | `"120.0"` | Outer ambient cull distance (m). |
-| `keyframe_interval_ticks` | `u64` | `30` | Keyframe cadence (ticks) for entities in the outer visible ring. |
-| `ghost_anomaly_margin` | `q32_32` | `"1.5"` | Dead-reckoning deviation margin (m) before swept-collision fallback. |
-| `ghost_high_speed_threshold` | `q32_32` | `"15.0"` | Speed (units/s) tagging `GhostMovementClass::HighSpeed`. |
-| `ghost_teleport_distance` | `q32_32` | `"25.0"` | Single-tick displacement tagging `GhostMovementClass::Teleport`. |
-| `ghost_degraded_ttl_ticks` | `u64` | `12` | Freeze window for degraded Ghosts awaiting reliable correction. |
-| `ghost_render_ttl_ticks` | `u64` | `60` | Hard expiry for stale Ghosts with no fresh updates. |
+| `max_spell_range` | `q32_32` | `"40.0"` | Structural constraint for R-Tree `min_cell_size` (m). |
+| `keyframe_interval_ticks` | `u64` | `10` | Keyframe cadence (ticks) for outer-ring and Ghost keyframes. |
+| `ghost_anomaly_margin` | `q32_32` | `"0.75"` | Base dead-reckoning deviation margin (m) before swept-collision fallback. |
+| `ghost_high_speed_threshold` | `q32_32` | `"15.0"` | Speed (m/s) tagging `GhostMovementClass::HighSpeed`. |
+| `ghost_teleport_distance` | `q32_32` | `"25.0"` | Single-tick displacement (m) tagging `GhostMovementClass::Teleport`. |
+| `ghost_degraded_ttl_ticks` | `u64` | `30` | Freeze window (ticks) for degraded Ghosts awaiting reliable correction. |
+| `ghost_render_ttl_ticks` | `u64` | `120` | Hard expiry (ticks) for stale Ghosts with no fresh updates. |
 | `separation_radius` | `q32_32` | `"1.5"` | Soft-collision separation radius (m). |
 | `max_push_per_tick` | `q32_32` | `"0.3"` | Maximum per-tick soft-collision displacement (m). |
+| `knockback_retention` | `q32_32` | `"0.85"` | Per-tick Q32.32 knockback velocity retention factor `r in (0, 1)`. |
 
 ### 1.2 Kinematic Dilation (`DilationConfig`)
 
@@ -45,8 +47,10 @@ All deterministic engine tuning knobs and memory guardrails are centralized in s
 | :--- | :--- | :--- | :--- |
 | `proposal_bucket_capacity` | `u16` | `20` | Max burst tokens for per-entity action proposals ([`ingress-and-buckets.md`](../engine/spatial-arbiter/ingress-and-buckets.md)). |
 | `proposal_bucket_refill_per_tick` | `u16` | `2` | Per-tick token refill rate (120 tokens/s at 60Hz). |
+| `movement_action_token_cost` | `u16` | `1` | Token cost for continuous movement proposals (`EngineAction::Movement`). |
+| `discrete_action_token_cost` | `u16` | `3` | Token cost for discrete action proposals (`EngineAction::GameIntent`). |
 | `max_event_age_ticks` | `u64` | `60` | Replay horizon for [`EventIdempotencyLedger`](../engine/spatial-arbiter/idempotency-ledger.md) (1s at 60Hz). |
-| `idempotency_bucket_capacity` | `u32` | `4096` | Max `(impact_id, target_id)` keys per tick bucket; over-cap degrades fail-closed. |
+| `idempotency_bucket_capacity` | `u32` | `8192` | Max `(event_id, target_id)` keys per tick bucket; over-cap degrades fail-closed. |
 | `external_inbox_capacity` | `u32` | `4096` | Bounded Edge/AI proposal inbox capacity. |
 | `internal_inbox_capacity` | `u32` | `4096` | Bounded intra-mesh relay/handoff inbox capacity. |
 | `controller_inbox_capacity` | `u32` | `256` | Bounded Mesh Controller TCP command inbox capacity. |

@@ -15,14 +15,14 @@ The engine assigns a static `NpcTier` (never changed at runtime) to Arbiter-loca
 
 | ARPG Archetype | Execution / `NpcTier` | Purpose | Threat Model | Cleanup / Despawn | Interaction Eligibility |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`LaneCreep`** | Arbiter-local (`Tier1Local`, 2 Hz / `Tier2Tactical`, 10 Hz) | Deterministic lane pressure & objective pacing | Nearest hostile in lane corridor; objective fallback | Death timer or wave cleanup | Combat targeting only |
-| **`NeutralMonster`** | Arbiter-local (`Tier2Tactical`, 10 Hz) | PvE combat, area denial, reward loop | Aggro radius + recent damage/heal threat (`GAP(T3-05)`) | Corpse loot window, then cleanup | Combat; explicit content flags only |
-| **`BossEncounter`** | External AI Node (or `Tier3Commander`, 15 Hz coordinator) | Scripted multi-phase encounter | Phase targets + threat table tie-breakers (`GAP(T3-05)`) | Boss loot policy + `MonsterDied` | Phase-gated triggers/objectives |
-| **`SummonedCombat`** | Arbiter-local (`Tier2Tactical`, 10 Hz) | Temporary pet/minion utility | Owner-assist first, hostile proximity second | Owner loss, timeout, or phase end | No service interaction |
-| **`SocialServiceNPC`** | External AI Node / `Tier0Passive` (1 Hz anchor) | Vendor, quest giver, dialogue anchor | Non-combat by default | Persistent unless scripted off | Interactable in `Idle` / `ServiceOpen` |
-| **`AmbientFauna`** | Arbiter-local (`Tier0Passive`, 1 Hz) | Ambience & soft world cues | Avoid-threat bias; no proactive aggro | Streaming budget / biome policy | Non-interactable unless tagged |
-| **`ScriptedActor`** | AI Node or `Tier1Local` (2 Hz) | Cinematic / event-driven actor | Script-defined | Event script lifecycle | Interactable only in `Interactive` |
-| **Interactive Object** (`Chest`, `LootNode`, `Shrine`, `Objective`) | Static / `Tier0Passive` (1 Hz) | Lootable drop, shrine, trigger | None | Claimed / depleted / timer | `LootInteractable` or `ObjectiveInteractable` |
+| **`LaneCreep`** | Arbiter-local (`T1LaneCreep`, 10 Hz engaged / 5 Hz march) | Deterministic lane pressure & objective pacing | Nearest hostile in lane corridor; objective fallback | Death timer or wave cleanup | Combat targeting only |
+| **`NeutralMonster`** | Arbiter-local (`T0CombatCritical` engaged / `T1LaneCreep` idle) | PvE combat, area denial, reward loop | Aggro radius + recent damage/heal threat (`GAP(T3-05)`) | Corpse loot window, then cleanup | Combat; explicit content flags only |
+| **`BossEncounter`** | External AI Node (`T0CombatCritical`, 15 Hz replication) | Scripted multi-phase encounter | Phase targets + threat table tie-breakers (`GAP(T3-05)`) | Boss loot policy + `MonsterDied` | Phase-gated triggers/objectives |
+| **`SummonedCombat`** | Arbiter-local (`T0CombatCritical`, 15 Hz) | Temporary pet/minion utility | Owner-assist first, hostile proximity second | Owner loss, timeout, or phase end | No service interaction |
+| **`SocialServiceNPC`** | External AI Node / `T3SocialStatic` (1 Hz anchor) | Vendor, quest giver, dialogue anchor | Non-combat by default | Persistent unless scripted off | Interactable in `Idle` / `ServiceOpen` |
+| **`AmbientFauna`** | Arbiter-local (`T2Ambient`, 2 Hz) | Ambience & soft world cues | Avoid-threat bias; no proactive aggro | Streaming budget / biome policy | Non-interactable unless tagged |
+| **`ScriptedActor`** | AI Node or `T3SocialStatic` (1 Hz unless combat window) | Cinematic / event-driven actor | Script-defined | Event script lifecycle | Interactable only in `Interactive` |
+| **Interactive Object** (`Chest`, `LootNode`, `Shrine`, `Objective`) | Static / `T3SocialStatic` (1 Hz) | Lootable drop, shrine, trigger | None | Claimed / depleted / timer | `LootInteractable` or `ObjectiveInteractable` |
 
 ---
 

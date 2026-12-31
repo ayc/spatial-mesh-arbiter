@@ -4,7 +4,7 @@
   "generated_by": "tools/spec-oracle/oracle.py",
   "ghost_high_speed_threshold": 64424509440,
   "ghost_teleport_distance": 107374182400,
-  "ghost_anomaly_margin": 6442450944,
+  "ghost_anomaly_margin": 3221225472,
   "max_ghost_gap_ticks": 15,
   "source_classification_cases": [
     {
@@ -49,6 +49,8 @@
       "last_tick": 100,
       "new_x": 429496730,
       "new_y": 0,
+      "new_vx": 25769803776,
+      "new_vy": 0,
       "source_tick": 101,
       "movement_class": "Normal",
       "expected_result": "AcceptHealthy"
@@ -61,6 +63,8 @@
       "last_tick": 100,
       "new_x": 8589934592,
       "new_y": 0,
+      "new_vx": 51539607552,
+      "new_vy": 0,
       "source_tick": 110,
       "movement_class": "Normal",
       "expected_result": "AcceptHealthy"
@@ -71,11 +75,27 @@
       "last_vx": 25769803776,
       "last_vy": 0,
       "last_tick": 100,
-      "new_x": 42949672960,
+      "new_x": 5153960755,
       "new_y": 0,
+      "new_vx": 25769803776,
+      "new_vy": 0,
       "source_tick": 101,
       "movement_class": "Normal",
       "expected_result": "DegradeGhost"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 77309411328,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 6442450944,
+      "new_y": 0,
+      "new_vx": 77309411328,
+      "new_vy": 0,
+      "source_tick": 101,
+      "movement_class": "HighSpeed",
+      "expected_result": "AcceptHealthy"
     },
     {
       "last_x": 0,
@@ -85,6 +105,8 @@
       "last_tick": 100,
       "new_x": 214748364800,
       "new_y": 0,
+      "new_vx": 0,
+      "new_vy": 0,
       "source_tick": 101,
       "movement_class": "Teleport",
       "expected_result": "AcceptSnap"

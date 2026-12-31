@@ -24,13 +24,14 @@ During Step 8 of [`tick-loop.md`](tick-loop.md), the Arbiter iterates owned `Pro
 1. **Optional homing steering (`GAP(T3-01)`):** When `homing_target` is `Some(target_id)` and the target exists locally with `core.is_active == true` (or as a `Healthy` Ghost), compute the unit direction toward the target and orient `velocity` at the projectile's current speed magnitude.
    - `GAP(T3-01)`: Deterministic Q32.32 angular turn-rate clamping and placement of `max_turn_rate_rad_per_tick` remain open in [`spec/gaps/T3-01-projectile-turn-rate.md`](../../gaps/T3-01-projectile-turn-rate.md). Non-homing projectiles skip steering entirely.
 2. **Cross-boundary blend dilation:** Compute `step_dilation` using `compute_blend_dilation` from [`kinematic-dilation.md`](kinematic-dilation.md) §4 against the shared neighbor boundary and `live_config.dilation.cross_boundary_blend_width_meters` (default `"4.0"` m). When not inside a boundary blend band, `step_dilation == dilation_factor`.
-3. **Euler step:**
+3. **Euler step (`velocity` in meters/second, `TICK_HZ = 60`):**
 
 ```text
+const TICK_HZ_Q32: q32_32 = fx_from_i32(60)
 prev_pos = projectile.position
 projectile.position = Vec2F(
-    x = fx_add_sat(prev_pos.x, fx_mul_floor_sat(projectile.velocity.x, step_dilation)),
-    y = fx_add_sat(prev_pos.y, fx_mul_floor_sat(projectile.velocity.y, step_dilation)),
+    x = fx_add_sat(prev_pos.x, fx_div_trunc_sat(fx_mul_floor_sat(projectile.velocity.x, step_dilation), TICK_HZ_Q32)),
+    y = fx_add_sat(prev_pos.y, fx_div_trunc_sat(fx_mul_floor_sat(projectile.velocity.y, step_dilation), TICK_HZ_Q32)),
 )
 ```
 
@@ -50,15 +51,15 @@ After motion integration:
 For each armed projectile, collect candidate targets whose positions satisfy `CollisionGeometry` overlap ([`kinematics-collision.md`](kinematics-collision.md) §5) with `tolerance = live_config.ghost_anomaly_margin`:
 
 1. **Authoritative local targets:** Iterate owned entities in **strictly ascending `EntityId` order** (`DET-02`). Skip `entity_id == projectile.owner_id` and any entity with `core.is_active == false`.
-   - For each overlapping victim, invoke `on_projectile_hit(ctx, projectile.game_payload, victim.core, victim.game_ext, recorded_rng)` ([`../game-plugin/interface.md`](../game-plugin/interface.md)) and apply the returned `ActionOutcome` in ascending `EntityId` order.
-   - Decrement `pierce_remaining` using saturating subtraction (`if pierce_remaining > 0 { pierce_remaining -= 1 }`). If `pierce_remaining == 0` when a hit consumes the final pierce charge, mark the projectile for detonation/despawn and stop evaluating further victims for this projectile.
-2. **Ghost targets (cross-boundary):** Check overlapping Ghost entities (excluding `owner_id`). On hit, reserve the deterministic dedupe key `(impact_id, ghost_id)` in the [Event Idempotency Ledger](idempotency-ledger.md).
-   - On `Inserted`: emit a directed `OpaqueRelay` carrying `projectile.game_payload` to `ghost.source_arbiter_id` over `RudpChannel::ReliableUnordered` (`NET-03`), and decrement `pierce_remaining`.
+   - For each overlapping victim, increment `projectile.impact_sequence += 1`, invoke `on_projectile_hit(ctx, projectile, victim.core, victim.game_ext, recorded_rng)` ([`../game-plugin/interface.md`](../game-plugin/interface.md)), and apply the returned `ActionOutcome` in ascending `EntityId` order.
+   - Decrement `pierce_remaining` **after** registering the hit (`pierce_remaining = u16_sub_sat(pierce_remaining, 1)`). `pierce_remaining` counts **remaining hits allowed before despawn** (`pierce_remaining == 1` means single-hit: first hit decrements `1 -> 0` and immediately removes the projectile; `pierce_remaining == 0` is treated identically as single-hit and removes on first hit). Stop evaluating further victims once `pierce_remaining == 0`.
+2. **Ghost targets (cross-boundary):** Check overlapping Ghost entities (excluding `owner_id`). On hit, increment `projectile.impact_sequence += 1`, derive deterministic `impact_id` from `(projectile.projectile_id, projectile.impact_sequence, current_tick)`, and reserve `(impact_id, ghost.entity_id)` in the [Event Idempotency Ledger](idempotency-ledger.md).
+   - On `Inserted`: emit a directed `OpaqueRelay(target_arbiter_id = ghost.source_arbiter_id, event_id = impact_id, target_id = ghost.entity_id, impact_tick = current_tick, payload = projectile.game_payload)` over `RudpChannel::ReliableUnordered` (`NET-03`), decrement `pierce_remaining`, and stop if `pierce_remaining == 0`.
    - On `Duplicate`: suppress silently.
    - On `Overflow`: fail closed (do not relay; increment `overflow_drop_count`).
 3. **Detonation / removal triggers:** Remove the `ProjectileActor` from the active map when **any** of the following holds:
    - Static obstacle collision occurred.
-   - Collision exhaustion: `pierce_remaining == 0` after registering at least one hit (for non-piercing projectiles, initialized with `pierce_remaining == 1` or `0` terminating on first hit).
+   - Collision exhaustion: a hit was registered and `pierce_remaining == 0` after decrement.
    - `fuse_remaining_ticks == 0` on a fuse-detonating actor whose timer fired this tick.
    - `ttl_ticks == 0`.
 
@@ -99,9 +100,10 @@ function tick_zone(zone, entities_asc, current_tick):
             victims.push(entity_id)
 
     for victim_id in victims:   // Already ascending EntityId
-        apply_outcome(on_projectile_hit(ctx, zone.game_payload, entities[victim_id].core, entities[victim_id].game_ext, recorded_rng))
+        apply_outcome(on_projectile_hit(ctx, zone_as_projectile_view(zone), entities[victim_id].core, entities[victim_id].game_ext, recorded_rng))
 
-    zone.ticks_until_next_pulse = zone.pulse_interval_ticks
+    // Reset to (pulse_interval_ticks - 1) so a zone with interval P fires every exact P ticks (not P + 1).
+    zone.ticks_until_next_pulse = if zone.pulse_interval_ticks > 0: zone.pulse_interval_ticks - 1 else: 0
     if zone.remaining_duration_ticks == 0:
         return RemoveZone
     return KeepZone

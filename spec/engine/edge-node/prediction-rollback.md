@@ -23,7 +23,7 @@ To support smooth local movement without waiting one datacenter + internet round
 1. **Bounded Input Buffer (`MEM-01`):** For each active session, the predictor retains a bounded FIFO ring of sent `ClientMovementInput` records tagged with `(client_seq: u32, client_tick: u64, predicted_pos: Vec2F, predicted_vel: Vec2F)`. Buffer capacity MUST be capped (e.g., `128` frames / ~2.1s); oldest entries are evicted once full.
 2. **Sequence Tracking:** Every `ClientMovementInput` increments `client_seq` strictly monotonically.
 3. **Authoritative Ack & Pruning:** When `EdgeEnvelope::WorldSnapshot` arrives at `server_tick` containing the local player's `EntityDeltaSnapshot`:
-   - The predictor identifies the latest input sequence `acked_seq` incorporated by that snapshot (correlated via `server_tick` / `EdgeAck.client_seq`).
+   - The predictor reads `acked_seq = delta.last_acked_client_seq` (copied from the Arbiter's `DownstreamPayload::EntityDelta.last_acked_client_seq`).
    - All buffered inputs with `client_seq <= acked_seq` are retired.
 4. **Quantization Alignment:** Because `EntityDeltaSnapshot` carries `NetVec2` (`NetCoord = i32`), the Edge Proxy Actor receives full Q32.32 `EntityCore` directly in `DownstreamPayload::EntityDelta` (`../../schemas/engine/envelopes.yaml`) and performs authoritative reconciliation at full Q32.32 precision before quantizing `WorldSnapshot` for the client.
 

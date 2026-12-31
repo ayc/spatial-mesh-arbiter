@@ -71,19 +71,20 @@ The legacy contract decision `T2-02` (base offensive stats mutability) is **sett
 
 - **Base stats are immutable during Arbiter simulation.** The Arbiter MUST NOT mutate stored `ArpgEntityExt.offensive` or `ArpgEntityExt.defensive` in response to buffs, debuffs, procs, or combat math.
 - **Wholesale swap only from Meta.** Meta stat pushes atomically replace the base `OffensiveStats` / `DefensiveStats` records inside `ArpgEntityExt` (a wholesale replacement, never a field mutation merged with buff deltas).
-- **Buffs always layer non-destructively.** Temporary buffs and debuffs are stored solely as `ActiveStatusEffect` entries (`max_len: 64`) on `ArpgEntityExt`. When Meta swaps base gear mid-buff, active modifiers automatically layer over the new base on the next evaluation with zero stale-state bugs, and buff expiry requires only removing the `ActiveStatusEffect`.
+- **Buffs always layer non-destructively.** Temporary buffs and debuffs are stored solely as `ActiveStatusEffect` entries (`max_len: 12`) on `ArpgEntityExt` (strictly sized so full `ArpgEntityExt` + 2-byte `game_schema_version` fits within the engine's `4096`-byte `EntityRecord.game_ext` cap). When Meta swaps base gear mid-buff via `MeshInternalEvent::UpdateEntityStats`, active modifiers automatically layer over the new base on the next evaluation with zero stale-state bugs, and buff expiry requires only removing the `ActiveStatusEffect`.
+- **Compact observer projection (`ArpgEntityDelta`):** `filter_ext_for_observer` projects `ArpgEntityExt` into [`ArpgEntityDelta`](../../../schemas/templates/arpg/stats.yaml) (`<= 128` bytes, strictly within `EntityDeltaSnapshot.game_ext_delta`'s `2048`-byte cap).
 
 ### 3.1 `OffensiveStats` & `DefensiveStats`
 
-- [`OffensiveStats`](../../../schemas/templates/arpg/stats.yaml) holds multipliers (`global_damage_multiplier`, `physical_damage_multiplier`, `spell_damage_multiplier`, `elemental_damage_multiplier`), crit/penetration fields, speed/CDR, leech (`lifesteal_pct`, `spell_vamp_pct`), `status_effect_duration`, `aoe_radius_multiplier`, `projectile_speed_multiplier`, `proc_chance_multiplier`, `debuff_bonus_damage`, `ambush_damage_multiplier`, `counter_attack_chance`, the 16-slot `conversion_table` indexed by `DamageType` discriminant, and `conditionals` (`max_len: 16`). It is read during Phase 1 Pre-Roll and snapshotted into `CombatContext`.
-- [`DefensiveStats`](../../../schemas/templates/arpg/stats.yaml) holds the 16-slot `resistances` array indexed by `DamageType`, `evasion_rating`, `block_chance`, `block_effectiveness` (default `"0.5"`), `thorns_damage` (`i64`), `damage_reduction_pct`, `healing_received_multiplier`, `status_effect_resistance`, `curse_resistance`, and `poise`. It is read during Phase 2 Mitigation Resolution.
-- `ArpgEntityExt` also carries authoritative vitals (`hp`, `max_hp`, `resource`, `max_resource`), `level`, `faction_id`, lifecycle flags (`is_dead`, `is_invulnerable`, `resurrect_window_ticks`, `logout_fuse_ticks`), and `cooldowns` (`ordered_map<u32, u64>`, mapping `ability_id` to absolute expiration tick).
+- [`OffensiveStats`](../../../schemas/templates/arpg/stats.yaml) holds multipliers (`global_damage_multiplier`, `physical_damage_multiplier`, `spell_damage_multiplier`, `elemental_damage_multiplier`), crit/penetration fields, speed/CDR, leech (`lifesteal_pct`, `spell_vamp_pct`), `status_effect_duration`, `aoe_radius_multiplier`, `projectile_speed_multiplier`, `proc_chance_multiplier`, `debuff_bonus_damage`, `ambush_damage_multiplier`, `counter_attack_chance`, the 16-slot `conversion_table` indexed by `DamageType` discriminant `0..=15` (`TrueDamage = 99` and `Healing = 100` bypass conversion and MUST NOT index this array), and `conditionals` (`max_len: 8`). It is read during Phase 1 Pre-Roll and snapshotted into `CombatContext`.
+- [`DefensiveStats`](../../../schemas/templates/arpg/stats.yaml) holds the 16-slot `resistances` array indexed by `DamageType` discriminant `0..=15` (`TrueDamage = 99` and `Healing = 100` bypass resistance lookup and MUST NOT index this array), `evasion_rating`, `block_chance`, `block_effectiveness` (default `"0.5"`), `thorns_damage` (`i64`), `damage_reduction_pct`, `healing_received_multiplier`, `status_effect_resistance`, `curse_resistance`, and `poise`. It is read during Phase 2 Mitigation Resolution.
+- `ArpgEntityExt` also carries authoritative vitals (`hp`, `max_hp`, `resource`, `max_resource`), `level`, `faction_id`, lifecycle flags (`is_dead`, `is_invulnerable`, `resurrect_window_ticks`, `logout_fuse_ticks`), and `cooldowns` (`ordered_map<u32, u64>`, `max_len: 32`, mapping `ability_id` to absolute expiration tick).
 
 ---
 
 ## 4. `StatModifier` Evaluation Order
 
-When computing effective offensive stats (Phase 1 Pre-Roll), effective defensive stats (Phase 2 Resolution), or effective core vitals/physics, the Arbiter clones the immutable base and applies all `StatModifier` entries (`max_len: 16` per effect) from `active_effects` in ascending `(effect_id, caster_id)` or deterministic list order using [`StatModifierOp`](../../../schemas/templates/arpg/stats.yaml):
+When computing effective offensive stats (Phase 1 Pre-Roll), effective defensive stats (Phase 2 Resolution), or effective core vitals/physics, the Arbiter clones the immutable base and applies all `StatModifier` entries (`max_len: 4` per effect) from `active_effects` in ascending `(effect_id, caster_id)` or deterministic list order using [`StatModifierOp`](../../../schemas/templates/arpg/stats.yaml):
 
 | Pass | `StatModifierOp` | Tag | Rule (`ADR-0001` fixed-point ops) |
 | ---: | :--- | ---: | :--- |
@@ -100,7 +101,7 @@ Legacy `FlatOffense`/`FlatDefense` and `MultOffense`/`MultDefense` map directly 
 
 ## 5. `ActiveStatusEffect` Ticking Semantics
 
-Each entry in `ArpgEntityExt.active_effects` carries `effect_id`, `kind` (`StatusEffectKind`: `Buff`, `Debuff`, `DamageOverTime`, `HealOverTime`, `CrowdControl`, `Stun`, `Slow`, `Stealth`, `Aura`, `Curse`, `Trigger`), `caster_id`, `remaining_ticks`, `next_pulse_tick`, `data_epoch`, `stacks`, `modifiers`, and optional opaque `pulse_payload` (`max_len: 512`, encoding a pre-rolled `CombatContext`).
+Each entry in `ArpgEntityExt.active_effects` carries `effect_id`, `kind` (`StatusEffectKind`: `Buff`, `Debuff`, `DamageOverTime`, `HealOverTime`, `CrowdControl`, `Stun`, `Slow`, `Stealth`, `Aura`, `Curse`, `Trigger`), `caster_id`, `remaining_ticks`, `next_pulse_tick`, `data_epoch`, `stacks`, `modifiers`, and optional opaque `pulse_payload` (`max_len: 64`, encoding compact pre-rolled pulse power/damage parameters).
 
 During the Arbiter status phase (before draining `internal_inbox` and `external_inbox`, per [`tick-loop.md`](../../../engine/spatial-arbiter/tick-loop.md)):
 

@@ -2,71 +2,53 @@
   "schema_version": 1,
   "profile": "arbiter",
   "generated_by": "tools/spec-oracle/oracle.py",
-  "capacity": 4,
-  "refill_per_tick": 1,
+  "capacity": 6,
+  "refill_per_tick": 2,
+  "movement_action_token_cost": 1,
+  "discrete_action_token_cost": 3,
+  "initial_tick": 1,
   "steps": [
     {
       "tick": 1,
-      "refill_before_consume": false,
-      "cost": 1,
+      "cost": 3,
       "expected_accepted": true,
       "expected_remaining_tokens": 3
     },
     {
       "tick": 1,
-      "refill_before_consume": false,
-      "cost": 1,
-      "expected_accepted": true,
-      "expected_remaining_tokens": 2
-    },
-    {
-      "tick": 1,
-      "refill_before_consume": false,
-      "cost": 1,
-      "expected_accepted": true,
-      "expected_remaining_tokens": 1
-    },
-    {
-      "tick": 1,
-      "refill_before_consume": false,
-      "cost": 1,
+      "cost": 3,
       "expected_accepted": true,
       "expected_remaining_tokens": 0
     },
     {
       "tick": 1,
-      "refill_before_consume": false,
       "cost": 1,
       "expected_accepted": false,
       "expected_remaining_tokens": 0
     },
     {
       "tick": 2,
-      "refill_before_consume": true,
       "cost": 1,
       "expected_accepted": true,
-      "expected_remaining_tokens": 0
+      "expected_remaining_tokens": 1
     },
     {
-      "tick": 3,
-      "refill_before_consume": true,
-      "cost": 2,
+      "tick": 2,
+      "cost": 3,
       "expected_accepted": false,
       "expected_remaining_tokens": 1
     },
     {
-      "tick": 4,
-      "refill_before_consume": true,
-      "cost": 2,
+      "tick": 3,
+      "cost": 3,
       "expected_accepted": true,
       "expected_remaining_tokens": 0
     },
     {
       "tick": 10,
-      "refill_before_consume": true,
-      "cost": 0,
+      "cost": 1,
       "expected_accepted": true,
-      "expected_remaining_tokens": 1
+      "expected_remaining_tokens": 5
     }
   ]
 }

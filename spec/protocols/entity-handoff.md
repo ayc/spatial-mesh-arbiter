@@ -29,7 +29,7 @@ Two normal runtime events trigger `EntityHandoffMessage`:
 | `target_arbiter_id` | `u32` | Destination Arbiter selected by depth, then lowest `arbiter_id`. |
 | `handoff_tick` | `u64` | Scheduled `commit_tick` / cutover tick for atomic ownership flip. |
 | `data_epoch` | `u32` | Active immutable asset epoch of `record.game_ext`. |
-| `recent_ledger_keys` | `vec<LedgerEntrySnapshot>` (`max_len: 64`) | Recent `(event_id, accepted_tick)` idempotency keys protecting this entity against cross-seam double application (`../engine/spatial-arbiter/idempotency-ledger.md`). |
+| `recent_ledger_keys` | `vec<EntityLedgerKey>` (`max_len: 64`) | Recent `(event_id, target_id, impact_tick)` idempotency keys protecting this entity against cross-seam double application (`../engine/spatial-arbiter/idempotency-ledger.md`). |
 
 ---
 
@@ -51,7 +51,7 @@ All messages travel over authenticated intra-mesh RUDP (`RudpChannel::ReliableUn
 At the atomic `Commit` transition on the **receiving Arbiter**:
 
 1. **Ghost → Authoritative Promotion (`DET-02`):** If the receiver holds a Ghost projection (`GhostState2D`) for `entity_id`, it MUST remove the Ghost and insert `EntityRecord` into its ascending authoritative entity map in the **exact same tick**—never exposing both simultaneously (`../engine/spatial-arbiter/ghosts.md`).
-2. **Idempotency Key Import (`MEM-02`):** Receiver imports `snapshot.recent_ledger_keys` in ascending order into its `EventIdempotencyLedger` buckets (`accepted_tick % MAX_EVENT_AGE_TICKS`), setting `saturated_fail_closed = true` if any bucket overflows.
+2. **Idempotency Key Import (`MEM-02`):** Receiver imports `snapshot.recent_ledger_keys` in ascending order into its `EventIdempotencyLedger` buckets (`impact_tick % MAX_EVENT_AGE_TICKS`), setting `saturated_fail_closed = true` if any bucket overflows.
 3. **Commander Binding Cleanup:** Any Arbiter-local `CommanderBinding` or `CreepDirective` targeting a transferred entity is cleared on the sender; commander overrides do not migrate across Arbiters (`../engine/ai-node/commander.md`).
 
 On the **sending Arbiter**:

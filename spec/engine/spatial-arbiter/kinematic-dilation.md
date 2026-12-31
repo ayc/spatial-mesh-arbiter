@@ -157,8 +157,8 @@ Each Arbiter publishes its recomputed `dilation_factor` to three destinations:
 
 | Destination | Message / Field | Purpose |
 | :--- | :--- | :--- |
-| **Mesh Controller** | `ArbiterHeartbeat.current_dilation` | Topology split/merge decisions and telemetry. |
-| **Edge Nodes** | `TopologyUpdate.my_dilation` | Client prediction throttle, timing alignment, and UI pressure gauge. |
+| **Mesh Controller** | `ArbiterHeartbeat.dilation_factor` | Topology split/merge decisions and telemetry. |
+| **Edge Nodes** | `DownstreamPayload::DilationTelemetry` / `DownstreamPayload::TopologyUpdate` (`dilation_factor`) | Client prediction throttle, timing alignment, and UI pressure gauge. |
 | **Neighboring Arbiters** | `NeighborRegion.dilation_factor` | Shared input to `compute_blend_dilation` across seams. |
 
 This closes a self-correcting loop: higher density lowers `dilation_factor`, Edge Nodes throttle predicted movement and discrete action cadence, incoming proposal rates and collision frequencies decline proportionally, and players observing the dilation indicator disperse—allowing entity density to fall and `dilation_factor` to return smoothly to `1.0`.

@@ -20,20 +20,21 @@ Until `cutover_tick`, both Arbiters remain live over their respective pre-merge 
 ### Phase 1: Controller Initiation (`BeginMerge`)
 1. Mesh Controller sends `ControllerCommand::BeginMerge { merge_id, absorbing_arbiter_id, absorbing_tcp_endpoint, merged_bounds }` to the retiring Arbiter (and notifies `absorbing_arbiter_id` of the incoming merge).
 
-### Phase 2: `MergeSnapshot` (`MergeHandoffMessage::Prepare`)
-1. Retiring Arbiter serializes `MergeSnapshot` at `snapshot_tick` in strictly ascending key order (`DET-02`):
+### Phase 2: `MergeSnapshot` (`MergeHandoffMessage::Prepare` / `SnapshotChunk`)
+1. Retiring Arbiter serializes `MergeSnapshot` at `snapshot_tick` (stamped with `topology_epoch` and `data_epoch`) in strictly ascending key order (`DET-02`):
    - `entities: vec<EntityRecord>` (`max_len: 4096`)
    - `projectiles: vec<ProjectileActor>` (`max_len: 4096`)
    - `zones: vec<ZoneActor>` (`max_len: 512`)
+   - `pending_global_events: vec<GlobalEventEnvelope>` (`max_len: 64`)
    - `ledger_buckets: vec<LedgerBucketSnapshot>` (`max_len: 64`) with absolute `tick_bucket: u64`, sorted `entries`, and `saturated_fail_closed: bool`.
-2. Retiring Arbiter sends `MergeHandoffMessage::Prepare { snapshot: MergeSnapshot }` to `absorbing_arbiter_id`.
+2. Retiring Arbiter sends `MergeHandoffMessage::Prepare { snapshot: MergeSnapshot }` over `absorbing_tcp_endpoint` (or fragments the canonical binary snapshot into UDP-safe `MergeHandoffMessage::SnapshotChunk` frames with `chunk_bytes` `max_len: 32768` over RUDP).
 
 ### Phase 3: Continuous WAL Catch-Up (`MergeWalDelta`)
-1. For each tick `T > snapshot_tick` prior to cutover, retiring Arbiter streams `MergeHandoffMessage::WalDelta(MergeWalDelta)` (`{ merge_id, tick: T, entity_updates, removed_entities, ledger_entries }`).
+1. For each tick `T > snapshot_tick` prior to cutover, retiring Arbiter streams `MergeHandoffMessage::WalDelta(MergeWalDelta)` (`{ merge_id, topology_epoch, tick: T, entity_updates, removed_entities, ledger_entries }`).
 2. Absorbing Arbiter stages and replays WAL deltas in ascending `tick` order (`DET-03`) until caught up, then emits `MergeHandoffMessage::Ack { merge_id, last_applied_tick }`.
 
 ### Phase 4: Atomic `Commit` at `cutover_tick`
-Upon receiving `Ack`, the Mesh Controller schedules `cutover_tick`, advances `topology_epoch`, emits `MergeHandoffMessage::Commit { merge_id, cutover_tick }`, and broadcasts `ControllerCommand::UpdateNeighbors` to adjacent cells.
+Upon receiving `Ack`, the Mesh Controller schedules `cutover_tick`, advances `topology_epoch`, emits `ControllerCommand::CommitMerge`, `MergeHandoffMessage::Commit { merge_id, topology_epoch, cutover_tick }`, and broadcasts `ControllerCommand::UpdateNeighbors` to adjacent cells.
 
 At `current_tick == cutover_tick`:
 
@@ -45,13 +46,13 @@ At `current_tick == cutover_tick`:
    - Map to local slot `idx = bucket.tick_bucket % MAX_EVENT_AGE_TICKS` (immune to array phase drift).
    - Insert each key in ascending order (`DET-02`): check duplicate **before** capacity (`Duplicate` never trips overflow).
    - **Fail-Closed Overflow Latch:** If inserting an unseen key exceeds `idempotency_bucket_capacity`, OR if `bucket.saturated_fail_closed == true`, the absorbing Arbiter MUST latch **`saturated_fail_closed = true`** on its target bucket and increment `merge_overflow_drop_count`. Any late RUDP replay of a dropped key within `MAX_EVENT_AGE_TICKS` fails closed (`Overflow`).
-5. **Retiring Arbiter Redirect & Drain:** Retiring Arbiter broadcasts a final downstream topology redirect naming `absorbing_arbiter_id` to all connected Edge Proxy Actors (`../engine/edge-node/proxy-actor.md`), then enters forwarding-only drain for `MAX_EVENT_AGE_TICKS`.
+5. **Retiring Arbiter Redirect & Drain:** Retiring Arbiter broadcasts a final `DownstreamPayload::TopologyUpdate` (`redirect_arbiter_id = absorbing_arbiter_id`, `topology_epoch`) to all connected Edge Proxy Actors (`../engine/edge-node/proxy-actor.md`), then enters forwarding-only drain for `MAX_EVENT_AGE_TICKS`.
 
 ---
 
 ## 3. Drain, `Abort` Rollback & Warm-Pool Recycle
 
-1. **Drain & Recycle:** For `MAX_EVENT_AGE_TICKS` after `cutover_tick`, retiring Arbiter forwards late `ActionProposal` / `MeshInternalEvent` packets to `absorbing_arbiter_id` and serves routing deltas to lagging Edge Nodes. Once both inboxes drain past the window, Controller issues `ControllerCommand::DrainAndShutdown` and returns the retiring Arbiter to the warm pool (`../engine/mesh-controller/warm-pool.md`).
+1. **Drain & Recycle:** For `MAX_EVENT_AGE_TICKS` after `cutover_tick`, retiring Arbiter forwards late `ActionProposal` / `MeshInternalEvent` packets to `absorbing_arbiter_id` and serves routing deltas to lagging Edge Nodes. Once both inboxes drain past the window, Controller issues `ControllerCommand::FinalizeMerge` followed by `ControllerCommand::DrainAndShutdown` and returns the retiring Arbiter to the warm pool (`../engine/mesh-controller/warm-pool.md`).
 2. **`Abort` Rollback:** If `Prepare`/`WalDelta` times out, `EntityId` collision occurs, or `retiring_arbiter_id` fails before `cutover_tick`, `MergeHandoffMessage::Abort { merge_id, reason }` discards all staged state on `absorbing_arbiter_id`; both cells retain pre-merge bounds (or crash recovery handles a dead retiring cell via `arbiter-crash.md`).
 
 ---

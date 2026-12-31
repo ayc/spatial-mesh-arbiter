@@ -11,9 +11,9 @@
 
 Every NPC archetype is assigned a static `NpcTier` (`../../schemas/engine/entity_core.yaml`) at design time (`../spatial-arbiter/npc-runtime.md`):
 
-- `Tier0Passive` (`0`), `Tier1Local` (`1`), `Tier2Tactical` (`2`) execute strictly inside the Arbiter's 60Hz `tick()` loop via sub-rate scheduling and `tick_local_npc`.
-- `Tier3Commander` (`3`) is driven externally by an AI Engine through an AI Node Runtime (`protocol.md`).
-- **No Runtime Promotion/Demotion:** Arbiters MUST NEVER promote a `Tier0–Tier2` NPC into an AI Node session or demote a `Tier3Commander` into a permanent local archetype at runtime (except temporary passive/local fallback during AI Node disconnect).
+- Arbiter-local entities across `T0CombatCritical` (`0`), `T1LaneCreep` (`1`), `T2Ambient` (`2`), and `T3SocialStatic` (`3`) execute strictly inside the Arbiter's 60Hz `tick()` loop via sub-rate scheduling and `tick_local_npc`.
+- Designated AI-Node-driven commanders (typically `T0CombatCritical` bosses or `T3SocialStatic` conversational services) are driven externally by an AI Engine through an AI Node Runtime (`protocol.md`).
+- **No Runtime Promotion/Demotion:** Arbiters MUST NEVER promote an Arbiter-local NPC into an AI Node session or demote an AI-Node-driven commander into a permanent local archetype at runtime (except temporary passive/local fallback during AI Node disconnect).
 
 ---
 
@@ -25,7 +25,7 @@ Each AI Node Runtime registers in the Meta Session Manager (`../meta-platform/se
 
 - `ai_node_id: u32` — Unique node identifier in the Edge/AI node namespace.
 - `grpc_endpoint: string` (`max_len: 256`) — Internal mTLS gRPC endpoint.
-- `max_commanders: u32` — Bounded concurrent `Tier3Commander` capacity (`MEM-01`).
+- `max_commanders: u32` — Bounded concurrent external commander capacity (`MEM-01`).
 
 AI Node Runtimes maintain the same 2s heartbeat / 6s TTL liveness contract as Edge Nodes.
 
@@ -45,7 +45,7 @@ If a subordinate entity crosses out of `arbiter_id` via `EntityHandoffMessage`, 
 
 ## 3. T3 Macro Cadence & Directive Issuance
 
-`Tier3Commander` AI Engines operate on a relaxed macro decision cadence (typically `50–100 ms` or slower, decoupled from the 60Hz tick) by issuing `SubordinateDirective` messages over `StreamTacticalState`:
+External commander AI Engines operate on a relaxed macro decision cadence (typically `50–100 ms` or slower, decoupled from the 60Hz tick) by issuing `SubordinateDirective` messages over `StreamTacticalState`:
 
 1. The AI Node Runtime validates the stream session (`commander_entity_id` bound to this `ai_node_id`) and translates `SubordinateDirective` into an `AiDirective` / `CreepDirective` (`../../schemas/engine/entity_core.yaml`):
    - `directive_id: uuid` — Unique idempotency/correlation key.
@@ -70,4 +70,4 @@ When the Spatial Arbiter evaluates a commander directive inside `tick()`, it MUS
    - The target's `position` MUST lie within `binding.region` (and any game-enforced range check).
 5. **Directive Application & Explicit `ttl_ticks`:** Validated targets receive `CreepDirective` with `expires_at_tick = current_tick + ttl_ticks`. While `current_tick < expires_at_tick`, `tick_local_npc` receives the active `AiDirective` payload; once `current_tick >= expires_at_tick`, the override expires deterministically and the subordinate reverts to default local FSM behavior.
 6. **Commander Death / Unbind Cleanup:** When `commander_id` transitions to `is_active == false`, despawns, or unbinds, the Arbiter MUST immediately clear `CommanderBinding` and all subordinate overrides referencing `commander_id` on the same tick.
-7. **AI Node Crash Grace Window:** If the commander's AI Node disconnects or crashes (`protocol.md` §5), subordinate entities keep their current valid `AiDirective` until `expires_at_tick` (`ttl_ticks` elapses), then revert cleanly to local `Tier1Local` behavior.
+7. **AI Node Crash Grace Window:** If the commander's AI Node disconnects or crashes (`protocol.md` §5), subordinate entities keep their current valid `AiDirective` until `expires_at_tick` (`ttl_ticks` elapses), then revert cleanly to local `T1LaneCreep` behavior.

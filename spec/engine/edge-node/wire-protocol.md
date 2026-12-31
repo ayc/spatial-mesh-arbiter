@@ -3,7 +3,7 @@
 - **Status:** Normative (Phase 2)
 - **Authority:** [`ADR-0003`](../../decisions/0003-engine-game-boundary.md), [`ADR-0004`](../../decisions/0004-canonical-binary-wire-encoding.md), [`ADR-0006`](../../decisions/0006-transport-and-spec-versioning.md)
 - **Invariants:** `DET-01`, `MEM-01`, `MEM-02`, `NET-04`, `BOUND-01`, `BOUND-02`
-- **Referenced Schemas:** [`engine.client_wire`](../../schemas/engine/client_wire.yaml), [`LedgerLimits`](../../schemas/engine/primitives.yaml)
+- **Referenced Schemas:** [`engine.client_wire`](../../schemas/engine/client_wire.yaml), [`WireMessageType`](../../schemas/engine/envelopes.yaml), [`LedgerLimits`](../../schemas/engine/primitives.yaml)
 
 ---
 
@@ -13,7 +13,7 @@ Client and Edge Node communicate over a **single binary WebSocket** connection c
 
 1. **Binary Frames Only:** Every WebSocket message MUST be a binary frame using canonical LE encoding (`ADR-0004`). Text frames MUST be rejected with `EdgeReject` (`RejectReason::MalformedFrame`).
 2. **Hard Frame Size Cap (`MEM-01`):** Decompressed payload length MUST NOT exceed `LedgerLimits.MAX_CLIENT_WS_FRAME_BYTES` (`65536` bytes / 64 KiB). Oversized frames MUST fail closed with `RejectReason::PayloadTooLarge`.
-3. **Outer Frame Header:** Every message MUST begin with `[wire_version: u16 LE][msg_type: u16 LE][payload_len: u32 LE][payload_bytes]` where `payload_len == len(payload_bytes)`.
+3. **Outer Frame Header:** Every message MUST begin with `[wire_version: u16 LE][msg_type: u16 LE][payload_len: u32 LE][payload_bytes]` where `msg_type` is a canonical value from `WireMessageType` (`../../schemas/engine/envelopes.yaml`) and `payload_len == len(payload_bytes)`.
 4. **Liveness:** Edge sends WebSocket transport `ping` every `5000 ms`; client treats `15000 ms` with no `pong` or frame activity as connection loss and reconnects with jittered exponential backoff (`0.5–1.5s` initial, `10s` cap).
 5. **Version Gate (`NET-04`):** `wire_version` MUST match `spec/VERSION` `wire_protocol_version`. Unsupported versions MUST be rejected deterministically with `RejectReason::UnsupportedVersion` (or `AuthStatus::UnsupportedProtocol` during `ClientHello`).
 
@@ -54,8 +54,8 @@ Unknown IDs in `"0x0000"–"0x00FF"` or rejected game IDs MUST fail deterministi
 
 ### 4.1 `ClientMovementInput` → `EngineMovementProposal`
 
-1. On `intent_id == "0x0001"`, the client sends `ClientMovementInput { client_seq, move_dir_x: i32, move_dir_y: i32 }` representing normalized directional intent (no authoritative position or speed claims).
-2. The Edge Proxy Actor normalizes and converts direction components into `q32_32` (`ADR-0001`), stamps its authoritative `entity_id` and `client_tick`, and constructs `EngineMovementProposal` (`EngineAction::Movement`).
+1. On `intent_id == "0x0001"`, the client sends `ClientMovementInput { client_seq: u32, move_dir_x: q32_32, move_dir_y: q32_32, aim_x: q32_32, aim_y: q32_32, flags: u32 }` representing normalized directional intent and client aim/flags (zero-trust: no authoritative position or speed claims).
+2. The Edge Proxy Actor validates/normalizes direction and aim components into Q32.32 (`ADR-0001`), runs Stage-1 speculative prediction against the cached entity state, stamps its authoritative `entity_id` and `client_tick`, and constructs `EngineMovementProposal { entity_id, client_seq, client_tick, position, velocity, facing, aim_x, aim_y, flags }` (`EngineAction::Movement`).
 3. Edge MAY coalesce consecutive movement frames per session to latest-`client_seq` under load without emitting `EdgeReject`.
 
 ### 4.2 `engine.logout` (`"0x0002"`)

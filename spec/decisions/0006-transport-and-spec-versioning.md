@@ -34,16 +34,16 @@ Every UDP datagram on **Edge ↔ Arbiter** and **Arbiter ↔ Arbiter** links MUS
 | `2` | `channel` | `u8` | 1 | `0` = `Unreliable` (Ghosts, movement); `1` = `ReliableUnordered` (proposals, impacts, handoffs). Other values rejected. |
 | `3` | `auth_epoch` | `u32` LE | 4 | Key-rotation epoch; stale epochs MUST be rejected. |
 | `7` | `sender_id` | `u32` LE | 4 | Authenticated sender node identifier. |
-| `11` | `seq` | `u64` LE | 8 | Monotonic per-sender packet sequence / nonce. |
-| `19` | `ack_seq` | `u64` LE | 8 | Highest received sequence number from peer. |
-| `27` | `ack_bits` | `u32` LE | 4 | Bitmask acknowledging the 32 sequences preceding `ack_seq`. |
+| `11` | `seq` | `u64` LE | 8 | Monotonic **per-`(sender_id, channel)`** packet sequence / nonce (independent sequence spaces for channel `0` and channel `1`, starting at `1`). |
+| `19` | `ack_seq` | `u64` LE | 8 | Highest received **`ReliableUnordered` (`channel = 1`)** sequence number from peer (`0` if none received yet). |
+| `27` | `ack_bits` | `u32` LE | 4 | Bitmask acknowledging the 32 **`ReliableUnordered` (`channel = 1`)** sequences preceding `ack_seq` (`bit i` = `ack_seq - 1 - i`). |
 | `31` | `hmac_tag` | `[u8; 32]` | 32 | HMAC-SHA256 authentication tag. |
 
 Followed immediately at offset `63` by `payload_bytes` (canonical envelope per `ADR-0004`).
 
 - **MAC Coverage:** `hmac_tag` MUST be computed as `HMAC-SHA256(key[auth_epoch], header[0..31] || payload_bytes)` — i.e., the exact canonical header bytes **excluding `hmac_tag`** concatenated with `payload_bytes`.
-- **Verification Gate:** Receivers MUST verify `wire_version`, `auth_epoch`, constant-time `hmac_tag`, and per-sender replay/sequence rules **before** passing the payload to any inbound queue or reliable-channel retransmission buffer.
-- **Channel Semantics:** `Unreliable` (0) performs no retransmission and tolerates loss/reordering. `ReliableUnordered` (1) retransmits unacknowledged packets using `ack_seq`/`ack_bits` and deduplicates by `seq` without enforcing head-of-line ordering.
+- **Verification Gate:** Receivers MUST verify `wire_version`, `auth_epoch`, constant-time `hmac_tag`, and per-`(sender_id, channel)` replay/sequence rules **before** passing the payload to any inbound queue or reliable-channel retransmission buffer.
+- **Channel Semantics:** `Unreliable` (`0`) uses its own monotonic sequence space (drop stale/replayed sequences, zero retransmission) and NEVER advances or evicts `ReliableUnordered` acknowledgements. `ReliableUnordered` (`1`) uses its own independent monotonic sequence space, retransmits unacknowledged reliable packets using `ack_seq`/`ack_bits` (which may be piggybacked on outgoing packets of either channel), and deduplicates by `(sender_id, reliable_seq)` without enforcing head-of-line ordering. Because `Unreliable` ghost bursts never consume `ReliableUnordered` sequence numbers, high ghost volume cannot starve reliable handoff or relay acknowledgements.
 
 ### 2.3 Spec & Protocol Versioning
 

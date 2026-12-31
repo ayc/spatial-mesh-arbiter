@@ -27,21 +27,28 @@ types:
 
   ClientMovementInput:
     kind: record
-    doc: "Zero-trust Client-to-Edge movement intent (Stage 1 of ADR-0003)."
+    doc: "Zero-trust Client-to-Edge movement intent (Stage 1 of ADR-0003 §5)."
     fields:
       - { name: client_seq, type: u32 }
-      - { name: move_dir_x, type: i32 }
-      - { name: move_dir_y, type: i32 }
+      - { name: move_dir_x, type: q32_32 }
+      - { name: move_dir_y, type: q32_32 }
+      - { name: aim_x, type: q32_32 }
+      - { name: aim_y, type: q32_32 }
+      - { name: flags, type: u32 }
 
   EngineMovementProposal:
     kind: record
-    doc: "Edge-validated movement proposal forwarded to Arbiter (Stage 2 of ADR-0003)."
+    doc: "Edge-predicted movement proposal forwarded to Arbiter (Stage 2 of ADR-0003 §5; position in meters, velocity in meters/sec, facing in radians)."
     fields:
       - { name: entity_id, type: EntityId }
-      - { name: move_dir_x, type: q32_32 }
-      - { name: move_dir_y, type: q32_32 }
       - { name: client_seq, type: u32 }
       - { name: client_tick, type: u64 }
+      - { name: position, type: Vec2F }
+      - { name: velocity, type: Vec2F }
+      - { name: facing, type: q32_32 }
+      - { name: aim_x, type: q32_32 }
+      - { name: aim_y, type: q32_32 }
+      - { name: flags, type: u32 }
 
   AuthRequest:
     kind: record
@@ -115,7 +122,7 @@ types:
 
   ClientEnvelope:
     kind: record
-    doc: "Canonical Client-to-Edge envelope carrying control, action, or meta bytes."
+    doc: "Canonical Client-to-Edge envelope carrying control, action, or meta bytes (total WS frame <= 65536 bytes)."
     fields:
       - { name: wire_version, type: u16 }
       - { name: lane, type: ClientLane }
@@ -160,9 +167,10 @@ types:
 
   EntityDeltaSnapshot:
     kind: record
-    doc: "Per-entity quantized state delta delivered to clients in WorldSnapshot."
+    doc: "Per-entity quantized state delta delivered to clients in WorldSnapshot (includes last_acked_client_seq for rollback)."
     fields:
       - { name: entity_id, type: EntityId }
+      - { name: last_acked_client_seq, type: u32 }
       - { name: position, type: NetVec2 }
       - { name: velocity, type: NetVec2 }
       - { name: facing_quantized, type: i32 }

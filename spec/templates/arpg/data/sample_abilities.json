@@ -33,7 +33,10 @@
       "resource_cost": 0,
       "cooldown_ticks": 0,
       "cast_time_ticks": 0,
-      "geometry": { "type": "Point" },
+      "geometry": {
+        "type": "Circle",
+        "radius_q32_32": 0
+      },
       "status_effect_id": null,
       "projectile_speed_q32_32": 0,
       "lifetime_ticks": 0,
@@ -58,7 +61,10 @@
       "resource_cost": 0,
       "cooldown_ticks": 0,
       "cast_time_ticks": 0,
-      "geometry": { "type": "Point" },
+      "geometry": {
+        "type": "Circle",
+        "radius_q32_32": 0
+      },
       "status_effect_id": null,
       "projectile_speed_q32_32": 0,
       "lifetime_ticks": 0,
@@ -83,7 +89,10 @@
       "resource_cost": 0,
       "cooldown_ticks": 0,
       "cast_time_ticks": 0,
-      "geometry": { "type": "Point" },
+      "geometry": {
+        "type": "Circle",
+        "radius_q32_32": 0
+      },
       "status_effect_id": null,
       "projectile_speed_q32_32": 0,
       "lifetime_ticks": 0,
@@ -108,10 +117,13 @@
       "resource_cost": 0,
       "cooldown_ticks": 0,
       "cast_time_ticks": 0,
-      "geometry": { "type": "Circle", "radius_q32_32": 21474836480 },
+      "geometry": {
+        "type": "Circle",
+        "radius_q32_32": 21474836480
+      },
       "status_effect_id": null,
-      "projectile_speed_q32_32": 0,
-      "lifetime_ticks": 0,
+      "projectile_speed_q32_32": 77309411328,
+      "lifetime_ticks": 180,
       "fuse_ticks": 0,
       "pierce": 0,
       "homing": false,
@@ -133,10 +145,13 @@
       "resource_cost": 0,
       "cooldown_ticks": 0,
       "cast_time_ticks": 0,
-      "geometry": { "type": "Circle", "radius_q32_32": 4294967296 },
+      "geometry": {
+        "type": "Circle",
+        "radius_q32_32": 4294967296
+      },
       "status_effect_id": null,
-      "projectile_speed_q32_32": 0,
-      "lifetime_ticks": 0,
+      "projectile_speed_q32_32": 77309411328,
+      "lifetime_ticks": 180,
       "fuse_ticks": 0,
       "pierce": 0,
       "homing": true,
@@ -158,10 +173,13 @@
       "resource_cost": 0,
       "cooldown_ticks": 0,
       "cast_time_ticks": 0,
-      "geometry": { "type": "Point" },
-      "status_effect_id": "EFFECT_POISON_TICK",
-      "projectile_speed_q32_32": 0,
-      "lifetime_ticks": 0,
+      "geometry": {
+        "type": "Circle",
+        "radius_q32_32": 0
+      },
+      "status_effect_id": 3,
+      "projectile_speed_q32_32": 77309411328,
+      "lifetime_ticks": 180,
       "fuse_ticks": 0,
       "pierce": 0,
       "homing": false,
@@ -183,11 +201,14 @@
       "resource_cost": 0,
       "cooldown_ticks": 0,
       "cast_time_ticks": 0,
-      "geometry": { "type": "Point" },
-      "status_effect_id": "TRIGGER_PLAGUE_BURST",
+      "geometry": {
+        "type": "Circle",
+        "radius_q32_32": 0
+      },
+      "status_effect_id": 4,
       "cascade_ability_id": "SPELL_PLAGUE_CLOUD",
-      "projectile_speed_q32_32": 0,
-      "lifetime_ticks": 0,
+      "projectile_speed_q32_32": 77309411328,
+      "lifetime_ticks": 180,
       "fuse_ticks": 0,
       "pierce": 0,
       "homing": false,
@@ -209,8 +230,11 @@
       "resource_cost": 0,
       "cooldown_ticks": 0,
       "cast_time_ticks": 0,
-      "geometry": { "type": "Point" },
-      "status_effect_id": "EFFECT_BERSERKER_RAGE",
+      "geometry": {
+        "type": "Circle",
+        "radius_q32_32": 0
+      },
+      "status_effect_id": 1,
       "projectile_speed_q32_32": 0,
       "lifetime_ticks": 0,
       "fuse_ticks": 0,
@@ -234,8 +258,11 @@
       "resource_cost": 0,
       "cooldown_ticks": 0,
       "cast_time_ticks": 0,
-      "geometry": { "type": "Point" },
-      "status_effect_id": "EFFECT_STUN_3_SEC",
+      "geometry": {
+        "type": "Circle",
+        "radius_q32_32": 0
+      },
+      "status_effect_id": 5,
       "projectile_speed_q32_32": 0,
       "lifetime_ticks": 0,
       "fuse_ticks": 0,
@@ -259,7 +286,10 @@
       "resource_cost": 0,
       "cooldown_ticks": 0,
       "cast_time_ticks": 0,
-      "geometry": { "type": "Point" },
+      "geometry": {
+        "type": "Circle",
+        "radius_q32_32": 0
+      },
       "status_effect_id": null,
       "physics_override": {
         "teleport_caster": true,
@@ -289,8 +319,11 @@
       "resource_cost": 0,
       "cooldown_ticks": 0,
       "cast_time_ticks": 0,
-      "geometry": { "type": "Point" },
-      "status_effect_id": "EFFECT_IMPROVED_STEALTH",
+      "geometry": {
+        "type": "Circle",
+        "radius_q32_32": 0
+      },
+      "status_effect_id": 6,
       "projectile_speed_q32_32": 0,
       "lifetime_ticks": 0,
       "fuse_ticks": 0,
@@ -314,8 +347,11 @@
       "resource_cost": 0,
       "cooldown_ticks": 0,
       "cast_time_ticks": 0,
-      "geometry": { "type": "Point" },
-      "status_effect_id": "EFFECT_AIRBORNE_STUN",
+      "geometry": {
+        "type": "Circle",
+        "radius_q32_32": 0
+      },
+      "status_effect_id": 7,
       "physics_override": {
         "target_displacement": true,
         "displacement_type": "BALLISTIC_ARC",
@@ -345,8 +381,11 @@
       "resource_cost": 0,
       "cooldown_ticks": 0,
       "cast_time_ticks": 0,
-      "geometry": { "type": "Circle", "radius_q32_32": 42949672960 },
-      "status_effect_id": "EFFECT_SLOW_50",
+      "geometry": {
+        "type": "Circle",
+        "radius_q32_32": 42949672960
+      },
+      "status_effect_id": 8,
       "projectile_speed_q32_32": 0,
       "lifetime_ticks": 0,
       "fuse_ticks": 0,
@@ -370,8 +409,11 @@
       "resource_cost": 0,
       "cooldown_ticks": 0,
       "cast_time_ticks": 0,
-      "geometry": { "type": "Circle", "radius_q32_32": 34359738368 },
-      "status_effect_id": "EFFECT_CHRONO_SLOW",
+      "geometry": {
+        "type": "Circle",
+        "radius_q32_32": 34359738368
+      },
+      "status_effect_id": 2,
       "projectile_speed_q32_32": 0,
       "lifetime_ticks": 600,
       "fuse_ticks": 0,
@@ -395,7 +437,10 @@
       "resource_cost": 0,
       "cooldown_ticks": 0,
       "cast_time_ticks": 0,
-      "geometry": { "type": "Circle", "radius_q32_32": 64424509440 },
+      "geometry": {
+        "type": "Circle",
+        "radius_q32_32": 64424509440
+      },
       "status_effect_id": null,
       "projectile_speed_q32_32": 0,
       "lifetime_ticks": 120,
@@ -434,7 +479,7 @@
         "direction_y_q32_32": 0
       },
       "status_effect_id": null,
-      "projectile_speed_q32_32": 0,
+      "projectile_speed_q32_32": 77309411328,
       "lifetime_ticks": 60,
       "fuse_ticks": 60,
       "pierce": 0,
@@ -454,7 +499,10 @@
       "spell_id": "BOSS_APOCALYPSE_WAVE",
       "ability_id": 3001,
       "targeting_mode": "SelfTarget",
-      "geometry": { "type": "Circle", "radius_q32_32": 2147483648000 },
+      "geometry": {
+        "type": "Circle",
+        "radius_q32_32": 2147483648000
+      },
       "base_damage_q32_32": 429492434632704,
       "damage_type": "SHADOW",
       "damage_type_id": 8,
@@ -463,22 +511,31 @@
       "pulse_interval_ticks": null,
       "duration_ticks": null,
       "target_filters": [],
-      "visuals": { "screen_shake": true, "global_vfx": "fx_massive_purple_nova" }
+      "visuals": {
+        "screen_shake": true,
+        "global_vfx": "fx_massive_purple_nova"
+      }
     },
     {
       "spell_id": "EVENT_WINTER_BLIZZARD",
       "ability_id": 3002,
       "targeting_mode": "GroundPoint",
-      "geometry": { "type": "Circle", "radius_q32_32": 8589934592000 },
+      "geometry": {
+        "type": "Circle",
+        "radius_q32_32": 8589934592000
+      },
       "base_damage_q32_32": 0,
       "damage_type": "COLD",
       "damage_type_id": 4,
       "knockback_force_q32_32": 0,
-      "status_effect_id": "EFFECT_CHILLED_SLOW",
+      "status_effect_id": 9,
       "pulse_interval_ticks": null,
       "duration_ticks": null,
       "target_filters": [],
-      "visuals": { "weather_override": "WEATHER_SNOW", "ambient_sound": "sfx_howling_wind" }
+      "visuals": {
+        "weather_override": "WEATHER_SNOW",
+        "ambient_sound": "sfx_howling_wind"
+      }
     },
     {
       "spell_id": "SIEGE_DESTROY_BRIDGE",
@@ -498,7 +555,9 @@
       "status_effect_id": null,
       "pulse_interval_ticks": null,
       "duration_ticks": null,
-      "target_filters": ["TAG_STRUCTURE"],
+      "target_filters": [
+        "TAG_STRUCTURE"
+      ],
       "visuals": {
         "telegraph_type": "BOX_FILL",
         "telegraph_color": "RED",
@@ -509,99 +568,161 @@
       "spell_id": "ARENA_POISON_GAS",
       "ability_id": 3004,
       "targeting_mode": "StationaryZone",
-      "geometry": { "type": "Circle", "radius_q32_32": 3435973836800 },
+      "geometry": {
+        "type": "Circle",
+        "radius_q32_32": 3435973836800
+      },
       "base_damage_q32_32": 214748364800,
       "damage_type": "TRUE",
       "damage_type_id": 99,
       "knockback_force_q32_32": 0,
-      "status_effect_id": "EFFECT_HEALING_REDUCED",
+      "status_effect_id": 10,
       "pulse_interval_ticks": 60,
       "duration_ticks": 3600,
       "target_filters": [],
-      "visuals": { "environmental_tint": "GREEN_HAZE" }
+      "visuals": {
+        "environmental_tint": "GREEN_HAZE"
+      }
     }
   ],
   "status_effects": [
     {
-      "effect_id": "EFFECT_BERSERKER_RAGE",
+      "effect_id": 1,
       "numeric_effect_id": 101,
       "kind": "Buff",
       "duration_ticks": 600,
       "modifiers": [
         {
           "op": "FlatAdd",
-          "target": { "domain": "Offense", "field": "CritChance" },
+          "target": {
+            "domain": "Offense",
+            "field": "CritChance"
+          },
           "value_q32_32": 2147483648
         },
         {
           "op": "Multiplicative",
-          "target": { "domain": "Offense", "field": "GlobalDamageMultiplier" },
+          "target": {
+            "domain": "Offense",
+            "field": "GlobalDamageMultiplier"
+          },
           "value_q32_32": 5583457485
         }
-      ]
+      ],
+      "effect_name": "EFFECT_BERSERKER_RAGE"
     },
     {
-      "effect_id": "EFFECT_CHRONO_SLOW",
+      "effect_id": 2,
       "numeric_effect_id": 102,
       "kind": "Slow",
       "duration_ticks": 60,
       "modifiers": [
         {
           "op": "Override",
-          "target": { "domain": "Core", "field": "TimeScale" },
+          "target": {
+            "domain": "Core",
+            "field": "TimeScale"
+          },
           "value_q32_32": 1288490189
         }
-      ]
+      ],
+      "effect_name": "EFFECT_CHRONO_SLOW"
     }
   ],
   "npc_archetypes": [
     {
       "archetype": "LaneCreep",
       "execution_mode": "ArbiterLocal",
-      "default_npc_tier": "Tier1Local",
-      "allowed_states": ["Idle", "Patrol/March", "AcquireTarget", "Engaged", "Evade/Leash", "Dead/Corpse", "Despawned"],
+      "default_npc_tier": "T2Ambient",
+      "allowed_states": [
+        "Idle",
+        "Patrol/March",
+        "AcquireTarget",
+        "Engaged",
+        "Evade/Leash",
+        "Dead/Corpse",
+        "Despawned"
+      ],
       "interaction_eligibility": "combat_only"
     },
     {
       "archetype": "NeutralMonster",
       "execution_mode": "ArbiterLocal",
-      "default_npc_tier": "Tier2Tactical",
-      "allowed_states": ["Idle", "Patrol/March", "AcquireTarget", "Engaged", "Evade/Leash", "Dead/Corpse", "Despawned"],
+      "default_npc_tier": "T1LaneCreep",
+      "allowed_states": [
+        "Idle",
+        "Patrol/March",
+        "AcquireTarget",
+        "Engaged",
+        "Evade/Leash",
+        "Dead/Corpse",
+        "Despawned"
+      ],
       "interaction_eligibility": "combat_or_flagged"
     },
     {
       "archetype": "BossEncounter",
       "execution_mode": "AiNodeOrCommander",
-      "default_npc_tier": "Tier3Commander",
-      "allowed_states": ["Idle", "AcquireTarget", "Engaged", "Evade/Leash", "Dead/Corpse", "Despawned", "ScriptedControl"],
+      "default_npc_tier": "T0CombatCritical",
+      "allowed_states": [
+        "Idle",
+        "AcquireTarget",
+        "Engaged",
+        "Evade/Leash",
+        "Dead/Corpse",
+        "Despawned",
+        "ScriptedControl"
+      ],
       "interaction_eligibility": "phase_gated"
     },
     {
       "archetype": "SummonedCombat",
       "execution_mode": "ArbiterLocal",
-      "default_npc_tier": "Tier2Tactical",
-      "allowed_states": ["Idle", "Patrol/March", "AcquireTarget", "Engaged", "Evade/Leash", "Despawned"],
+      "default_npc_tier": "T1LaneCreep",
+      "allowed_states": [
+        "Idle",
+        "Patrol/March",
+        "AcquireTarget",
+        "Engaged",
+        "Evade/Leash",
+        "Despawned"
+      ],
       "interaction_eligibility": "combat_only"
     },
     {
       "archetype": "SocialServiceNPC",
       "execution_mode": "AiNodeOrAnchor",
-      "default_npc_tier": "Tier0Passive",
-      "allowed_states": ["Idle", "ConversationLocked", "ServiceOpen", "Unavailable"],
+      "default_npc_tier": "T3SocialStatic",
+      "allowed_states": [
+        "Idle",
+        "ConversationLocked",
+        "ServiceOpen",
+        "Unavailable"
+      ],
       "interaction_eligibility": "service_open_or_idle"
     },
     {
       "archetype": "AmbientFauna",
       "execution_mode": "ArbiterLocal",
-      "default_npc_tier": "Tier0Passive",
-      "allowed_states": ["Idle", "Patrol/March", "Evade/Leash", "Despawned"],
+      "default_npc_tier": "T3SocialStatic",
+      "allowed_states": [
+        "Idle",
+        "Patrol/March",
+        "Evade/Leash",
+        "Despawned"
+      ],
       "interaction_eligibility": "none_unless_tagged"
     },
     {
       "archetype": "ScriptedActor",
       "execution_mode": "AiNodeOrArbiterLocal",
-      "default_npc_tier": "Tier1Local",
-      "allowed_states": ["ScriptedControl", "Interactive", "CinematicLocked", "Despawned"],
+      "default_npc_tier": "T2Ambient",
+      "allowed_states": [
+        "ScriptedControl",
+        "Interactive",
+        "CinematicLocked",
+        "Despawned"
+      ],
       "interaction_eligibility": "interactive_only"
     }
   ]

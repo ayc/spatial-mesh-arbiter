@@ -28,7 +28,7 @@ All metronome arithmetic uses signed integer microseconds (`i64`) and integer ti
 | Constant | Value | Meaning |
 | :--- | ---: | :--- |
 | `FRAME_BUDGET_US` | `16666` µs | Nominal 60Hz frame period. |
-| `METRONOME_GAIN_US_PER_TICK` | `50` µs/tick | Proportional gain converting tick drift to target sleep offset. |
+| `METRONOME_GAIN_US_PER_TICK` | `200` µs/tick | Proportional negative-feedback gain converting tick drift to target sleep offset (converges a 10-tick lag in ~181 ticks <= 300-tick SLA). |
 | `METRONOME_OFFSET_CLAMP_US` | `1000` µs | Maximum absolute pacing offset (`±1000` µs, ~6% of frame budget). |
 | `METRONOME_SLEW_CLAMP_US_PER_FRAME` | `50` µs/frame | Maximum change to `frame_pacing_offset_micros` per single tick. |
 | `METRONOME_DECAY_US_PER_FRAME` | `10` µs/frame | Rate at which offset decays toward `0` during heartbeat loss. |
@@ -68,7 +68,7 @@ function on_sync_heartbeat(state, heartbeat: SyncHeartbeat):
     )
 ```
 
-> **Sign note:** Some legacy drafts wrote `desired_offset_us = clamp(diff * 50, -1000, 1000)` alongside `+ frame_pacing_offset_micros`. Because increasing `sleep_us` slows the Arbiter down, a lagging Arbiter (`controller_tick > current_tick`, `diff > 0`) MUST **reduce** `sleep_us` to catch up, and a leading Arbiter (`diff < 0`) MUST **increase** `sleep_us` to wait. Implementations MUST preserve this stabilizing negative-feedback direction (`sleep_us` decreases when behind, increases when ahead).
+> **Sign invariant:** Because `sleep_us = max(0, FRAME_BUDGET_US - sim_elapsed_us + frame_pacing_offset_micros)`, increasing `frame_pacing_offset_micros` slows the Arbiter down. Therefore a lagging Arbiter (`controller_tick > current_tick`, `diff > 0`) MUST compute a **negative** offset (`-diff * 200`, reducing `sleep_us`) to catch up, and a leading Arbiter (`diff < 0`) MUST compute a **positive** offset (increasing `sleep_us`) to wait. Conformance vectors in `conformance/vectors/metronome_slew.json` and closed-loop tests in `tools/spec-oracle/test_mutants.py` enforce this negative-feedback direction strictly.
 
 ### 4.2 Per-Frame Bounded Slew & Loss Decay (Pure Step)
 

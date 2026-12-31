@@ -12,6 +12,7 @@
 This document defines the pure Q32.32 kinematics, static obstacle collision, line-of-sight (LOS), mass-weighted soft separation, and `CollisionGeometry` overlap rules executed in Step 7 of [`tick-loop.md`](tick-loop.md).
 
 - Every computation uses exact `ADR-0001` operators from [`spec/invariants.md`](../../invariants.md) §6 (`fx_add_sat`, `fx_sub_sat`, `fx_mul_floor_sat`, `fx_div_trunc_sat`, `fx_clamp`, `fx_sqrt_floor`, `fx_hypot_floor`). Floating-point types are forbidden (`DET-01`).
+- **Canonical Units:** All positions and distances are in **meters** (`q32_32`); all velocities (`EntityCore.velocity`, `EntityCore.knockback_vel`, `EntityCore.move_speed`, `ProjectileActor.velocity`) are in **meters/second** (`q32_32`); all angles (`EntityCore.facing`, `CollisionGeometry::Box.rotation`) are in **radians** (`q32_32` in `[-pi, pi]`, with `PI_Q32_32 = 13493037705`). Per-tick integration divides velocity displacement by exact integer `TICK_HZ = 60` (`fx_from_i32(60)`).
 - Authoritative entity iteration MUST run in strictly ascending `EntityId` order (`DET-02`).
 - Static obstacle maps are immutable between Data Epochs and queried through point or segment operations whose results depend only on geometry, never hash iteration order.
 
@@ -30,9 +31,10 @@ effective_time = fx_mul_floor_sat(dilation_factor, entity.core.time_scale)
 Player-controlled entities validate proposed positions during Step 5 (movement drain, [`tick-loop.md`](tick-loop.md) §3). Autonomous / engine-driven entities (NPCs, kinematic actors) integrate their authoritative velocity during Step 7:
 
 ```text
+const TICK_HZ_Q32: q32_32 = fx_from_i32(60)
 step = Vec2F(
-    x = fx_mul_floor_sat(entity.core.velocity.x, effective_time),
-    y = fx_mul_floor_sat(entity.core.velocity.y, effective_time),
+    x = fx_div_trunc_sat(fx_mul_floor_sat(entity.core.velocity.x, effective_time), TICK_HZ_Q32),
+    y = fx_div_trunc_sat(fx_mul_floor_sat(entity.core.velocity.y, effective_time), TICK_HZ_Q32),
 )
 candidate = Vec2F(
     x = fx_add_sat(entity.core.position.x, step.x),
@@ -48,19 +50,20 @@ else:
 
 When validating an accepted `EngineAction::Movement` proposal in Step 5, the Arbiter enforces:
 
-1. `dt_ticks = u64_sub_sat(current_tick, entity.core.last_movement_tick)` (clamped if needed to prevent extreme lag bursts).
-2. `max_disp = fx_add_sat(fx_mul_floor_sat(entity.core.move_speed, fx_from_i32(dt_ticks)), live_config.ghost_anomaly_margin)`.
+1. `dt_ticks = min(u64_sub_sat(current_tick, entity.core.last_movement_tick), 15)` (bounded by `MAX_GHOST_GAP_TICKS` to prevent lag-burst teleportation).
+2. `max_disp = fx_add_sat(fx_div_trunc_sat(fx_mul_floor_sat(entity.core.move_speed, fx_from_i32(dt_ticks)), TICK_HZ_Q32), live_config.ghost_anomaly_margin)`.
 3. If `fx_hypot_floor(delta.x, delta.y) <= max_disp` and `not static_grid.is_colliding(new_pos)`, update `position`, `velocity`, `facing`, and `last_movement_tick`.
-4. Otherwise, reject the illegal step silently and rely on the next downstream `EntityDelta` to snap the client back to the authoritative position.
+4. Otherwise, reject the illegal step silently and rely on the next downstream `DownstreamPayload::EntityDelta` (carrying `server_tick` and `last_acked_client_seq`) to snap the client back to the authoritative position.
 
 ### 2.3 Knockback Integration & Decay
 
-`EntityCore.knockback_vel` decays and displaces in dilated subjective time so knockback persists proportionally longer inside high-density cells. Using a configured decay retention factor `r` (`0 < r < 1.0` in `q32_32`, where smaller `r` decays faster; default linear-exponential per-tick decay):
+`EntityCore.knockback_vel` (in meters/second) decays and displaces in dilated subjective time using `r = live_config.knockback_retention` (default `"0.85"`, raw `3650722202`, per [`config.yaml`](../../schemas/engine/config.yaml)):
 
 ```text
 if entity.core.knockback_vel != Vec2F(0, 0):
     // Exponential/linear Q32.32 decay scaled by effective_time:
     //   decay_keep = 1.0 - (1.0 - r) * effective_time
+    r = live_config.knockback_retention
     loss = fx_mul_floor_sat(fx_sub_sat(fx_from_i32(1), r), effective_time)
     decay_keep = fx_clamp(fx_sub_sat(fx_from_i32(1), loss), 0, fx_from_i32(1))
 
@@ -70,8 +73,8 @@ if entity.core.knockback_vel != Vec2F(0, 0):
     )
 
     kb_step = Vec2F(
-        x = fx_mul_floor_sat(entity.core.knockback_vel.x, effective_time),
-        y = fx_mul_floor_sat(entity.core.knockback_vel.y, effective_time),
+        x = fx_div_trunc_sat(fx_mul_floor_sat(entity.core.knockback_vel.x, effective_time), TICK_HZ_Q32),
+        y = fx_div_trunc_sat(fx_mul_floor_sat(entity.core.knockback_vel.y, effective_time), TICK_HZ_Q32),
     )
     candidate = Vec2F(
         x = fx_add_sat(entity.core.position.x, kb_step.x),
@@ -101,10 +104,12 @@ if entity.core.knockback_vel != Vec2F(0, 0):
 
 ### 3.1 Deterministic Segment–AABB Slab Test
 
-For segment `P(t) = a + t * (b - a)` (`0 <= t <= 1.0`) and obstacle `Rect(min, max)`:
+For segment `P(t) = a + t * (b - a)` (`0 <= t <= 1.0`) and half-open obstacle `Rect(min, max)` (`min.x <= x < max.x`, `min.y <= y < max.y`):
 
-- On each axis `k ∈ {x, y}`: if `d_k == 0`, reject if `a_k < min_k` or `a_k >= max_k`; otherwise compute `t0 = fx_div_trunc_sat(min_k - a_k, d_k)` and `t1 = fx_div_trunc_sat(max_k - a_k, d_k)`, swap if `t0 > t1`, and narrow `[t_enter, t_exit]`.
-- The segment intersects the obstacle iff `t_enter <= t_exit`, `t_exit >= 0`, and `t_enter <= fx_from_i32(1)`.
+- On each axis `k ∈ {x, y}`:
+  - If `d_k == 0`: reject immediately if `a_k < min_k` or `a_k >= max_k` (strictly max-exclusive!).
+  - Otherwise compute `t0 = fx_div_trunc_sat(min_k - a_k, d_k)` and `t1 = fx_div_trunc_sat(max_k - a_k, d_k)`, narrow `[t_enter, t_exit]` using `min(t0, t1)` and `max(t0, t1)`. Track whether the entering boundary was the exclusive `max_k` edge (i.e. `d_k < 0` entering at `max_k`) or exiting at `max_k`.
+- Because `max` edges are **strictly exclusive**, a segment touching ONLY a `max.x` or `max.y` boundary without entering the interior (`t_enter == t_exit` at `max_k`, or `a_k == max_k` moving away with `d_k >= 0`, or `b_k == max_k` arriving from `>= max_k`) MUST NOT report intersection (`has_line_of_sight == true`). Specifically, intersect iff `t_enter <= t_exit`, `t_exit >= 0`, `t_enter <= fx_from_i32(1)`, AND the midpoint `t_mid = (max(0, t_enter) + min(1, t_exit)) / 2` satisfies `min.x <= P(t_mid).x < max.x` and `min.y <= P(t_mid).y < max.y` (or an endpoint `t ∈ {0, 1}` lies strictly inside `[min, max)`).
 - **LOS scope:** Other entities do **not** block LOS in the engine; LOS checks test static geometry only via `query_segment_aabb`. This eliminates any need for a separate LOS acceleration structure.
 
 ### 3.2 Intentional Hard Wall Rejection
@@ -172,18 +177,24 @@ function apply_soft_separation(entities_asc, static_grid, live_config, dilation_
 
 - **Two-phase commit:** Push vectors are computed into `pushes` before mutating any entity coordinate, ensuring pair order cannot introduce positional bias.
 - **Equal weights:** When `w_a == w_b`, `mass_ratio == 0.5` (`2147483648`).
-- **Coincident entities:** When `dist <= eps`, a deterministic tie-break push direction (for example, `(+1, 0)` for the higher `EntityId`, `(-1, 0)` for the lower `EntityId`) MAY be applied so identical spawns separate symmetrically without entropy (`DET-03`).
+- **Coincident entities (`dist <= eps`):** Implementations **MUST** apply the canonical deterministic tie-break along the X-axis with `prox = 1.0` (`fx_from_i32(1)`): `nx = +1.0` (`4294967296`) when `id_a > id_b`, `nx = -1.0` (`-4294967296`) when `id_a < id_b`, and `ny = 0`, weighted by `mass_ratio = w_b / (w_a + w_b)` and clamped by `dilated_max`. Zero entropy is drawn (`DET-03`).
 
 ---
 
-## 5. `CollisionGeometry` Overlap Rules
+## 5. `CollisionGeometry` Overlap & Deterministic Trig Rules
+
+Canonical Q32.32 trigonometry (`fx_cos_rad`, `fx_sin_rad`) uses range reduction to `u ∈ [0, pi/2]` (`PI_Q32 = 13493037705`, `HALF_PI_Q32 = 6746518852`, `TWO_PI_Q32 = 26986075409`) and the 4-term fixed-point Taylor polynomial evaluated with `fx_mul_floor_sat`:
+
+- `cos_q1(u) = 1 - u^2/2 + u^4/24 - u^6/720` (divisors `2, 24, 720` via exact `fx_div_trunc_sat`), clamped to `[-1.0, 1.0]`.
+- `sin_rad(theta) = cos_rad(theta - HALF_PI_Q32)`.
+- `deg_to_rad(deg) = fx_div_trunc_sat(fx_mul_floor_sat(deg, PI_Q32), fx_from_i32(180))`.
 
 Every projectile and zone hit check evaluates `CollisionGeometry` from [`spec/schemas/engine/primitives.yaml`](../../schemas/engine/primitives.yaml) centered at `origin: Vec2F` against `target_pos: Vec2F` with optional tolerance `tol: q32_32 >= 0` (typically `0` for strict queries or `live_config.ghost_anomaly_margin` for jitter-tolerant impact validation):
 
 | Variant | Fields | Inclusion Predicate (Q32.32) |
 | :--- | :--- | :--- |
 | **`Circle`** (`0`) | `radius` | `fx_hypot_floor(target.x - origin.x, target.y - origin.y) <= fx_add_sat(radius, tol)` |
-| **`Cone`** (`1`) | `radius`, `angle_degrees`, `direction` | `dist <= fx_add_sat(radius, tol)` **AND** `(dot(rel_unit, dir_unit) >= cos_half_angle_q32_32)` (where `cos_half_angle_q32_32` is derived deterministically from a fixed-point lookup/polynomial for `angle_degrees / 2`). Zero-length `rel` inside `tol` counts as inside. |
-| **`Box`** (`2`) | `width`, `length`, `rotation` | Transform `rel = target - origin` into box-local axes `(local_x, local_y)` rotated by `-rotation` using deterministic Q32.32 `(cos, sin)`. Inside iff `abs(local_x) <= fx_add_sat(half_width, tol)` **AND** `abs(local_y) <= fx_add_sat(half_length, tol)`. |
+| **`Cone`** (`1`) | `radius`, `angle_degrees`, `direction` | `dist <= fx_add_sat(radius, tol)` **AND** `(dot(rel_unit, dir_unit) >= fx_cos_rad(deg_to_rad(angle_degrees / 2)))`. Zero-length `rel` (`dist == 0`) inside `tol` counts as inside. |
+| **`Box`** (`2`) | `width`, `length`, `rotation` | Rotate `rel = target - origin` by `-rotation` (radians) using `c = fx_cos_rad(rotation)` and `s = fx_sin_rad(rotation)`: `local_x = rel.x*c + rel.y*s`, `local_y = -rel.x*s + rel.y*c`. Inside iff `abs(local_x) <= fx_add_sat(width / 2, tol)` **AND** `abs(local_y) <= fx_add_sat(length / 2, tol)`. |
 
 When checking an entity with non-zero `EntityCore.radius`, callers pass `effective_tol = fx_add_sat(tol, target.core.radius)`.

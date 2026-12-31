@@ -25,12 +25,12 @@ All simulation-path inputs and outputs use `q32_32` fixed-point values per [`ADR
 
 | Callback Signature | Host Context | Purity | Responsibility |
 | :--- | :--- | :--- | :--- |
-| `validate_game_intent(intent_id, game_payload, actor_id) -> Result<(), RejectCode>` | Edge ingress | Pure | Validates game-owned `intent_id` (range `"0x0100"–"0xFFFF"`) and payload framing/bounds before forwarding a proposal toward an Arbiter. |
-| `resolve_game_action(ctx, actor_core, actor_ext, game_payload, recorded_rng) -> ActionOutcome` | Arbiter `tick()` | Pure | Evaluates a validated game intent owned by `actor_id` and returns proposed state mutations and follow-up effects. |
-| `resolve_internal_relay(ctx, target_core, target_ext, relay_payload, recorded_rng) -> ActionOutcome` | Arbiter `tick()` | Pure | Resolves an opaque cross-boundary relay delivered to a locally owned `target_id` after idempotency deduplication. |
-| `on_projectile_hit(ctx, projectile_payload, victim_core, victim_ext, recorded_rng) -> ActionOutcome` | Arbiter `tick()` | Pure | Resolves collision of a projectile against a locally owned entity using the projectile's opaque `game_payload`. |
-| `on_global_event(ctx, event_payload, affected_entities, recorded_rng) -> ActionOutcome` | Arbiter `tick()` | Pure | Resolves a scheduled Controller global event against the ordered list of matching local entities (`affected_entities`, ascending `EntityId`). |
-| `tick_local_npc(ctx, npc_core, npc_ext, recorded_rng) -> NpcDecision` | Arbiter `tick()` | Pure | Advances a locally simulated NPC by one dilated tick step and returns kinematic intent and optional action/outcome. |
+| `validate_game_intent(intent_id, game_payload, actor_id) -> Result<(), RejectCode>` | Edge ingress | Pure | Validates game-owned `intent_id` (range `"0x0100"–"0xFFFF"`), `game_schema_version: u16` LE prefix, and payload framing/bounds before forwarding a proposal toward an Arbiter. |
+| `resolve_game_action(ctx, actor_core, actor_ext, intent_id, game_payload, recorded_rng) -> ActionOutcome` | Arbiter `tick()` | Pure | Evaluates a validated game intent (`intent_id` + `game_payload`) owned by `actor_id` and returns proposed state mutations and follow-up effects. |
+| `resolve_internal_relay(ctx, target_core, target_ext, relay_payload, recorded_rng) -> ActionOutcome` | Arbiter `tick()` | Pure | Resolves an opaque cross-boundary relay delivered to a locally owned `target_id` after idempotency deduplication on `(event_id, target_id)`. |
+| `on_projectile_hit(ctx, projectile, victim_core, victim_ext, recorded_rng) -> ActionOutcome` | Arbiter `tick()` | Pure | Resolves collision of `projectile: ProjectileActor` against a locally owned entity using `projectile.game_payload`, `projectile.velocity`, and `projectile.owner_id`. |
+| `on_global_event(ctx, event, affected_entities, recorded_rng) -> ActionOutcome` | Arbiter `tick()` | Pure | Resolves a scheduled `event: GlobalEventEnvelope` (`center`, `caster_id`, `collision`, `payload`) against the ordered list of matching local entities (`affected_entities`, ascending `EntityId`). |
+| `tick_local_npc(ctx, npc_core, npc_ext, neighbors, recorded_rng) -> NpcDecision` | Arbiter `tick()` | Pure | Advances a locally simulated NPC by one dilated tick step using read-only `neighbors` (ascending `EntityId`) and returns velocity, facing, optional `updated_game_ext`, and optional action intent. |
 | `filter_ext_for_observer(subject_id, observer_id, subject_ext) -> bytes` | Interest management | Pure | Projects or redacts a subject's opaque `game_ext` bytes for a specific observer before snapshot serialization. |
 | `build_initial_entity(character_id, zone_id) -> (EntityCore, bytes)` | Meta spawn | Effectful (off-tick) | Loads persistent records and constructs the initial spatial `EntityCore` and opaque `game_ext` bytes for session spawn. |
 | `handle_hard_event(event_type, payload) -> Result<(), ConsumerError>` | Meta Event Bus | Effectful (off-tick) | Processes committed game-owned hard-state events from the Event Bus outside the 60Hz loop. |
@@ -38,7 +38,7 @@ All simulation-path inputs and outputs use `q32_32` fixed-point values per [`ADR
 ### 2.1 Callback Context & Input Constraints
 
 - **`intent_id` (`u16`):** Engine-reserved IDs `"0x0000"–"0x00FF"` (`engine.movement`, `engine.logout`, `engine.ping`, `engine.pong`, `engine.telemetry`) are handled directly by the engine and MUST NOT be passed to `validate_game_intent` or `resolve_game_action`.
-- **`ctx` (Read-Only Tick Context):** Provides `current_tick: u64`, `data_epoch: u64`, `dilation_factor: q32_32`, `effective_time: q32_32`, `cell_bounds: Rect`, and read-only `LiveConfig` knobs from [`engine.config`](../../schemas/engine/config.yaml). It exposes no wall clock, OS RNG, sockets, or mutable global state.
+- **`ctx` (Read-Only Tick Context):** Provides `current_tick: u64`, `data_epoch: u32`, `dilation_factor: q32_32`, `effective_time: q32_32`, `cell_bounds: Rect`, and read-only `LiveConfig` knobs from [`engine.config`](../../schemas/engine/config.yaml). It exposes no wall clock, OS RNG, sockets, or mutable global state.
 - **`recorded_rng`:** Deterministic pre-recorded entropy token supplied per invocation. Identical `(state, inputs, recorded_rng)` MUST produce bit-identical return values across replays and architectures (`DET-03`).
 - **`affected_entities`:** Ordered strictly by ascending `EntityId` (`DET-02`). Each element carries the entity's current `EntityCore` and opaque `game_ext` bytes.
 - **`validate_game_intent` scope:** Rejects malformed lengths, unknown game `intent_id` values, or out-of-range fields with a deterministic `RejectCode` without mutating session state or performing I/O.
@@ -57,7 +57,7 @@ An `ActionOutcome` (canonical layout in [`engine.entity_core`](../../schemas/eng
 | **`entity_mutations`** | `ordered_map<EntityId, EntityRecord>` of updated core kinematics (`velocity`, `knockback_vel`, `facing`, `move_speed`, `time_scale`, `is_active`) and replacement `game_ext: bytes`. The engine MUST apply mutations in **strictly ascending `EntityId` order** (`DET-02`) and MUST ignore targets not owned by the executing Arbiter. |
 | **`spawn_projectiles`** | `vec<ProjectileActor>` descriptors (`owner_id`, optional `homing_target`, `position`, `velocity`, `collision`, `pierce_remaining`, `fuse_remaining_ticks`, `ttl_ticks`, `origin_arbiter_id`, `data_epoch`, opaque `game_payload: bytes`). The engine allocates IDs deterministically from the tick context and simulates motion/handoffs without reading `game_payload`. |
 | **`spawn_zones`** | `vec<ZoneActor>` stationary or entity-attached periodic collision regions (`owner_id`, optional `attached_entity`, `position`, `collision`, pulse schedule, `data_epoch`, opaque `game_payload: bytes`). |
-| **`outgoing_relays`** | `vec<OpaqueRelay>` directed cross-boundary messages (`target_arbiter_id`, `event_id`, opaque `payload: bytes`) sent over authenticated intra-mesh RUDP (`NET-03`). The receiving Arbiter deduplicates each relay through its idempotency ledger before calling `resolve_internal_relay`. |
+| **`outgoing_relays`** | `vec<OpaqueRelay>` directed cross-boundary messages (`target_arbiter_id`, `event_id`, `target_id`, `impact_tick`, opaque `payload: bytes`) sent over authenticated intra-mesh RUDP (`NET-03`). The receiving Arbiter deduplicates each relay on `(event_id, target_id)` in bucket `impact_tick % 60` before calling `resolve_internal_relay`. |
 | **`hard_events`** | `vec<HardEventRecord>` durable off-tick events (`event_id`, `topic`, `partition_key`, `event_type`, `tick`, opaque `payload: bytes`) enqueued to a bounded non-blocking channel for the Meta Event Bus publisher (`NO-IO-01`). If the outbound channel is full, backpressure metrics increment deterministically without blocking the 60Hz tick. |
 | **`downstream_notifications`** | `vec<NotificationFrame>` game-defined notification frames (`target_entity`, opaque `payload: bytes`) delivered via Edge Nodes to interested clients after the tick commits. |
 | **`global_event_requests`** | `vec<GlobalEventRequest>` spatial escalation requests (`event_id`, `center`, `collision`, `lead_time_ticks`, `data_epoch`, opaque `payload: bytes`) forwarded to the Mesh Controller. If the Controller RPC is unavailable, the engine emits an explicit `ActionFailed` rejection so the proposer can roll back or refund. |
@@ -70,11 +70,11 @@ An `ActionOutcome` (canonical layout in [`engine.entity_core`](../../schemas/eng
 
 ### 3.2 `NpcDecision` Summary
 
-`tick_local_npc` returns an `NpcDecision` containing:
+`tick_local_npc` returns an `NpcDecision` ([`entity_core.yaml`](../../schemas/engine/entity_core.yaml)) containing:
 
-- Optional movement target or velocity vector (`Vec2F`, applied with `effective_time` dilation by the engine).
-- Optional updated `npc_ext: bytes` for the NPC entity.
-- Optional embedded `ActionOutcome` when the NPC emits an action, projectile spawn, relay, or notification on the current tick.
+- `desired_velocity: Vec2F` (meters/second, clamped to `move_speed` and integrated with `effective_time / 60` by the engine) and `facing: q32_32` (radians).
+- Optional `updated_game_ext: option<bytes>` replacement extension bytes for the NPC entity.
+- Optional `action_intent_id: option<u16>` (`>= 0x0100`) and `action_payload: option<bytes>` dispatched through `resolve_game_action` on the current tick.
 
 ---
 

@@ -43,6 +43,7 @@ Every top-level cross-process wire message MUST be wrapped in the canonical enve
 [wire_version: u16 LE][msg_type: u16 LE][payload_len: u32 LE][payload_bytes]
 ```
 
+- **Canonical `msg_type` registry:** All valid top-level `msg_type: u16` values are registered in `WireMessageType` (`spec/schemas/engine/envelopes.yaml`). Decoders MUST reject any `msg_type` not present in `WireMessageType` with `UnknownMessageType`.
 - **Client ↔ Edge WebSocket limit:** Total frame size MUST NOT exceed **64 KiB (`65536` bytes)**.
 - **Header integrity:** `payload_len` MUST equal the exact byte length of `payload_bytes`.
 
@@ -53,7 +54,7 @@ Decoders MUST fail deterministically rather than ignoring invalid input or guess
 - Unsupported `wire_version` MUST fail with `UnsupportedVersion`.
 - Unrecognized `msg_type` MUST fail with `UnknownMessageType`.
 - Truncated input, leftover trailing bytes inside a strict record, invalid `bool`/`option` tags, unknown `enum` discriminants, invalid UTF-8, unsorted/duplicate `ordered_map` keys, or `max_len` violations MUST fail with `MalformedFrame`.
-- **Opaque game extensions (`BOUND-01`):** Engine-carried game payloads use `bytes` fields prefixed with a `game_schema_version: u16` LE header so engine nodes validate framing limits and forward blobs verbatim without decoding game-specific schemas.
+- **Opaque game extensions (`BOUND-01`):** Every non-empty engine-carried game payload (`game_ext`, `game_ext_delta`, `game_payload`, `relay_payload`, `event_payload`, `game_meta_payload`) MUST begin with a 2-byte `game_schema_version: u16` LE prefix followed by the template-defined canonical binary bytes. Engine nodes validate outer `max_len` bounds and forward blobs verbatim without decoding game-specific schemas; game templates MUST reject unsupported `game_schema_version` values deterministically. An empty (`0`-byte) `bytes` field is permitted only where a template explicitly specifies no extension payload (e.g., stateless observer deltas).
 
 ## 3. Consequences
 

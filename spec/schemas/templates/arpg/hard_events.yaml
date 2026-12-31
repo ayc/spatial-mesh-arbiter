@@ -42,8 +42,8 @@ types:
         name: LootSpawned
         fields:
           - { name: drop_id, type: uuid }
-          - { name: instance_id, type: u64 }
-          - { name: base_item_id, type: u16 }
+          - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID (0..=9223372036854775807) matching PostgreSQL BIGINT CHECK (instance_id >= 0)." }
+          - { name: base_item_id, type: u16, doc: "Unsigned 16-bit item catalog ID (0..=65535) stored in PostgreSQL INTEGER." }
           - { name: quality_tier, type: u8 }
           - { name: location, type: Vec2F }
           - { name: source_monster_id, type: "option<EntityId>" }
@@ -74,7 +74,7 @@ types:
         fields:
           - { name: drop_id, type: uuid }
           - { name: character_id, type: uuid }
-          - { name: instance_id, type: u64 }
+          - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID (0..=9223372036854775807) matching PostgreSQL BIGINT CHECK (instance_id >= 0)." }
       - id: 7
         name: PendingTransactionResult
         fields:

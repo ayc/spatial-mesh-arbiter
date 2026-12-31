@@ -25,7 +25,7 @@ The Spawn Handshake bootstraps a client session onto a Spatial Arbiter without p
    - Meta dispatches `MeshInternalEvent::SpawnEntity(SoftStateSnapshot)` (`entity_id`, `core`, `game_ext`, `snapshot_tick`, `data_epoch`) to `arbiter_id`.
 5. **Arbiter Insertion & Session Commit:**
    - Target Arbiter inserts `EntityRecord` into its ascending `EntityId` map at the start of its next 60Hz tick (`DET-02`).
-   - Meta writes `SessionMapping { session_id, account_id, entity_id, edge_node_id, arbiter_id, data_epoch }`.
+   - Meta writes `SessionMapping { session_id, account_id, entity_id, edge_node_id, arbiter_id, data_epoch, status: SessionStatus::Active, created_tick }`.
 6. **Edge → Client (`AuthResponse` + Initial `WorldSnapshot`):**
    - Edge sends `EdgeEnvelope::AuthResponse(AuthResult { status: Ok, session_id, entity_id, data_epoch, server_tick, heartbeat_interval_ms })`.
    - Arbiter begins streaming `DownstreamPayload::EntityDelta` / `DilationTelemetry`; Edge Proxy pushes the initial `EdgeEnvelope::WorldSnapshot`.
