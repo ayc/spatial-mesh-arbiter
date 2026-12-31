@@ -1,0 +1,69 @@
+# ADR-0006: Transport Bindings, Auth Framing, Versioning & Replay Hooks
+
+- **Status:** Accepted
+- **Date:** 2026-12-31
+- **Invariants:** `DET-03`, `NET-03`, `NET-04`
+- **Related:** `ADR-0001`, `ADR-0004`, `spec/VERSION`
+
+---
+
+## 1. Context
+
+Legacy documents named Rust-specific networking crates (notably `renet`) as transport mandates, leaving non-Rust implementations without a wire-level packet format, authentication header, or reliable-UDP contract. Conformance suites also need an explicit spec versioning rule and an honest boundary between black-box network tests and white-box deterministic replay/fault-injection scenarios.
+
+## 2. Decision
+
+All cross-process transports MUST be defined in language-agnostic wire terms carrying canonical binary payloads (`ADR-0004`).
+
+### 2.1 Transport Bindings
+
+| Link | Transport | Framing & Liveness |
+| :--- | :--- | :--- |
+| **Client ↔ Edge** | Single binary WebSocket | Canonical envelope (`ADR-0004`); hard max frame size **64 KiB (`65536` bytes)**; `5s` ping interval / `15s` idle timeout. |
+| **Controller ↔ Arbiter** | TCP | 4-byte `u32` LE length prefix + canonical envelope (`ADR-0004`). |
+| **Edge ↔ Arbiter** | UDP (canonical RUDP) | Canonical RUDP header + HMAC-SHA256 + canonical envelope. |
+| **Arbiter ↔ Arbiter** | UDP (canonical RUDP) | Canonical RUDP header + HMAC-SHA256 + canonical envelope. |
+
+### 2.2 Canonical Intra-Mesh RUDP Packet Header & Auth (`NET-03`)
+
+Every UDP datagram on **Edge ↔ Arbiter** and **Arbiter ↔ Arbiter** links MUST begin with the following fixed 63-byte header (all multi-byte integers LE):
+
+| Offset | Field | Type | Bytes | Semantics |
+| :--- | :--- | :--- | :--- | :--- |
+| `0` | `wire_version` | `u16` LE | 2 | Must match supported `wire_protocol_version`. |
+| `2` | `channel` | `u8` | 1 | `0` = `Unreliable` (Ghosts, movement); `1` = `ReliableUnordered` (proposals, impacts, handoffs). Other values rejected. |
+| `3` | `auth_epoch` | `u32` LE | 4 | Key-rotation epoch; stale epochs MUST be rejected. |
+| `7` | `sender_id` | `u32` LE | 4 | Authenticated sender node identifier. |
+| `11` | `seq` | `u64` LE | 8 | Monotonic per-sender packet sequence / nonce. |
+| `19` | `ack_seq` | `u64` LE | 8 | Highest received sequence number from peer. |
+| `27` | `ack_bits` | `u32` LE | 4 | Bitmask acknowledging the 32 sequences preceding `ack_seq`. |
+| `31` | `hmac_tag` | `[u8; 32]` | 32 | HMAC-SHA256 authentication tag. |
+
+Followed immediately at offset `63` by `payload_bytes` (canonical envelope per `ADR-0004`).
+
+- **MAC Coverage:** `hmac_tag` MUST be computed as `HMAC-SHA256(key[auth_epoch], header[0..31] || payload_bytes)` — i.e., the exact canonical header bytes **excluding `hmac_tag`** concatenated with `payload_bytes`.
+- **Verification Gate:** Receivers MUST verify `wire_version`, `auth_epoch`, constant-time `hmac_tag`, and per-sender replay/sequence rules **before** passing the payload to any inbound queue or reliable-channel retransmission buffer.
+- **Channel Semantics:** `Unreliable` (0) performs no retransmission and tolerates loss/reordering. `ReliableUnordered` (1) retransmits unacknowledged packets using `ack_seq`/`ack_bits` and deduplicates by `seq` without enforcing head-of-line ordering.
+
+### 2.3 Spec & Protocol Versioning
+
+- `spec/VERSION` is the canonical version manifest containing `spec_version` (SemVer), `wire_protocol_version` (integer matching wire `wire_version: u16` / `protocol_version: u16`), and `schema_grammar_version`.
+- Every top-level envelope and RUDP datagram carries `wire_version: u16` (`protocol_version: u16`).
+- **Mixed-version rejection:** Receivers MUST fail closed with `UnsupportedVersion` on any unsupported version. Best-effort partial decoding across incompatible versions is forbidden.
+
+### 2.4 Deterministic Replay & Test-Control Contract
+
+- **Replay Tuple:** Pure Arbiter execution is modeled as the deterministic transition over `(initial_snapshot, ordered_inputs, recorded_rng_outputs, recorded_uuids, tick)`. Any conforming implementation MUST reproduce bit-identical post-tick state and outbound messages when given identical replay tuples (`DET-03`).
+- **White-Box Conformance Scenarios (P / Q / R):** Scenarios that inspect or inject internal conditions—specifically Scenario P (Metronome drift and heartbeat loss), Scenario Q (cross-boundary dilation blend), and Scenario R (sender crash between Prepare and Ack)—MUST execute through an explicit **local-only test-control harness hook** (heartbeat injection, internal trace capture, deterministic fault injection). Test suites MUST NOT misrepresent these as pure black-box WebSocket tests, and production builds MUST keep test-control hooks disabled by default.
+
+## 3. Consequences
+
+- Any language with TCP, UDP, WebSocket, and HMAC-SHA256 can interoperate natively on the mesh without FFI bindings to a specific runtime's networking crate.
+- Key rotation is supported cleanly via `auth_epoch` without restarting the mesh.
+- Conformance harnesses cleanly separate black-box wire tests from white-box determinism/fault-injection tests.
+
+## 4. Retired Terms
+
+`tools/spec-check` MUST flag the following terms in normative `spec/` documents outside `spec/decisions/`:
+
+- `renet` — Retired from `spec/` as a mandated transport library. Reference Rust code (`reference/rust/PROFILE.md`) may wrap or replace `renet` internally, provided on-the-wire frames conform strictly to the canonical RUDP header and HMAC contract above.
