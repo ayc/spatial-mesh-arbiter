@@ -1,0 +1,96 @@
+# Arbiter-Local NPC Runtime & Directive Scheduling
+
+- **Status:** Normative
+- **Invariants:** `DET-01`, `DET-02`, `DET-03`, `DET-04`, `NO-IO-01`, `MEM-01`, `BOUND-01`, `BOUND-02`
+- **Referenced Schemas:** [`NpcTier` / `NpcDecision` / `AiDirective` / `EntityCore`](../../schemas/engine/entity_core.yaml), [`CommanderBinding` / `CreepDirective`](../../schemas/engine/envelopes.yaml), [`EntityId` / `Vec2F`](../../schemas/engine/primitives.yaml)
+- **Related Specs:** [`tick-loop.md`](tick-loop.md), [`kinematics-collision.md`](kinematics-collision.md), [`../game-plugin/interface.md`](../game-plugin/interface.md)
+
+---
+
+## 1. Scope & Game-Blind Boundary (`BOUND-01`)
+
+This document specifies the engine-level scheduling, pure callback invocation, and `AiDirective` override lifecycle for Arbiter-local autonomous entities during Step 6 of [`tick-loop.md`](tick-loop.md).
+
+The engine is 100% blind to game-specific entity archetypes, behavior trees, aggro tables, or faction logic. All autonomous semantics reside inside the linked game template's `tick_local_npc` implementation ([`../game-plugin/interface.md`](../game-plugin/interface.md)). External AI sidecars connect as standard proposing clients through the AI Node interface and share the exact same Arbiter ingress pipeline as human sessions.
+
+---
+
+## 2. Static `NpcTier` Cadence Scheduling
+
+Every Arbiter-local autonomous entity is assigned a static `NpcTier` from [`spec/schemas/engine/entity_core.yaml`](../../schemas/engine/entity_core.yaml) at spawn time. Runtime promotion or demotion between tiers (or between Arbiter-local and external AI Node control) MUST NOT occur.
+
+| `NpcTier` | Tag | Decision Cadence | Period (at 60Hz) | Scheduling Rule |
+| :--- | ---: | :--- | ---: | :--- |
+| **`Tier0Passive`** | `0` | `1 Hz` | `60` ticks | Idle/background local actors; low-frequency decision refresh, static or minimal velocity. |
+| **`Tier1Local`** | `1` | `2 Hz` | `30` ticks | Standard ambient/local autonomous actors evaluated on staggered tick offsets. |
+| **`Tier2Tactical`** | `2` | `10 Hz` | `6` ticks | Active local tactical actors requiring responsive velocity and intent updates. |
+| **`Tier3Commander`** | `3` | `15 Hz` | `4` ticks | High-priority local coordinators or active high-cadence autonomous actors. |
+
+### 2.1 Deterministic Staggering
+
+To spread CPU load evenly across frames without introducing nondeterminism (`DET-03`), an entity with tier period `P` runs `tick_local_npc` on tick `current_tick` iff:
+
+```text
+(current_tick + entity_id) % P == 0
+```
+
+- Entities scheduled on the same tick MUST be evaluated in **strictly ascending `EntityId` order** (`DET-02`).
+- **60Hz movement invariant:** Kinematic integration (Step 7 of [`tick-loop.md`](tick-loop.md)) still executes every 60Hz tick using each entity's last committed `EntityCore.velocity`, scaled by `effective_time` ([`kinematic-dilation.md`](kinematic-dilation.md)). Sub-rate tier scheduling governs *decision frequency*, not the physics clock.
+
+---
+
+## 3. Pure `tick_local_npc` Execution
+
+For each scheduled local autonomous entity with `core.is_active == true`:
+
+1. Check for an active, unexpired `AiDirective` targeting this `entity_id` (§4). If present, expose its opaque `payload: bytes` alongside the entity context for this tick.
+2. Invoke the pure game-plugin callback ([`../game-plugin/interface.md`](../game-plugin/interface.md)):
+
+```text
+decision: NpcDecision = tick_local_npc(ctx, entity.core, entity.game_ext, recorded_rng)
+```
+
+3. Apply `decision` deterministically:
+   - Update `entity.core.velocity = decision.desired_velocity` (clamped by `entity.core.move_speed` using `fx_hypot_floor` / `fx_div_trunc_sat` per `ADR-0001`).
+   - Update `entity.core.facing = decision.facing`.
+   - If `decision.action_intent_id` is `Some(intent_id)`, validate `intent_id >= 0x0100` (`EngineIntentId::GAME_INTENT_MIN` per [`ADR-0003`](../../decisions/0003-engine-game-boundary.md)) and enqueue the resulting `ActionProposal` / invoke `resolve_game_action` using `decision.action_payload` (`max_len: 2048`) and a deterministic tick-supplied `event_id` (`DET-03`).
+4. Any `ActionOutcome` produced by the entity's triggered action applies in strictly ascending `EntityId` order before the next entity is evaluated.
+
+### 3.1 Purity Constraints (`NO-IO-01`, `DET-03`)
+
+- `tick_local_npc` MUST NOT perform I/O, block on external AI services, read wall clocks, or draw unrecorded randomness.
+- If a game template returns a velocity exceeding `entity.core.move_speed`, the engine clamps magnitude deterministically rather than dropping the tick or crashing.
+
+---
+
+## 4. `AiDirective` Application & TTL Expiry
+
+An external AI Node controlling a bound coordinator entity may issue bounded opaque overrides to Arbiter-local subordinate entities using `AiDirective` / `CreepDirective` ([`entity_core.yaml`](../../schemas/engine/entity_core.yaml), [`envelopes.yaml`](../../schemas/engine/envelopes.yaml)).
+
+### 4.1 Arbiter-Local Binding Rules
+
+1. **Active binding required:** A `CommanderBinding` (`commander_id`, `ai_node_id`, `arbiter_id`, `region`, `bound_tick`) scopes directive authority strictly to the owning Arbiter (`binding.arbiter_id == self.arbiter_id`).
+2. **Sender & target checks:** Before storing an `AiDirective` on subordinate `target_id`:
+   - `commander_id` MUST exist locally with `core.is_active == true` and an active `CommanderBinding`.
+   - `target_id` MUST be listed in `directive.target_entities` (`max_len: 256`) and MUST be locally owned by this Arbiter. Non-local targets are ignored cleanly.
+   - `directive.issued_tick` MUST be within the valid age window (`u64_sub_sat(current_tick, directive.issued_tick) < MAX_EVENT_AGE_TICKS`).
+3. **Replacement rule:** If a subordinate already holds an active `AiDirective`, a newer accepted directive (higher `issued_tick`, or tie-broken by deterministic arrival order within the tick) replaces it and resets its expiration tick.
+4. **No cross-boundary migration:** When a subordinate entity transfers to another Arbiter via [`entity-handoff`](../../protocols/entity-handoff.md), its local `AiDirective` override is NOT carried across the boundary; the subordinate reverts to default `tick_local_npc` behavior on the destination Arbiter.
+
+### 4.2 Expiration & Coordinator Failure Rules
+
+At the start of Step 6, iterate active directive overrides in **strictly ascending `EntityId` order** (`DET-02`):
+
+| Condition | Engine Action |
+| :--- | :--- |
+| **`u64_sub_sat(current_tick, directive.issued_tick) >= directive.ttl_ticks`** | Expire and delete the override; entity reverts immediately to default `tick_local_npc` behavior. |
+| **Coordinator becomes inactive (`is_active == false`) or despawns** | Immediately purge all overrides whose `commander_id` matches that coordinator; subordinates revert on the current tick. |
+| **Coordinator's external AI Node disconnects / crashes** | Hold existing subordinate overrides until their `ttl_ticks` expire (grace window for sidecar recovery), then revert to default behavior. Place the orphaned AI-Node-controlled coordinator entity in passive mode (zero velocity, `is_active` retained until orphan TTL expiry). |
+
+---
+
+## 5. Bounded State (`MEM-01`)
+
+- Active `AiDirective` table size is bounded by the Arbiter's owned entity count (at most one active directive per subordinate `EntityId`).
+- Despawning or handing off an entity MUST immediately remove its `NpcTier` schedule entry and any associated `AiDirective` or `CommanderBinding` entries.
+- `AiDirective.payload` is capped at `4096` bytes (`entity_core.yaml`) and treated strictly as opaque bytes by the engine.

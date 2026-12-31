@@ -1,0 +1,82 @@
+# Edge Proxy Actor & Mesh Routing
+
+- **Status:** Normative (Phase 2)
+- **Authority:** [`ADR-0003`](../../decisions/0003-engine-game-boundary.md), [`ADR-0004`](../../decisions/0004-canonical-binary-wire-encoding.md), [`ADR-0006`](../../decisions/0006-transport-and-spec-versioning.md)
+- **Invariants:** `DET-01`, `DET-02`, `MEM-01`, `MEM-02`, `NET-01`, `NET-03`, `BOUND-01`, `BOUND-02`
+- **Referenced Schemas:** [`engine.envelopes`](../../schemas/engine/envelopes.yaml), [`engine.client_wire`](../../schemas/engine/client_wire.yaml), [`engine.primitives`](../../schemas/engine/primitives.yaml), [`engine.config`](../../schemas/engine/config.yaml)
+
+---
+
+## 1. Proxy Actor Identity & Registration
+
+Each Edge Node process registers with the Meta Session Manager using `EdgeNodeRegistration` (`edge_node_id`, `tcp_endpoint`, `udp_endpoint`, `ws_public_endpoint`, `capacity_sessions`) and maintains a 2-second heartbeat against a 6-second TTL (`../meta-platform/session-manager.md`).
+
+Inside the Edge Node, each authenticated client connection owns one **Proxy Actor** bound to a `SessionMapping`:
+
+- `session_id: uuid` — Unique session token issued during auth.
+- `account_id: uuid` — Verified persistent account identity (never trusted from client frames).
+- `entity_id: EntityId` — Authoritative generational simulation ID assigned at spawn.
+- `arbiter_id: u32` — Current authoritative Spatial Arbiter owning `entity_id`.
+- `data_epoch: u32` — Active immutable asset/balance dictionary version.
+
+The Proxy Actor acts strictly as a **dual-routing gateway**: `Action` intents route over authenticated RUDP to a single owning Spatial Arbiter, while `Meta` lane payloads route asynchronously to Meta Platform.
+
+---
+
+## 2. R-Tree Routing Cache & Epoch Convergence
+
+Each Proxy Actor maintains a local spatial routing cache derived from Controller R-Tree state:
+
+1. **Cached Topology State:** Current `topology_epoch`, owning `arbiter_id` + `udp_endpoint`, local cell `bounds: Rect`, local `dilation_factor: q32_32`, and adjacent `NeighborRegion` entries (`arbiter_id`, `bounds`, `udp_endpoint`, `tcp_endpoint`, `dilation_factor`).
+2. **Pull-on-Advance Discovery:** Edge Nodes do not receive global fan-out broadcasts from the Mesh Controller on every split/merge. Whenever downstream Arbiter telemetry or a `TopologyUpdate` / handoff redirect advertises a higher `topology_epoch` or `redirect_arbiter_id`, the Proxy Actor updates its cache (and pulls any missing neighbor `Rect` deltas from the Arbiter if needed).
+3. **Single-Owner Upstream Rule:** For any tick, the Proxy Actor sends `ActionProposal` packets to **one** owning Arbiter only. If a proposal arrives at an Arbiter with a stale `topology_epoch`, that Arbiter forwards it to the current owner during the drain window (`../../protocols/split.md`, `../../protocols/merge.md`).
+
+---
+
+## 3. Upstream Validation & RUDP Dispatch (`NET-03`)
+
+### 3.1 Pure Game Intent Validation
+
+For every `ClientEnvelope` on `ClientLane::Action` with `intent_id >= EngineIntentId.GAME_INTENT_MIN` (`"0x0100"`):
+
+1. Edge invokes the pure plugin callback `validate_game_intent(intent_id, game_payload, actor_id)` (`../game-plugin/interface.md`).
+2. On error, Edge MUST emit `EdgeEnvelope::Reject(EdgeReject)` with `RejectReason::UnknownIntent` (or mapped validation error) and MUST NOT transmit an `ActionProposal` to the Arbiter.
+3. On success, Edge wraps the validated payload in `ActionProposal { event_id, entity_id, client_tick, data_epoch, action: EngineAction::GameIntent { intent_id, payload } }`.
+
+### 3.2 Engine-Owned Actions
+
+- `EngineIntentId.MOVEMENT` (`"0x0001"`): Translates `ClientMovementInput` to `EngineAction::Movement { move_dir_x: q32_32, move_dir_y: q32_32, client_seq }` and updates local prediction (`prediction-rollback.md`).
+- `EngineIntentId.LOGOUT` (`"0x0002"`): Emits `EngineAction::InitiateLogout { is_safe_zone }` where `is_safe_zone` is derived from server-known zone bounds (never client-supplied).
+
+### 3.3 Authenticated Intra-Mesh RUDP
+
+All `ActionProposal` packets sent from Edge to Arbiter MUST be framed per `ADR-0004` and prefixed with the canonical 63-byte `MeshAuthHeader` (`ADR-0006` §2.2):
+
+- `RudpChannel::Unreliable` (`0`) for `EngineAction::Movement` (no retransmission; latest-wins coalescing).
+- `RudpChannel::ReliableUnordered` (`1`) for `EngineAction::GameIntent` and `EngineAction::InitiateLogout` (retransmitted until `ack_seq`/`ack_bits` or terminal downstream outcome).
+- `hmac_tag` covers `header[0..31] || payload_bytes` using the active `auth_epoch` key.
+
+### 3.4 Pending Discrete Proposal Timeout
+
+The Proxy Actor tracks in-flight discrete proposals by `event_id` in a bounded map (`MEM-01`). If neither `DownstreamPayload::ActionAck` nor `DownstreamPayload::ActionFailed` arrives within the configured timeout (default `18` ticks / `300 ms`), Edge cancels local optimistic feedback, clears the pending entry, and notifies the client.
+
+---
+
+## 4. Downstream Fan-Out & `WorldSnapshot` Assembly
+
+The Proxy Actor consumes `DownstreamPayload` variants from its owning Arbiter and fans them out to the client over the WebSocket:
+
+| `DownstreamPayload` | Edge Proxy Action | Outbound `EdgeEnvelope` |
+| :--- | :--- | :--- |
+| `EntityDelta` | De-duplicate by monotonic `server_tick`, reconcile prediction (`prediction-rollback.md`), quantize `EntityCore` position/velocity to `NetVec2` and `facing` to `i32` (`facing_quantized`), carry `game_ext_delta` verbatim. | `WorldSnapshot` (`EntityDeltaSnapshot`) |
+| `EntityDespawn` | Remove entity from local interpolation buffer and append to snapshot `despawned` list. | `WorldSnapshot.despawned` |
+| `ActionAck` | Clear pending `event_id` entry; commit client-visible confirmation if needed. | `Ack` (or state delta) |
+| `ActionFailed` | Clear pending `event_id` entry; roll back optimistic client prediction and map `reason_code` to `RejectReason`. | `Reject(EdgeReject)` |
+| `GameNotification` | Forward opaque `NotificationFrame.payload` targeting `entity_id` without inspection (`BOUND-01`). | `MetaResponse` / game notification frame |
+| `DilationTelemetry` | Update cached `dilation_factor` and `entity_count`; forward inside `WorldSnapshot.dilation_factor`. | `WorldSnapshot.dilation_factor` |
+
+### 4.1 Snapshot Ordering & Bounds (`DET-02`, `MEM-01`)
+
+- Entities inside `EdgeEnvelope::WorldSnapshot.entities` MUST respect the `max_len: 512` bound (`despawned` `max_len: 256`) and be emitted in deterministic order (`../spatial-arbiter/interest-management.md`).
+- `WorldSnapshot.server_tick` MUST advance monotonically per session; stale out-of-order downstream datagrams with older ticks MUST be discarded without regressing client state.
+- When `InitiateLogout` completes at the Arbiter or safe-zone teardown finishes, Edge sends `EdgeEnvelope::LogoutComplete { reason }` and closes the session (`../../protocols/spawn-and-logout.md`).

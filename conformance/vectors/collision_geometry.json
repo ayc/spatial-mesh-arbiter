@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "profile": "core-math",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "circle_point_cases": [
+    {
+      "cx": 0,
+      "cy": 0,
+      "radius": 21474836480,
+      "px": 12884901888,
+      "py": 17179869184,
+      "expected": true
+    },
+    {
+      "cx": 0,
+      "cy": 0,
+      "radius": 21474836480,
+      "px": 17179869184,
+      "py": 17179869184,
+      "expected": false
+    },
+    {
+      "cx": -10737418240,
+      "cy": 6442450944,
+      "radius": 8589934592,
+      "px": -4294967296,
+      "py": 6442450944,
+      "expected": true
+    }
+  ],
+  "segment_aabb_los_cases": [
+    {
+      "p0x": 0,
+      "p0y": 0,
+      "p1x": 42949672960,
+      "p1y": 42949672960,
+      "min_x": 17179869184,
+      "min_y": 17179869184,
+      "max_x": 25769803776,
+      "max_y": 25769803776,
+      "expected_blocked": true
+    },
+    {
+      "p0x": 0,
+      "p0y": 0,
+      "p1x": 42949672960,
+      "p1y": 0,
+      "min_x": 17179869184,
+      "min_y": 8589934592,
+      "max_x": 25769803776,
+      "max_y": 25769803776,
+      "expected_blocked": false
+    },
+    {
+      "p0x": 21474836480,
+      "p0y": 0,
+      "p1x": 21474836480,
+      "p1y": 42949672960,
+      "min_x": 17179869184,
+      "min_y": 17179869184,
+      "max_x": 25769803776,
+      "max_y": 25769803776,
+      "expected_blocked": true
+    }
+  ],
+  "soft_separation_cases": [
+    {
+      "ax": 2147483648,
+      "ay": 0,
+      "weight_a": 4294967296,
+      "bx": 0,
+      "by": 0,
+      "weight_b": 12884901888,
+      "separation_radius": 6442450944,
+      "max_push_per_tick": 1288490189,
+      "expected_push_a": {
+        "x": 1288490189,
+        "y": 0
+      },
+      "expected_push_b": {
+        "x": -1073741824,
+        "y": 0
+      }
+    },
+    {
+      "ax": 4294967296,
+      "ay": 0,
+      "weight_a": 8589934592,
+      "bx": 0,
+      "by": 0,
+      "weight_b": 8589934592,
+      "separation_radius": 6442450944,
+      "max_push_per_tick": 1288490189,
+      "expected_push_a": {
+        "x": 1073741824,
+        "y": 0
+      },
+      "expected_push_b": {
+        "x": -1073741824,
+        "y": 0
+      }
+    },
+    {
+      "ax": 12884901888,
+      "ay": 0,
+      "weight_a": 4294967296,
+      "bx": 0,
+      "by": 0,
+      "weight_b": 4294967296,
+      "separation_radius": 6442450944,
+      "max_push_per_tick": 1288490189,
+      "expected_push_a": {
+        "x": 0,
+        "y": 0
+      },
+      "expected_push_b": {
+        "x": 0,
+        "y": 0
+      }
+    }
+  ]
+}

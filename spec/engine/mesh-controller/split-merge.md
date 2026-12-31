@@ -1,0 +1,97 @@
+# Split & Merge Orchestration Policy
+
+- **Status:** Normative
+- **Invariants:** `DET-01`, `DET-02`, `DET-04`, `NET-02`, `BOUND-01`, `BOUND-02`
+- **Referenced Schemas:** [`ControllerCommand::BeginSplit` / `ControllerCommand::BeginMerge` / `ArbiterHeartbeat`](../../schemas/engine/envelopes.yaml), [`SplitHandoffMessage` / `MergeHandoffMessage`](../../schemas/engine/handoffs.yaml), [`Rect`](../../schemas/engine/primitives.yaml)
+- **Related Specs:** [`rtree-topology.md`](rtree-topology.md), [`warm-pool.md`](warm-pool.md), [`global-events.md`](global-events.md), [`../spatial-arbiter/kinematic-dilation.md`](../spatial-arbiter/kinematic-dilation.md), [`../../protocols/split.md`](../../protocols/split.md), [`../../protocols/merge.md`](../../protocols/merge.md)
+
+---
+
+## 1. Deterministic Rebalancing Policy
+
+Rebalancing decisions are driven **strictly by deterministic entity counts** (`ArbiterHeartbeat.entity_count`) and geometric cell dimensions (`Rect`)—never by hardware-dependent metrics such as CPU percentage, memory RSS, or OS load average. This guarantees identical scaling decisions across heterogeneous hosts and reproducible conformance tests.
+
+All threshold checks compare `q32_32` dimensions using `ADR-0001` fixed-point arithmetic (`DET-01`).
+
+---
+
+## 2. Structural Lower Bound: `min_cell_size`
+
+Every Arbiter leaf cell MUST satisfy:
+
+```text
+width  = fx_sub_sat(bounds.max.x, bounds.min.x)
+height = fx_sub_sat(bounds.max.y, bounds.min.y)
+can_split = (width >= 2 * min_cell_size) or (height >= 2 * min_cell_size)
+```
+
+- `min_cell_size` is configured at shard boot (typically equal to `LiveConfig.combat_radius`, default `"40.0"` m) so standard local interactions remain within one neighbor hop (`TTL=1`).
+- **Hard floor (also enforced under sustained dilation, `T3-08`):** The Controller MUST **never** split a cell along an axis whose resulting child dimension would fall below `min_cell_size`. When a cell reaches `min_cell_size` on both axes and remains overloaded, the Arbiter absorbs load via [Kinematic Dilation](../spatial-arbiter/kinematic-dilation.md) and soft-collision separation rather than subdividing further.
+
+---
+
+## 3. Split & Merge Hysteresis Rules
+
+To prevent rapid split/merge oscillation ("flapping") when entity count hovers near a threshold, the Controller enforces separate high/low thresholds **and** minimum dwell windows:
+
+| Parameter | Typical Default | Role |
+| :--- | ---: | :--- |
+| `split_entity_threshold` | `400` | High watermark triggering split eligibility (`entity_count > split_entity_threshold`). |
+| `merge_entity_threshold` | `150` | Combined sibling low watermark (`A.entity_count + B.entity_count < merge_entity_threshold`). |
+| `split_hysteresis_ticks` | `180` (3s) | Consecutive ticks above `split_entity_threshold` required before issuing `BeginSplit`. |
+| `merge_hysteresis_ticks` | `600` (10s) | Consecutive ticks below `merge_entity_threshold` required before issuing `BeginMerge`. |
+| `rebalance_cooldown_ticks` | `300` (5s) | Minimum cooldown after a cell completes a split or merge before participating in another rebalance. |
+
+### 3.1 Split Eligibility & Axis Selection
+
+A cell `P` is eligible to split when **all** of the following hold:
+
+1. `P` is in `Allocated` state with no active split or merge in flight.
+2. `P.entity_count > effective_split_threshold` (scaled by `1.5x` if [Warm Pool](warm-pool.md) conservation mode is active) continuously for `split_hysteresis_ticks`.
+3. `can_split == true` (`width >= 2 * min_cell_size` or `height >= 2 * min_cell_size`).
+4. At least one `Ready` Arbiter is available in the Warm Pool.
+5. `current_tick - P.last_rebalance_tick >= rebalance_cooldown_ticks`.
+
+**Deterministic split line:** Split along the **longer axis** (tie-break: split vertically along X when `width == height`). Compute the midpoint snapped deterministically inside `q32_32` so both `parent_bounds` and `child_bounds` remain `>= min_cell_size`, share zero overlap, and cover `P.bounds` with zero gaps ([`rtree-topology.md`](rtree-topology.md) §2.1).
+
+### 3.2 Merge Eligibility & Winner Election
+
+Two sibling cells `(A, B)` are eligible to merge when **all** of the following hold:
+
+1. Both `A` and `B` are `Allocated` with no active split or merge in flight.
+2. `A.bounds ∪ B.bounds` forms an exact axis-aligned `Rect` with zero gaps and zero third-party overlap.
+3. `A.entity_count + B.entity_count < merge_entity_threshold` continuously for `merge_hysteresis_ticks`.
+4. `current_tick - max(A.last_rebalance_tick, B.last_rebalance_tick) >= rebalance_cooldown_ticks`.
+
+**Deterministic winner election:** The **absorbing Arbiter** (`absorbing_arbiter_id`) is the sibling with the **lower `arbiter_id`**; the higher `arbiter_id` is the **retiring Arbiter**.
+
+---
+
+## 4. Controller Orchestration Flows
+
+### 4.1 Split (`ControllerCommand::BeginSplit`)
+
+Full cross-process wire states, WAL catch-up, idempotency ledger partitioning, and failure/abort handling are canonical in [`../../protocols/split.md`](../../protocols/split.md). From the Controller's perspective:
+
+1. Allocate `child_arbiter_id` from the [Warm Pool](warm-pool.md).
+2. Generate unique `split_id: uuid`.
+3. Send `ControllerCommand::BeginSplit { split_id, child_arbiter_id, child_tcp_endpoint, parent_bounds, child_bounds }` to parent `P` over TCP.
+4. Track split state until completion (or abort timeout). On commit, atomically replace `P.bounds` with `(parent_bounds, child_bounds)` in the R-Tree, increment the topology epoch, and broadcast `AssignJurisdiction` / `UpdateNeighbors` to affected neighbors.
+5. On abort or timeout, release `child_arbiter_id` back to the Warm Pool via `DrainAndShutdown` and retain `P`'s original bounds unchanged (`NET-02`).
+
+### 4.2 Merge (`ControllerCommand::BeginMerge`)
+
+Full cross-process wire states, phase-safe idempotency ledger union, and Ghost-to-Real promotion are canonical in [`../../protocols/merge.md`](../../protocols/merge.md). From the Controller's perspective:
+
+1. Generate unique `merge_id: uuid` and compute `merged_bounds = A.bounds ∪ B.bounds`.
+2. Send `ControllerCommand::BeginMerge { merge_id, absorbing_arbiter_id, absorbing_tcp_endpoint, merged_bounds }` to the retiring Arbiter over TCP.
+3. Track merge state until drain completion (or abort timeout). On commit, atomically collapse `A` and `B` into `absorbing_arbiter_id` with `merged_bounds`, increment the topology epoch, and broadcast `UpdateNeighbors` to adjacent cells.
+4. Once the `MAX_EVENT_AGE_TICKS` forwarding drain completes, issue `ControllerCommand::DrainAndShutdown` to the retiring Arbiter to recycle it into the [Warm Pool](warm-pool.md).
+
+---
+
+## 5. Single-Active-Rebalance Guard & Concurrency Safety
+
+- Each Arbiter participates in **at most one** active split or merge operation at any instant.
+- If a cell's heartbeat stops mid-split or mid-merge, the Controller immediately aborts the in-flight rebalance and executes the v1 crash recovery path ([`../../protocols/arbiter-crash.md`](../../protocols/arbiter-crash.md), [`ADR-0005`](../../decisions/0005-v1-arbiter-crash-model.md)) so uncommitted shadows never promote (`NET-02`).
+- **Observability:** Emit counters for `split_started_total`, `split_committed_total`, `split_aborted_total`, `split_refused_min_cell_total`, `merge_started_total`, `merge_committed_total`, and `merge_aborted_total`.

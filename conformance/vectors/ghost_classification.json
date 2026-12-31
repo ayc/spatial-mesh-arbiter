@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "profile": "arbiter",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "ghost_high_speed_threshold": 64424509440,
+  "ghost_teleport_distance": 107374182400,
+  "ghost_anomaly_margin": 6442450944,
+  "max_ghost_gap_ticks": 15,
+  "source_classification_cases": [
+    {
+      "delta_x": 858993459,
+      "delta_y": 0,
+      "vel_x": 25769803776,
+      "vel_y": 0,
+      "discrete_teleport": false,
+      "expected_class": "Normal"
+    },
+    {
+      "delta_x": 2147483648,
+      "delta_y": 0,
+      "vel_x": 85899345920,
+      "vel_y": 0,
+      "discrete_teleport": false,
+      "expected_class": "HighSpeed"
+    },
+    {
+      "delta_x": 128849018880,
+      "delta_y": 0,
+      "vel_x": 21474836480,
+      "vel_y": 0,
+      "discrete_teleport": false,
+      "expected_class": "Teleport"
+    },
+    {
+      "delta_x": 4294967296,
+      "delta_y": 0,
+      "vel_x": 0,
+      "vel_y": 0,
+      "discrete_teleport": true,
+      "expected_class": "Teleport"
+    }
+  ],
+  "receiver_validation_cases": [
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 25769803776,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 429496730,
+      "new_y": 0,
+      "source_tick": 101,
+      "movement_class": "Normal",
+      "expected_result": "AcceptHealthy"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 51539607552,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 8589934592,
+      "new_y": 0,
+      "source_tick": 110,
+      "movement_class": "Normal",
+      "expected_result": "AcceptHealthy"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 25769803776,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 42949672960,
+      "new_y": 0,
+      "source_tick": 101,
+      "movement_class": "Normal",
+      "expected_result": "DegradeGhost"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 0,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 214748364800,
+      "new_y": 0,
+      "source_tick": 101,
+      "movement_class": "Teleport",
+      "expected_result": "AcceptSnap"
+    }
+  ]
+}

@@ -1,0 +1,51 @@
+# Meta Spawn Handshake & Epoch Alignment
+
+- **Status:** Normative (Phase 2)
+- **Authority:** [`ADR-0003`](../../decisions/0003-engine-game-boundary.md), [`ADR-0004`](../../decisions/0004-canonical-binary-wire-encoding.md)
+- **Invariants:** `DET-01`, `DET-03`, `NO-IO-01`, `NET-03`, `BOUND-01`, `BOUND-02`
+- **Referenced Schemas:** [`engine.envelopes`](../../schemas/engine/envelopes.yaml), [`engine.entity_core`](../../schemas/engine/entity_core.yaml), [`engine.client_wire`](../../schemas/engine/client_wire.yaml)
+
+---
+
+## 1. Purpose & Purity Boundary (`NO-IO-01`)
+
+The Spawn Handshake bridges persistent off-tick Meta Platform records and the pure 60Hz Spatial Arbiter loop without ever allowing database queries inside `tick()`.
+
+All persistent loading, coordinate resolution, and `EntityId` allocation happen asynchronously in Meta Platform before the target Arbiter receives a self-contained `SoftStateSnapshot`.
+
+---
+
+## 2. Off-Tick `build_initial_entity` & Spatial Resolution
+
+Upon validating `AuthRequest` (when `resume_session_id` is `None`, or no reclaimable `Orphaned` session exists):
+
+1. **Identity & `EntityId` Allocation:** Meta resolves `(account_id, character_id, zone_id)` and allocates a fresh generational `EntityId` (`session-manager.md` §1.1).
+2. **Game Plugin Callback (`ADR-0003`):** Meta invokes the effectful off-tick plugin seam (`../game-plugin/interface.md`):
+   ```text
+   (core: EntityCore, game_ext: bytes) = build_initial_entity(character_id, zone_id)
+   ```
+   - `core` carries spatial and kinematic fields (`entity_id`, `position: Vec2F`, `velocity`, `facing`, `move_speed`, `weight`, `time_scale`, `radius`, `is_active`, `movement_class`) in Q32.32 fixed-point (`DET-01`).
+   - `game_ext` (`max_len: 4096`) holds opaque template-versioned initialization bytes (`BOUND-01`).
+3. **Target Arbiter Lookup:** Meta queries the Mesh Controller R-Tree (`../mesh-controller/rtree-topology.md`) for the unique authoritative `arbiter_id` whose `Rect` owns `core.position` (using R-Tree depth, then lowest `arbiter_id` tie-breaker).
+
+---
+
+## 3. `data_epoch` Alignment & `RetryableEpochLag`
+
+Meta Platform, the target Arbiter, and the Edge Node MUST agree on a compatible `data_epoch` before spawning the entity (`../../protocols/data-epoch-rollout.md`):
+
+1. **Epoch Match:** Meta stamps `SoftStateSnapshot.data_epoch` with the current target `data_epoch` active in the Mesh Controller.
+2. **1-Epoch Lag Tolerance (`RetryableEpochLag`):** If the target Arbiter reports `arbiter.data_epoch + 1 == meta.data_epoch` (i.e., the Arbiter's off-tick asset loader is still completing `PrepareDataEpoch` SHA-256 verification and atomic swap), Meta treats this as **`RetryableEpochLag`** and retries spawn placement with bounded backoff until the Arbiter swaps or a bounded timeout elapses.
+3. **Unrecoverable Epoch Drift:** If `meta.data_epoch - arbiter.data_epoch > 1` or retry budget expires, spawn MUST fail closed cleanly so clients never enter simulation with mismatched game definitions.
+
+---
+
+## 4. `MeshInternalEvent::SpawnEntity` & `AuthResult`
+
+1. **Spawn Envelope Dispatch (`NET-03`):** Meta delivers `MeshInternalEvent::SpawnEntity(SoftStateSnapshot)` containing `{ entity_id, core, game_ext, snapshot_tick, data_epoch }` to the target Arbiter (`arbiter.{arbiter_id}.commands` / authenticated RUDP mesh channel).
+2. **Arbiter Ingress:** At the start of its next 60Hz tick, the target Arbiter verifies `data_epoch` and spatial ownership (forwarding via split/merge drain if topology shifted concurrently), inserts `EntityRecord { core, game_ext }` into its ascending `EntityId` map (`DET-02`), and initializes downstream replication.
+3. **Session & Client Bootstrap:** Meta commits `SessionMapping { session_id, account_id, entity_id, edge_node_id, arbiter_id, data_epoch }` and instructs the Edge Node to return `EdgeEnvelope::AuthResponse(AuthResult)` with:
+   - `status: AuthStatus::Ok`
+   - `session_id: Some(...)`, `entity_id: Some(...)`
+   - `data_epoch`, `server_tick`, `heartbeat_interval_ms`
+4. **Initial Snapshot:** The Edge Proxy Actor routes future proposals to `arbiter_id` and immediately pushes the initial `EdgeEnvelope::WorldSnapshot` to the client (`../../protocols/spawn-and-logout.md`).

@@ -1,0 +1,57 @@
+# Event Bus Partitioning, Consumers & DLQ
+
+- **Status:** Normative (Phase 2)
+- **Authority:** [`ADR-0002`](../../decisions/0002-event-bus-redpanda.md), [`ADR-0004`](../../decisions/0004-canonical-binary-wire-encoding.md)
+- **Invariants:** `NO-IO-01`, `MEM-01`, `MEM-02`, `DET-03`, `BOUND-01`, `BOUND-02`
+- **Referenced Schemas:** [`HardEventRecord`](../../schemas/engine/entity_core.yaml), [`DeadLetterRecord`](../../schemas/engine/envelopes.yaml), [`ArbiterCrashedEvent`](../../schemas/engine/envelopes.yaml)
+
+---
+
+## 1. Redpanda Topic Architecture (`ADR-0002`)
+
+The durable asynchronous Event Bus uses a **Kafka-compatible streaming API (Redpanda)**. Broker auto-topic-creation MUST be disabled; all topics, ACLs, and retention policies MUST be provisioned explicitly:
+
+| Topic Pattern | Partition Key | Producer | Purpose |
+| :--- | :--- | :--- | :--- |
+| `hard_state.arbiter.{arbiter_id}` | `HardEventRecord.partition_key` | Arbiter off-tick publisher | Per-Arbiter durable `HardEventRecord` stream; isolates hotspot surge traffic. |
+| `arbiter.{arbiter_id}.commands` | `entity_id` / `event_id` | Meta Platform | Asynchronous inbound control/spawn commands targeted at an Arbiter. |
+| `controller.mesh.events` | `crashed_arbiter_id` | Mesh Controller | Control-plane lifecycle events (including `ArbiterCrashedEvent`). |
+| `deadletter.meta.{service}.hard_state` | `DeadLetterRecord.event_id` | Meta consumers | Quarantined poison/exhausted records for `consumer_service`. |
+| `deadletter.mesh.commands` | `DeadLetterRecord.event_id` | Arbiter / mesh consumers | Quarantined poison/exhausted mesh command records. |
+
+All Event Bus payloads MUST be encoded using canonical binary framing (`ADR-0004`) and carry a unique `event_id: uuid`. Ordering is guaranteed **per topic partition only**.
+
+---
+
+## 2. Non-Blocking Arbiter Publisher (`NO-IO-01`, `MEM-01`)
+
+1. **Bounded Outbound Channel:** Inside `tick()`, `ActionOutcome.hard_events` (`vec<HardEventRecord>`, `max_len: 64`) is pushed onto a **bounded, non-blocking** in-memory channel to an off-loop publisher worker. The 60Hz loop MUST NEVER block on broker network I/O or disk fsync (`NO-IO-01`).
+2. **Saturation Policy (`MEM-02`):** If the bounded publisher channel reaches capacity under extreme outage, the Arbiter MUST NOT block `tick()`; it increments saturation telemetry and triggers backpressure/alerting per deployment policy.
+3. **Idempotent Producer:** The off-loop publisher drains batches and produces to `hard_state.arbiter.{arbiter_id}` with broker idempotence enabled and `acks=all`.
+
+---
+
+## 3. At-Least-Once Consumer Durability
+
+Meta Platform services consume `hard_state.arbiter.{arbiter_id}` and `controller.mesh.events` using consumer groups with **at-least-once** delivery:
+
+1. **Commit-After-Persist:** A consumer MUST NOT commit its Kafka/Redpanda offset before the corresponding durable Postgres transaction commits.
+2. **`event_id` Deduplication:** Every consumer MUST record/check `event_id` atomically inside its durable database transaction so rebalance or crash replays execute idempotently with zero double-application.
+3. **Game Plugin Dispatch (`BOUND-01`):** Engine-owned lifecycle events (such as `ArbiterCrashedEvent`) are handled by Meta Platform (`crash-recovery.md`). Game-owned `HardEventRecord` payloads (`event_type`, `payload: bytes`) are dispatched opaquely to `handle_hard_event(event_type, payload)` (`../game-plugin/interface.md`).
+
+---
+
+## 4. `DeadLetterRecord` Quarantine Contract
+
+Silent dropping of unprocessable Event Bus records is forbidden (`MEM-02`, `ADR-0002` §2.4). When a consumer encounters a poison/malformed payload or exhausts its retry budget, it MUST publish `DeadLetterRecord` (`../../schemas/engine/envelopes.yaml`) to the service's DLQ topic **before** advancing its consumer offset:
+
+- `event_id: uuid` — Original `HardEventRecord.event_id` (or synthetic UUID if undecodable).
+- `source_topic: string` (`max_len: 128`) — Origin topic name.
+- `consumer_service: string` (`max_len: 64`) — Failing consumer group/service identifier.
+- `attempt_count: u16` — Number of processing attempts prior to quarantine.
+- `error_code: u16`, `error_message: string` (`max_len: 256`), `failed_unix_us: u64`.
+- `original_payload: bytes` (`max_len: 16384`) — Exact raw failing record bytes for deterministic offline triage and replay.
+
+### 4.1 Open Policy Gap
+
+`GAP(T2-05)`: Exact retry count and backoff schedule, whether the engine mandates a shared SQL `processed_events` schema or per-service dedupe tables, and whether consecutive DLQ writes trigger a partition circuit-breaker pause remain open in [`spec/gaps/T2-05-hard-event-consumption.md`](../../gaps/T2-05-hard-event-consumption.md).

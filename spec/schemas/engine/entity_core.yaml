@@ -1,0 +1,158 @@
+schema_version: 1
+namespace: engine.entity_core
+imports:
+  - ./primitives.yaml
+types:
+  EntityCore:
+    kind: record
+    doc: "Game-blind spatial, kinematic, and lifecycle state owned by the engine (ADR-0003)."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: position, type: Vec2F }
+      - { name: velocity, type: Vec2F }
+      - { name: facing, type: q32_32 }
+      - { name: knockback_vel, type: Vec2F }
+      - { name: move_speed, type: q32_32 }
+      - { name: weight, type: q32_32 }
+      - { name: time_scale, type: q32_32 }
+      - { name: radius, type: q32_32 }
+      - { name: last_movement_tick, type: u64 }
+      - { name: is_active, type: bool }
+      - { name: movement_class, type: GhostMovementClass }
+
+  EntityRecord:
+    kind: record
+    doc: "Authoritative entity storage pairing engine core state with opaque game extension bytes."
+    fields:
+      - { name: core, type: EntityCore }
+      - { name: game_ext, type: bytes, max_len: 4096 }
+
+  EntityStateUpdate:
+    kind: record
+    doc: "Partial or full entity state delta for snapshot or replication paths."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: core_delta, type: "option<EntityCore>" }
+      - { name: game_ext_delta, type: "option<bytes>", max_len: 4096 }
+
+  SoftStateSnapshot:
+    kind: record
+    doc: "Complete point-in-time snapshot of an entity for spawn and transfer."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: core, type: EntityCore }
+      - { name: game_ext, type: bytes, max_len: 4096 }
+      - { name: snapshot_tick, type: u64 }
+      - { name: data_epoch, type: u32 }
+
+  ProjectileActor:
+    kind: record
+    doc: "Game-blind moving collision actor simulated by the Spatial Arbiter."
+    fields:
+      - { name: projectile_id, type: EntityId }
+      - { name: owner_id, type: EntityId }
+      - { name: position, type: Vec2F }
+      - { name: velocity, type: Vec2F }
+      - { name: collision, type: CollisionGeometry }
+      - { name: homing_target, type: "option<EntityId>" }
+      - { name: pierce_remaining, type: u16 }
+      - { name: fuse_remaining_ticks, type: u32 }
+      - { name: ttl_ticks, type: u32 }
+      - { name: origin_arbiter_id, type: u32 }
+      - { name: data_epoch, type: u32 }
+      - { name: game_payload, type: bytes, max_len: 2048 }
+
+  ZoneActor:
+    kind: record
+    doc: "Stationary or entity-attached periodic collision region simulated by the Spatial Arbiter."
+    fields:
+      - { name: zone_id, type: EntityId }
+      - { name: owner_id, type: EntityId }
+      - { name: attached_entity, type: "option<EntityId>" }
+      - { name: position, type: Vec2F }
+      - { name: collision, type: CollisionGeometry }
+      - { name: pulse_interval_ticks, type: u32 }
+      - { name: ticks_until_next_pulse, type: u32 }
+      - { name: remaining_duration_ticks, type: u32 }
+      - { name: data_epoch, type: u32 }
+      - { name: game_payload, type: bytes, max_len: 2048 }
+
+  OpaqueRelay:
+    kind: record
+    doc: "Directed cross-arbiter opaque game payload deduplicated by event_id."
+    fields:
+      - { name: target_arbiter_id, type: u32 }
+      - { name: event_id, type: uuid }
+      - { name: payload, type: bytes, max_len: 4096 }
+
+  HardEventRecord:
+    kind: record
+    doc: "Durable off-tick event envelope published asynchronously to the Event Bus."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: topic, type: string, max_len: 128 }
+      - { name: partition_key, type: string, max_len: 128 }
+      - { name: event_type, type: u16 }
+      - { name: tick, type: u64 }
+      - { name: payload, type: bytes, max_len: 16384 }
+
+  GlobalEventRequest:
+    kind: record
+    doc: "Spatial escalation request forwarded from an Arbiter to the Mesh Controller."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: center, type: Vec2F }
+      - { name: collision, type: CollisionGeometry }
+      - { name: lead_time_ticks, type: u32 }
+      - { name: data_epoch, type: u32 }
+      - { name: payload, type: bytes, max_len: 4096 }
+
+  NotificationFrame:
+    kind: record
+    doc: "Bounded opaque game notification targeted at a single entity session."
+    fields:
+      - { name: target_entity, type: EntityId }
+      - { name: payload, type: bytes, max_len: 4096 }
+
+  ActionOutcome:
+    kind: record
+    doc: "Pure deterministic output returned by game-plugin callbacks on the 60Hz tick."
+    fields:
+      - { name: entity_mutations, type: "ordered_map<EntityId, EntityRecord>", max_len: 256 }
+      - { name: spawn_projectiles, type: "vec<ProjectileActor>", max_len: 64 }
+      - { name: spawn_zones, type: "vec<ZoneActor>", max_len: 16 }
+      - { name: outgoing_relays, type: "vec<OpaqueRelay>", max_len: 64 }
+      - { name: hard_events, type: "vec<HardEventRecord>", max_len: 64 }
+      - { name: downstream_notifications, type: "vec<NotificationFrame>", max_len: 256 }
+      - { name: global_event_requests, type: "vec<GlobalEventRequest>", max_len: 8 }
+
+  NpcTier:
+    kind: enum
+    tag_type: u8
+    doc: "Static engine-level NPC scheduling tier."
+    variants:
+      - { id: 0, name: Tier0Passive }
+      - { id: 1, name: Tier1Local }
+      - { id: 2, name: Tier2Tactical }
+      - { id: 3, name: Tier3Commander }
+
+  NpcDecision:
+    kind: record
+    doc: "Deterministic output of a local NPC tick step."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: desired_velocity, type: Vec2F }
+      - { name: facing, type: q32_32 }
+      - { name: action_intent_id, type: "option<u16>" }
+      - { name: action_payload, type: "option<bytes>", max_len: 2048 }
+
+  AiDirective:
+    kind: record
+    doc: "Opaque commander override directive scoped to Arbiter-local target entities."
+    fields:
+      - { name: directive_id, type: uuid }
+      - { name: commander_id, type: EntityId }
+      - { name: target_entities, type: "vec<EntityId>", max_len: 256 }
+      - { name: issued_tick, type: u64 }
+      - { name: ttl_ticks, type: u32 }
+      - { name: payload, type: bytes, max_len: 4096 }

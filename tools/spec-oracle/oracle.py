@@ -243,6 +243,132 @@ class IdempotencyLedger:
 
 
 # ---------------------------------------------------------------------------
+# 3b. Phase 2 Reference Evaluators (Collision, Metronome, Token Bucket, Ghost T3-02)
+# ---------------------------------------------------------------------------
+
+def circle_overlaps_point(cx: int, cy: int, radius: int, px: int, py: int) -> bool:
+    return fx_hypot_floor(fx_sub_sat(px, cx), fx_sub_sat(py, cy)) <= radius
+
+
+def query_segment_aabb(
+    p0x: int, p0y: int, p1x: int, p1y: int, min_x: int, min_y: int, max_x: int, max_y: int
+) -> bool:
+    """Deterministic Q32.32 slab test; returns True if segment [p0, p1] hits AABB [min, max]."""
+    tmin = 0
+    tmax = ONE
+    for p0, p1, bmin, bmax in ((p0x, p1x, min_x, max_x), (p0y, p1y, min_y, max_y)):
+        d = fx_sub_sat(p1, p0)
+        if d == 0:
+            if p0 < bmin or p0 > bmax:
+                return False
+        else:
+            t1 = fx_div_trunc_sat(fx_sub_sat(bmin, p0), d)
+            t2 = fx_div_trunc_sat(fx_sub_sat(bmax, p0), d)
+            lo, hi = (t1, t2) if t1 <= t2 else (t2, t1)
+            if lo > tmin:
+                tmin = lo
+            if hi < tmax:
+                tmax = hi
+            if tmin > tmax:
+                return False
+    return True
+
+
+def soft_separation_push(
+    ax: int, ay: int, weight_a: int, bx: int, by: int, weight_b: int, sep_radius: int, max_push: int
+) -> tuple[int, int, int, int]:
+    """Mass-weighted deterministic separation push along (A - B)."""
+    dx = fx_sub_sat(ax, bx)
+    dy = fx_sub_sat(ay, by)
+    dist = fx_hypot_floor(dx, dy)
+    if dist >= sep_radius or dist == 0:
+        return (0, 0, 0, 0)
+    overlap = fx_sub_sat(sep_radius, dist)
+    nx = fx_div_trunc_sat(dx, dist)
+    ny = fx_div_trunc_sat(dy, dist)
+    total_w = fx_add_sat(weight_a, weight_b)
+    if total_w <= 0:
+        share_a = fx_parse_decimal("0.5")
+        share_b = fx_parse_decimal("0.5")
+    else:
+        share_a = fx_div_trunc_sat(weight_b, total_w)
+        share_b = fx_div_trunc_sat(weight_a, total_w)
+    mag_a = min(fx_mul_floor_sat(overlap, share_a), max_push)
+    mag_b = min(fx_mul_floor_sat(overlap, share_b), max_push)
+    return (
+        fx_mul_floor_sat(nx, mag_a),
+        fx_mul_floor_sat(ny, mag_a),
+        -fx_mul_floor_sat(nx, mag_b),
+        -fx_mul_floor_sat(ny, mag_b),
+    )
+
+
+def metronome_step(
+    local_tick: int,
+    controller_tick: int | None,
+    current_offset_us: int,
+    ticks_since_heartbeat: int,
+) -> dict[str, Any]:
+    """Bounded slew (<=50 us/frame), clamp (<=1000 us), outlier filter (>300 ticks)."""
+    degraded = ticks_since_heartbeat >= 600
+    ignored_outlier = False
+    if controller_tick is None:
+        desired = 0 if ticks_since_heartbeat >= 180 else current_offset_us
+    else:
+        diff = controller_tick - local_tick
+        if abs(diff) > 300:
+            ignored_outlier = True
+            desired = current_offset_us
+        else:
+            desired = max(-1000, min(1000, diff * 200))
+    delta = max(-50, min(50, desired - current_offset_us))
+    next_offset = max(-1000, min(1000, current_offset_us + delta))
+    return {
+        "next_offset_us": next_offset,
+        "ignored_outlier": ignored_outlier,
+        "degraded_warning": degraded,
+    }
+
+
+def classify_ghost_movement(
+    delta_x: int,
+    delta_y: int,
+    vel_x: int,
+    vel_y: int,
+    discrete_teleport: bool,
+    high_speed_threshold: int = fx_parse_decimal("15.0"),
+    teleport_distance: int = fx_parse_decimal("25.0"),
+) -> str:
+    if discrete_teleport or fx_hypot_floor(delta_x, delta_y) > teleport_distance:
+        return "Teleport"
+    if fx_hypot_floor(vel_x, vel_y) > high_speed_threshold:
+        return "HighSpeed"
+    return "Normal"
+
+
+def validate_ghost_update(
+    last_x: int,
+    last_y: int,
+    last_vx: int,
+    last_vy: int,
+    last_tick: int,
+    new_x: int,
+    new_y: int,
+    source_tick: int,
+    movement_class: str,
+    anomaly_margin: int = fx_parse_decimal("1.5"),
+) -> str:
+    if movement_class == "Teleport":
+        return "AcceptSnap"
+    dt_ticks = min(max(source_tick - last_tick, 1), 15)
+    margin = fx_add_sat(anomaly_margin, anomaly_margin) if movement_class == "HighSpeed" else anomaly_margin
+    step_per_tick = fx_div_trunc_sat(fx_hypot_floor(last_vx, last_vy), fx_from_i32(60))
+    expected_max = fx_add_sat(fx_mul_floor_sat(step_per_tick, fx_from_i32(dt_ticks)), margin)
+    disp = fx_hypot_floor(fx_sub_sat(new_x, last_x), fx_sub_sat(new_y, last_y))
+    return "AcceptHealthy" if disp <= expected_max else "DegradeGhost"
+
+
+# ---------------------------------------------------------------------------
 # 4. Canonical Binary Codec Driven Directly by spec/schemas/**/*.yaml
 # ---------------------------------------------------------------------------
 
@@ -860,7 +986,352 @@ def generate_all() -> None:
         + "\n",
         encoding="utf-8",
     )
-    print("spec-oracle: generated 5 conformance vector files in conformance/vectors/.")
+    # F. collision_geometry.json (Circle overlap, query_segment_aabb LoS, mass-weighted soft separation)
+    circle_cases = [
+        {"cx": 0, "cy": 0, "radius": fx_from_i32(5), "px": fx_from_i32(3), "py": fx_from_i32(4), "expected": True},
+        {"cx": 0, "cy": 0, "radius": fx_from_i32(5), "px": fx_from_i32(4), "py": fx_from_i32(4), "expected": False},
+        {"cx": fx_parse_decimal("-2.5"), "cy": fx_parse_decimal("1.5"), "radius": fx_parse_decimal("2.0"), "px": fx_parse_decimal("-1.0"), "py": fx_parse_decimal("1.5"), "expected": True},
+    ]
+    for cc in circle_cases:
+        assert circle_overlaps_point(cc["cx"], cc["cy"], cc["radius"], cc["px"], cc["py"]) == cc["expected"]
+
+    los_cases = [
+        # Segment crosses obstacle [4,4]-[6,6]
+        {"p0x": 0, "p0y": 0, "p1x": fx_from_i32(10), "p1y": fx_from_i32(10), "min_x": fx_from_i32(4), "min_y": fx_from_i32(4), "max_x": fx_from_i32(6), "max_y": fx_from_i32(6), "expected_blocked": True},
+        # Segment misses obstacle
+        {"p0x": 0, "p0y": 0, "p1x": fx_from_i32(10), "p1y": 0, "min_x": fx_from_i32(4), "min_y": fx_from_i32(2), "max_x": fx_from_i32(6), "max_y": fx_from_i32(6), "expected_blocked": False},
+        # Vertical segment inside x-slab hitting y-slab
+        {"p0x": fx_from_i32(5), "p0y": 0, "p1x": fx_from_i32(5), "p1y": fx_from_i32(10), "min_x": fx_from_i32(4), "min_y": fx_from_i32(4), "max_x": fx_from_i32(6), "max_y": fx_from_i32(6), "expected_blocked": True},
+    ]
+    for lc in los_cases:
+        assert query_segment_aabb(lc["p0x"], lc["p0y"], lc["p1x"], lc["p1y"], lc["min_x"], lc["min_y"], lc["max_x"], lc["max_y"]) == lc["expected_blocked"]
+
+    sep_push_cases = []
+    for ax, ay, wa, bx, by, wb in [
+        (fx_parse_decimal("0.5"), 0, fx_from_i32(1), 0, 0, fx_from_i32(3)),
+        (fx_parse_decimal("1.0"), 0, fx_from_i32(2), 0, 0, fx_from_i32(2)),
+        (fx_parse_decimal("3.0"), 0, fx_from_i32(1), 0, 0, fx_from_i32(1)),
+    ]:
+        pax, pay, pbx, pby = soft_separation_push(
+            ax, ay, wa, bx, by, wb, fx_parse_decimal("1.5"), fx_parse_decimal("0.3")
+        )
+        sep_push_cases.append(
+            {
+                "ax": ax, "ay": ay, "weight_a": wa,
+                "bx": bx, "by": by, "weight_b": wb,
+                "separation_radius": fx_parse_decimal("1.5"),
+                "max_push_per_tick": fx_parse_decimal("0.3"),
+                "expected_push_a": {"x": pax, "y": pay},
+                "expected_push_b": {"x": pbx, "y": pby},
+            }
+        )
+    (VECTORS_DIR / "collision_geometry.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "profile": "core-math",
+                "generated_by": "tools/spec-oracle/oracle.py",
+                "circle_point_cases": circle_cases,
+                "segment_aabb_los_cases": los_cases,
+                "soft_separation_cases": sep_push_cases,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # G. metronome_slew.json (Scenario P deterministic slew & outlier filter)
+    metro_cases = []
+    offset = 0
+    for local_tick, ctrl_tick, since_hb in [
+        (100, 110, 0),    # +10 ticks -> desired +1000, slewed +50
+        (101, 111, 0),    # slewed +100
+        (102, 500, 0),    # +398 outlier -> ignored, stays +100
+        (103, 103, 0),    # aligned -> desired 0, slewed +50
+        (104, None, 180), # 3s loss -> decays to 0
+        (105, None, 600), # 10s loss -> degraded warning
+    ]:
+        res = metronome_step(local_tick, ctrl_tick, offset, since_hb)
+        metro_cases.append(
+            {
+                "local_tick": local_tick,
+                "controller_tick": ctrl_tick,
+                "prev_offset_us": offset,
+                "ticks_since_heartbeat": since_hb,
+                "expected": res,
+            }
+        )
+        offset = res["next_offset_us"]
+    (VECTORS_DIR / "metronome_slew.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "profile": "arbiter",
+                "generated_by": "tools/spec-oracle/oracle.py",
+                "max_slew_us_per_frame": 50,
+                "max_abs_offset_us": 1000,
+                "outlier_threshold_ticks": 300,
+                "cases": metro_cases,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # H. token_bucket.json (per-entity proposal rate limiting)
+    tb_cap, tb_refill = 4, 1
+    tb_tokens = tb_cap
+    tb_steps = []
+    for tick, do_refill, cost in [
+        (1, False, 1),
+        (1, False, 1),
+        (1, False, 1),
+        (1, False, 1),
+        (1, False, 1),  # empty -> reject!
+        (2, True, 1),   # refill +1 -> 1, accept -> 0
+        (3, True, 2),   # refill +1 -> 1, cost 2 -> reject (fail-closed, remains 1!)
+        (4, True, 2),   # refill +1 -> 2, cost 2 -> accept -> 0
+        (10, True, 0),  # cap check
+    ]:
+        if do_refill:
+            tb_tokens = min(tb_cap, tb_tokens + tb_refill)
+        if cost == 0:
+            accepted = True
+        elif tb_tokens >= cost:
+            tb_tokens -= cost
+            accepted = True
+        else:
+            accepted = False
+        tb_steps.append(
+            {
+                "tick": tick,
+                "refill_before_consume": do_refill,
+                "cost": cost,
+                "expected_accepted": accepted,
+                "expected_remaining_tokens": tb_tokens,
+            }
+        )
+    (VECTORS_DIR / "token_bucket.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "profile": "arbiter",
+                "generated_by": "tools/spec-oracle/oracle.py",
+                "capacity": tb_cap,
+                "refill_per_tick": tb_refill,
+                "steps": tb_steps,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # I. ghost_classification.json (T3-02 thresholds + lag-spike vs teleport validation)
+    ghost_class_cases = [
+        {"delta_x": fx_parse_decimal("0.2"), "delta_y": 0, "vel_x": fx_parse_decimal("6.0"), "vel_y": 0, "discrete_teleport": False},
+        {"delta_x": fx_parse_decimal("0.5"), "delta_y": 0, "vel_x": fx_parse_decimal("20.0"), "vel_y": 0, "discrete_teleport": False},
+        {"delta_x": fx_parse_decimal("30.0"), "delta_y": 0, "vel_x": fx_parse_decimal("5.0"), "vel_y": 0, "discrete_teleport": False},
+        {"delta_x": fx_parse_decimal("1.0"), "delta_y": 0, "vel_x": 0, "vel_y": 0, "discrete_teleport": True},
+    ]
+    for gc in ghost_class_cases:
+        gc["expected_class"] = classify_ghost_movement(
+            gc["delta_x"], gc["delta_y"], gc["vel_x"], gc["vel_y"], gc["discrete_teleport"]
+        )
+    ghost_val_cases = [
+        # Normal 1-tick step within margin
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(6), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("0.1"), "new_y": 0, "source_tick": 101, "movement_class": "Normal"},
+        # 10-tick lag spike moving at 12 u/s -> 2.0u + 1.5u margin = 3.5u -> AcceptHealthy!
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(12), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("2.0"), "new_y": 0, "source_tick": 110, "movement_class": "Normal"},
+        # Excessive jump with Normal class -> DegradeGhost!
+        {"last_x": 0, "last_y": 0, "last_vx": fx_from_i32(6), "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("10.0"), "new_y": 0, "source_tick": 101, "movement_class": "Normal"},
+        # Explicit Teleport -> AcceptSnap!
+        {"last_x": 0, "last_y": 0, "last_vx": 0, "last_vy": 0, "last_tick": 100, "new_x": fx_parse_decimal("50.0"), "new_y": 0, "source_tick": 101, "movement_class": "Teleport"},
+    ]
+    for gv in ghost_val_cases:
+        gv["expected_result"] = validate_ghost_update(
+            gv["last_x"], gv["last_y"], gv["last_vx"], gv["last_vy"], gv["last_tick"],
+            gv["new_x"], gv["new_y"], gv["source_tick"], gv["movement_class"],
+        )
+    (VECTORS_DIR / "ghost_classification.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "profile": "arbiter",
+                "generated_by": "tools/spec-oracle/oracle.py",
+                "ghost_high_speed_threshold": fx_parse_decimal("15.0"),
+                "ghost_teleport_distance": fx_parse_decimal("25.0"),
+                "ghost_anomaly_margin": fx_parse_decimal("1.5"),
+                "max_ghost_gap_ticks": 15,
+                "source_classification_cases": ghost_class_cases,
+                "receiver_validation_cases": ghost_val_cases,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # J. wire_frames/engine_frames.json (Phase 2 engine wire schemas + ordered_map/max_len/UTF-8 malformed tests)
+    client_env_val = {
+        "wire_version": 1,
+        "lane": "Action",
+        "client_seq": 42,
+        "client_tick": 600,
+        "intent_id": 1,
+        "event_id": "11111111-2222-4333-8444-555555555555",
+        "payload": "deadbeef",
+    }
+    client_env_bytes = codec.encode_type("ClientEnvelope", client_env_val)
+    assert codec.decode_strict("ClientEnvelope", client_env_bytes) == client_env_val
+
+    action_prop_val = {
+        "event_id": "11111111-2222-4333-8444-555555555555",
+        "entity_id": (1 << 32) | 7,
+        "client_tick": 600,
+        "data_epoch": 2,
+        "action": {
+            "variant": "Movement",
+            "move_dir_x": ONE,
+            "move_dir_y": -fx_parse_decimal("0.5"),
+            "client_seq": 42,
+        },
+    }
+    action_prop_bytes = codec.encode_type("ActionProposal", action_prop_val)
+    assert codec.decode_strict("ActionProposal", action_prop_bytes) == action_prop_val
+
+    sample_core = {
+        "entity_id": 10,
+        "position": {"x": fx_from_i32(1), "y": fx_from_i32(2)},
+        "velocity": {"x": 0, "y": 0},
+        "facing": 0,
+        "knockback_vel": {"x": 0, "y": 0},
+        "move_speed": fx_from_i32(6),
+        "weight": ONE,
+        "time_scale": ONE,
+        "radius": fx_parse_decimal("0.5"),
+        "last_movement_tick": 600,
+        "is_active": True,
+        "movement_class": "Normal",
+    }
+    sample_core_2 = dict(sample_core, entity_id=20)
+    outcome_val = {
+        "entity_mutations": [
+            [10, {"core": sample_core, "game_ext": "aabb"}],
+            [20, {"core": sample_core_2, "game_ext": "ccdd"}],
+        ],
+        "spawn_projectiles": [],
+        "spawn_zones": [],
+        "outgoing_relays": [],
+        "hard_events": [],
+        "downstream_notifications": [],
+        "global_event_requests": [],
+    }
+    outcome_bytes = codec.encode_type("ActionOutcome", outcome_val)
+    assert codec.decode_strict("ActionOutcome", outcome_bytes) == outcome_val
+
+    # Build an unsorted ordered_map mutant by swapping the two entries manually!
+    unsorted_outcome_bytes = (
+        struct.pack("<I", 2)
+        + codec.encode_type("EntityId", 20)
+        + codec.encode_type("EntityRecord", {"core": sample_core_2, "game_ext": "ccdd"})
+        + codec.encode_type("EntityId", 10)
+        + codec.encode_type("EntityRecord", {"core": sample_core, "game_ext": "aabb"})
+        + struct.pack("<IIIIII", 0, 0, 0, 0, 0, 0)
+    )
+
+    # Invalid UTF-8 in DownstreamPayload::ActionFailed
+    invalid_utf8_failed = (
+        struct.pack("<B", 3)  # ActionFailed variant id=3
+        + uuid.UUID("11111111-2222-4333-8444-555555555555").bytes
+        + struct.pack("<H", 4)
+        + struct.pack("<I", 2)
+        + b"\xff\xfe"
+    )
+    # Oversized ClientEnvelope.payload (> 65000 max_len)
+    oversized_client_env = client_env_bytes[:-8] + struct.pack("<I", 65001) + b"\x00"
+
+    edge_ws_val = {
+        "variant": "WorldSnapshot",
+        "server_tick": 601,
+        "data_epoch": 2,
+        "dilation_factor": fx_parse_decimal("0.5"),
+        "entities": [
+            {
+                "entity_id": 10,
+                "position": {"x": 100, "y": -200},
+                "velocity": {"x": 10, "y": 0},
+                "facing_quantized": 0,
+                "is_active": True,
+                "game_ext_delta": "0102",
+            }
+        ],
+        "despawned": [99],
+    }
+    edge_ws_bytes = codec.encode_type("EdgeEnvelope", edge_ws_val)
+    assert codec.decode_strict("EdgeEnvelope", edge_ws_bytes) == edge_ws_val
+
+    ctrl_epoch_val = {
+        "variant": "PrepareDataEpoch",
+        "manifest": {
+            "new_epoch": 3,
+            "asset_uri": "https://cdn.example.invalid/epochs/v3.bin",
+            "sha256": "aa" * 32,
+        },
+    }
+    ctrl_epoch_bytes = codec.encode_type("ControllerCommand", ctrl_epoch_val)
+    assert codec.decode_strict("ControllerCommand", ctrl_epoch_bytes) == ctrl_epoch_val
+
+    engine_malformed = [
+        {
+            "name": "action_outcome_unsorted_ordered_map",
+            "type": "ActionOutcome",
+            "hex": unsorted_outcome_bytes.hex(),
+            "expected_error": "MalformedFrame",
+        },
+        {
+            "name": "downstream_action_failed_invalid_utf8",
+            "type": "DownstreamPayload",
+            "hex": invalid_utf8_failed.hex(),
+            "expected_error": "MalformedFrame",
+        },
+        {
+            "name": "client_envelope_exceeds_max_len",
+            "type": "ClientEnvelope",
+            "hex": oversized_client_env.hex(),
+            "expected_error": "MalformedFrame",
+        },
+    ]
+    for mc in engine_malformed:
+        try:
+            codec.decode_strict(mc["type"], bytes.fromhex(mc["hex"]))
+            raise AssertionError(f"oracle failed to reject {mc['name']}")
+        except WireDecodeError as exc:
+            assert exc.code == mc["expected_error"], (mc["name"], exc.code)
+
+    (VECTORS_DIR / "wire_frames" / "engine_frames.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "profile": "wire",
+                "generated_by": "tools/spec-oracle/oracle.py",
+                "valid_records": [
+                    {"type": "ClientEnvelope", "value": client_env_val, "hex": client_env_bytes.hex()},
+                    {"type": "ActionProposal", "value": action_prop_val, "hex": action_prop_bytes.hex()},
+                    {"type": "ActionOutcome", "value": outcome_val, "hex": outcome_bytes.hex()},
+                    {"type": "EdgeEnvelope", "value": edge_ws_val, "hex": edge_ws_bytes.hex()},
+                    {"type": "ControllerCommand", "value": ctrl_epoch_val, "hex": ctrl_epoch_bytes.hex()},
+                ],
+                "malformed_records": engine_malformed,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print("spec-oracle: generated 10 conformance vector files in conformance/vectors/.")
 
 
 def main() -> int:

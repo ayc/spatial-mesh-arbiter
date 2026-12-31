@@ -34,6 +34,8 @@ types:
       - { name: visible_radius, type: q32_32, default: "120.0" }
       - { name: keyframe_interval_ticks, type: u64, default: 30 }
       - { name: ghost_anomaly_margin, type: q32_32, default: "1.5" }
+      - { name: ghost_high_speed_threshold, type: q32_32, default: "15.0", doc: "Speed (units/sec) above which source Arbiter tags GhostMovementClass::HighSpeed (resolves T3-02)." }
+      - { name: ghost_teleport_distance, type: q32_32, default: "25.0", doc: "Single-tick displacement (units) above which source Arbiter tags GhostMovementClass::Teleport (resolves T3-02)." }
       - { name: ghost_degraded_ttl_ticks, type: u64, default: 12 }
       - { name: ghost_render_ttl_ticks, type: u64, default: 60 }
       - { name: separation_radius, type: q32_32, default: "1.5" }

@@ -1,0 +1,66 @@
+# R-Tree Cell Split Protocol
+
+- **Status:** Normative (Phase 2)
+- **Authority:** [`ADR-0001`](../decisions/0001-deterministic-fixed-point-math.md), [`ADR-0003`](../decisions/0003-engine-game-boundary.md), [`ADR-0006`](../decisions/0006-transport-and-spec-versioning.md)
+- **Invariants:** `DET-01`, `DET-02`, `DET-03`, `NO-IO-01`, `MEM-01`, `MEM-02`, `NET-02`, `NET-03`
+- **Referenced Schemas:** [`ControllerCommand`](../schemas/engine/envelopes.yaml), [`SplitHandoffMessage`](../schemas/engine/handoffs.yaml), [`SplitSnapshot`](../schemas/engine/handoffs.yaml), [`SplitWalDelta`](../schemas/engine/handoffs.yaml)
+
+---
+
+## 1. Purpose & Trigger
+
+When a Spatial Arbiter cell exceeds its deterministic `max_entities` threshold while its `Rect` remains larger than the minimum cell size (`../engine/mesh-controller/split-merge.md`), the Mesh Controller splits off a child region (`child_bounds`) into a warm-pool Arbiter (`child_arbiter_id`) while the parent retains `parent_bounds`.
+
+The parent acts as a **zero-downtime surrogate** throughout streaming and catch-up (`NET-02`): the 60Hz loop never pauses.
+
+---
+
+## 2. State Machine & Message Flow
+
+### Phase 1: Controller Initiation (`BeginSplit`)
+1. Mesh Controller allocates `child_arbiter_id` from the warm pool (`../engine/mesh-controller/warm-pool.md`) in shadow mode.
+2. Controller sends `ControllerCommand::BeginSplit { split_id, child_arbiter_id, child_tcp_endpoint, parent_bounds, child_bounds }` over length-prefixed TCP (`ADR-0006` §2.1) to the parent Arbiter (and initializes `child_arbiter_id` with its split target).
+
+### Phase 2: `SplitSnapshot` (`SplitHandoffMessage::Prepare`)
+1. Parent captures a deterministic point-in-time snapshot at `snapshot_tick` partitioned for `child_bounds` in **strictly ascending ID order** (`DET-02`):
+   - `entities: vec<EntityRecord>` (`max_len: 4096`)
+   - `projectiles: vec<ProjectileActor>` (`max_len: 4096`)
+   - `zones: vec<ZoneActor>` (`max_len: 512`)
+   - `ledger_buckets: vec<LedgerBucketSnapshot>` (`max_len: 64`) covering all live `MAX_EVENT_AGE_TICKS` buckets (`../engine/spatial-arbiter/idempotency-ledger.md`)
+2. Parent sends `SplitHandoffMessage::Prepare { snapshot: SplitSnapshot }` (via `MeshInternalEvent::SplitHandoff`) to `child_arbiter_id`.
+3. Parent continues running 60Hz ticks as sole authoritative simulator (`NET-02`).
+
+### Phase 3: Continuous WAL Catch-Up (`SplitWalDelta`)
+1. For each tick `T > snapshot_tick`, parent emits `SplitHandoffMessage::WalDelta(SplitWalDelta)` containing `{ split_id, tick: T, entity_updates, removed_entities, ledger_entries }` plus any recorded deterministic inputs/RNG (`DET-03`) needed for bit-identical convergence.
+2. Child applies `SplitSnapshot`, replays buffered `SplitWalDelta` frames in strict ascending `tick` order, and when synchronized sends `SplitHandoffMessage::Ack { split_id, last_applied_tick }`.
+3. Parent/child report readiness to the Mesh Controller.
+
+### Phase 4: Atomic `Commit` at `cutover_tick`
+1. Mesh Controller assigns `cutover_tick` (with sufficient lead time for delivery) and advances `topology_epoch`, sending `SplitHandoffMessage::Commit { split_id, cutover_tick }` and `ControllerCommand::UpdateNeighbors` to the parent, child, and adjacent siblings.
+2. **At `current_tick == cutover_tick`:**
+   - **Parent:** Removes `child_bounds` entities/projectiles from authoritative ownership (installing Ghosts for border visibility), emits downstream topology/redirect notices to Edge Proxy Actors whose `entity_id` now resides in `child_bounds`, and enters a `MAX_EVENT_AGE_TICKS` forwarding drain window for late packets targeting `child_bounds`.
+   - **Child:** Atomically promotes staged `child_bounds` entities, projectiles, zones, and `EventIdempotencyLedger` buckets to active authoritative ownership, becoming the sole 60Hz simulator for `child_bounds`.
+
+---
+
+## 3. Neighbor & Edge Topology Broadcast
+
+- Adjacent Arbiters receive `ControllerCommand::UpdateNeighbors` with the updated `NeighborRegion` entries so `GhostUpdate`, `OpaqueRelay`, and `ProjectileHandoffMessage` routing reflect the new split boundary immediately.
+- Edge Proxy Actors receiving downstream `topology_epoch` / redirect updates switch upstream `ActionProposal` RUDP targets to `child_arbiter_id` seamlessly (`../engine/edge-node/proxy-actor.md`).
+- During the `MAX_EVENT_AGE_TICKS` drain window, parent forwards any late `ActionProposal` or `MeshInternalEvent` whose target lies in `child_bounds` to `child_arbiter_id`.
+
+---
+
+## 4. `Abort` Rollback & Failure Modes
+
+If catch-up stalls past timeout, `child_arbiter_id` crashes, `data_epoch` diverges incompatibly, or an `EntityId` / state-integrity fault occurs prior to `cutover_tick`:
+
+1. Parent or Mesh Controller emits `SplitHandoffMessage::Abort { split_id, reason }`.
+2. Parent clears split staging, retains full pre-split `Rect` authority with zero state loss, and keeps simulating uninterrupted.
+3. Child discards all staged `SplitSnapshot`/`SplitWalDelta` state (never having simulated authoritatively) and returns to the warm pool (or is recycled on crash).
+
+---
+
+## 5. Open Zone-Actor Gap
+
+`GAP(T3-03)`: When a split line bisects an active static `ZoneActor`'s `CollisionGeometry`, whether both Arbiters evaluate pulses independently or only the center-owning Arbiter escalates pulses remains open in [`spec/gaps/T3-03-zone-actor-handoff.md`](../gaps/T3-03-zone-actor-handoff.md). Attached-zone transfer rules are likewise tracked under `GAP(T3-03)`.

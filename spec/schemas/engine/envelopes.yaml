@@ -1,0 +1,283 @@
+schema_version: 1
+namespace: engine.envelopes
+imports:
+  - ./primitives.yaml
+  - ./config.yaml
+  - ./entity_core.yaml
+  - ./handoffs.yaml
+types:
+  EngineAction:
+    kind: enum
+    tag_type: u8
+    doc: "Game-blind action variant carried inside an Edge-to-Arbiter proposal."
+    variants:
+      - id: 0
+        name: Movement
+        fields:
+          - { name: move_dir_x, type: q32_32 }
+          - { name: move_dir_y, type: q32_32 }
+          - { name: client_seq, type: u32 }
+      - id: 1
+        name: InitiateLogout
+        fields:
+          - { name: is_safe_zone, type: bool }
+      - id: 2
+        name: GameIntent
+        fields:
+          - { name: intent_id, type: u16 }
+          - { name: payload, type: bytes, max_len: 4096 }
+
+  ActionProposal:
+    kind: record
+    doc: "Universal Edge-to-Arbiter proposal envelope deduplicated by event_id."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: entity_id, type: EntityId }
+      - { name: client_tick, type: u64 }
+      - { name: data_epoch, type: u32 }
+      - { name: action, type: EngineAction }
+
+  NeighborRegion:
+    kind: record
+    doc: "Spatial jurisdiction, endpoints, and current dilation factor for an adjacent Arbiter."
+    fields:
+      - { name: arbiter_id, type: u32 }
+      - { name: bounds, type: Rect }
+      - { name: udp_endpoint, type: string, max_len: 128 }
+      - { name: tcp_endpoint, type: string, max_len: 128 }
+      - { name: dilation_factor, type: q32_32 }
+
+  ArbiterHeartbeat:
+    kind: record
+    doc: "Periodic liveness and load report sent from an Arbiter to the Mesh Controller."
+    fields:
+      - { name: arbiter_id, type: u32 }
+      - { name: current_tick, type: u64 }
+      - { name: entity_count, type: u32 }
+      - { name: projectile_count, type: u32 }
+      - { name: dilation_factor, type: q32_32 }
+      - { name: tick_duration_us, type: u32 }
+      - { name: data_epoch, type: u32 }
+      - { name: bounds, type: Rect }
+
+  SyncHeartbeat:
+    kind: record
+    doc: "Authoritative metronome tick sample broadcast from the Mesh Controller."
+    fields:
+      - { name: controller_tick, type: u64 }
+      - { name: issued_unix_us, type: u64 }
+      - { name: auth_epoch, type: u32 }
+
+  DataEpochManifest:
+    kind: record
+    doc: "Signed asset reference instructing Arbiters to prepare a new data epoch."
+    fields:
+      - { name: new_epoch, type: u32 }
+      - { name: asset_uri, type: string, max_len: 512 }
+      - { name: sha256, type: "array<u8, 32>" }
+
+  GlobalEventEnvelope:
+    kind: record
+    doc: "Scheduled wide-area opaque event fanned out by the Mesh Controller."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: execute_at_tick, type: u64 }
+      - { name: center, type: Vec2F }
+      - { name: collision, type: CollisionGeometry }
+      - { name: data_epoch, type: u32 }
+      - { name: payload, type: bytes, max_len: 4096 }
+
+  ControllerCommand:
+    kind: enum
+    tag_type: u8
+    doc: "Control-plane command sent from Mesh Controller to Spatial Arbiter over TCP."
+    variants:
+      - id: 0
+        name: AssignJurisdiction
+        fields:
+          - { name: bounds, type: Rect }
+          - { name: neighbors, type: "vec<NeighborRegion>", max_len: 64 }
+      - id: 1
+        name: UpdateNeighbors
+        fields:
+          - { name: neighbors, type: "vec<NeighborRegion>", max_len: 64 }
+      - id: 2
+        name: BeginSplit
+        fields:
+          - { name: split_id, type: uuid }
+          - { name: child_arbiter_id, type: u32 }
+          - { name: child_tcp_endpoint, type: string, max_len: 128 }
+          - { name: parent_bounds, type: Rect }
+          - { name: child_bounds, type: Rect }
+      - id: 3
+        name: BeginMerge
+        fields:
+          - { name: merge_id, type: uuid }
+          - { name: absorbing_arbiter_id, type: u32 }
+          - { name: absorbing_tcp_endpoint, type: string, max_len: 128 }
+          - { name: merged_bounds, type: Rect }
+      - id: 4
+        name: ExecuteGlobalEvent
+        fields:
+          - { name: event, type: GlobalEventEnvelope }
+      - id: 5
+        name: PrepareDataEpoch
+        fields:
+          - { name: manifest, type: DataEpochManifest }
+      - id: 6
+        name: UpdateLiveConfig
+        fields:
+          - { name: config, type: LiveConfig }
+      - id: 7
+        name: RotateAuthKey
+        fields:
+          - { name: auth_epoch, type: u32 }
+          - { name: key, type: "array<u8, 32>" }
+      - id: 8
+        name: SyncClock
+        fields:
+          - { name: heartbeat, type: SyncHeartbeat }
+      - id: 9
+        name: DrainAndShutdown
+        fields:
+          - { name: reason, type: u8 }
+
+  MeshInternalEvent:
+    kind: enum
+    tag_type: u8
+    doc: "Authenticated intra-mesh event exchanged between Arbiters over RUDP."
+    variants:
+      - id: 0
+        name: GhostUpdate
+        fields:
+          - { name: update, type: GhostUpdate }
+      - id: 1
+        name: ProjectileHandoff
+        fields:
+          - { name: msg, type: ProjectileHandoffMessage }
+      - id: 2
+        name: EntityHandoff
+        fields:
+          - { name: msg, type: EntityHandoffMessage }
+      - id: 3
+        name: SplitHandoff
+        fields:
+          - { name: msg, type: SplitHandoffMessage }
+      - id: 4
+        name: MergeHandoff
+        fields:
+          - { name: msg, type: MergeHandoffMessage }
+      - id: 5
+        name: OpaqueRelay
+        fields:
+          - { name: relay, type: OpaqueRelay }
+      - id: 6
+        name: SpawnEntity
+        fields:
+          - { name: snapshot, type: SoftStateSnapshot }
+
+  DownstreamPayload:
+    kind: enum
+    tag_type: u8
+    doc: "Arbiter-to-Edge downstream state, acknowledgement, and telemetry messages."
+    variants:
+      - id: 0
+        name: EntityDelta
+        fields:
+          - { name: entity_id, type: EntityId }
+          - { name: core, type: EntityCore }
+          - { name: game_ext_delta, type: bytes, max_len: 4096 }
+      - id: 1
+        name: EntityDespawn
+        fields:
+          - { name: entity_id, type: EntityId }
+      - id: 2
+        name: ActionAck
+        fields:
+          - { name: event_id, type: uuid }
+          - { name: accepted_tick, type: u64 }
+      - id: 3
+        name: ActionFailed
+        fields:
+          - { name: event_id, type: uuid }
+          - { name: reason_code, type: u16 }
+          - { name: detail, type: string, max_len: 128 }
+      - id: 4
+        name: GameNotification
+        fields:
+          - { name: notification, type: NotificationFrame }
+      - id: 5
+        name: DilationTelemetry
+        fields:
+          - { name: dilation_factor, type: q32_32 }
+          - { name: entity_count, type: u32 }
+
+  SessionMapping:
+    kind: record
+    doc: "Active session registry entry binding account, entity, Edge Node, and Arbiter."
+    fields:
+      - { name: session_id, type: uuid }
+      - { name: account_id, type: uuid }
+      - { name: entity_id, type: EntityId }
+      - { name: edge_node_id, type: u32 }
+      - { name: arbiter_id, type: u32 }
+      - { name: data_epoch, type: u32 }
+
+  EdgeNodeRegistration:
+    kind: record
+    doc: "Service registration record advertised by an Edge Node."
+    fields:
+      - { name: edge_node_id, type: u32 }
+      - { name: tcp_endpoint, type: string, max_len: 128 }
+      - { name: udp_endpoint, type: string, max_len: 128 }
+      - { name: ws_public_endpoint, type: string, max_len: 256 }
+      - { name: capacity_sessions, type: u32 }
+
+  AiNodeRegistration:
+    kind: record
+    doc: "Service registration record advertised by an AI Node sidecar."
+    fields:
+      - { name: ai_node_id, type: u32 }
+      - { name: grpc_endpoint, type: string, max_len: 256 }
+      - { name: max_commanders, type: u32 }
+
+  CommanderBinding:
+    kind: record
+    doc: "Arbiter-local binding between a commander entity and its hosting AI Node."
+    fields:
+      - { name: commander_id, type: EntityId }
+      - { name: ai_node_id, type: u32 }
+      - { name: arbiter_id, type: u32 }
+      - { name: region, type: Rect }
+      - { name: bound_tick, type: u64 }
+
+  CreepDirective:
+    kind: record
+    doc: "Targeted AI directive routed to a subordinate local entity."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: directive, type: AiDirective }
+
+  ArbiterCrashedEvent:
+    kind: record
+    doc: "Event Bus notification emitted when the Mesh Controller declares an Arbiter dead."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: crashed_arbiter_id, type: u32 }
+      - { name: lost_bounds, type: Rect }
+      - { name: last_known_tick, type: u64 }
+      - { name: detected_unix_us, type: u64 }
+      - { name: affected_entities, type: "vec<EntityId>", max_len: 4096 }
+
+  DeadLetterRecord:
+    kind: record
+    doc: "Durable dead-letter envelope retaining failed event metadata for replay tooling."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: source_topic, type: string, max_len: 128 }
+      - { name: consumer_service, type: string, max_len: 64 }
+      - { name: attempt_count, type: u16 }
+      - { name: error_code, type: u16 }
+      - { name: error_message, type: string, max_len: 256 }
+      - { name: failed_unix_us, type: u64 }
+      - { name: original_payload, type: bytes, max_len: 16384 }

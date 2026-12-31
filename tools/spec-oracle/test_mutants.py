@@ -67,11 +67,39 @@ def test_ledger_h_plus_t_mutant_caught() -> None:
     assert ht["replay_dropped_key_at_tick_162_expected"] == "Overflow"
 
 
+def test_phase2_mutants_caught() -> None:
+    # Metronome unclamped slew mutant
+    metro = json.loads((VECTORS_DIR / "metronome_slew.json").read_text(encoding="utf-8"))
+    first = metro["cases"][0]
+    assert first["expected"]["next_offset_us"] == 50  # unclamped mutant gives 1000
+    outlier = metro["cases"][2]
+    assert outlier["expected"]["ignored_outlier"] is True
+
+    # Token bucket partial-debit mutant on insufficient tokens
+    tb = json.loads((VECTORS_DIR / "token_bucket.json").read_text(encoding="utf-8"))
+    reject_cost2 = tb["steps"][6]
+    assert reject_cost2["expected_accepted"] is False
+    assert reject_cost2["expected_remaining_tokens"] == 1
+
+    # Ghost lag-spike (dt=10 ticks) vs anomaly mutant
+    ghost = json.loads((VECTORS_DIR / "ghost_classification.json").read_text(encoding="utf-8"))
+    lag_case = ghost["receiver_validation_cases"][1]
+    assert lag_case["expected_result"] == "AcceptHealthy"  # naive dt=1 mutant returns DegradeGhost!
+    anomaly_case = ghost["receiver_validation_cases"][2]
+    assert anomaly_case["expected_result"] == "DegradeGhost"
+
+    # Unsorted ordered_map wire frame present in engine_frames.json
+    ef = json.loads((VECTORS_DIR / "wire_frames" / "engine_frames.json").read_text(encoding="utf-8"))
+    names = {m["name"] for m in ef["malformed_records"]}
+    assert "action_outcome_unsorted_ordered_map" in names
+
+
 def main() -> int:
     test_rounding_mutant_caught()
     test_dilation_850_is_not_legacy_052()
     test_movement_drain_mutant_caught()
     test_ledger_h_plus_t_mutant_caught()
+    test_phase2_mutants_caught()
     print("test_mutants PASSED (all seeded bugs caught by conformance vectors).")
     return 0
 

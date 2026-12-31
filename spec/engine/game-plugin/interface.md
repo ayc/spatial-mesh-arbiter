@@ -3,7 +3,7 @@
 - **Status:** Normative (Phase 1 Pilot)
 - **Authority:** [`ADR-0003`](../../decisions/0003-engine-game-boundary.md)
 - **Invariants:** `BOUND-01`, `BOUND-02`, `DET-01`, `DET-02`, `DET-03`, `NO-IO-01`, `NO-IO-02`, `MEM-01`
-- **Referenced Schemas:** [`engine.primitives`](../../schemas/engine/primitives.yaml), [`engine.config`](../../schemas/engine/config.yaml)
+- **Referenced Schemas:** [`engine.primitives`](../../schemas/engine/primitives.yaml), [`engine.config`](../../schemas/engine/config.yaml), [`engine.entity_core`](../../schemas/engine/entity_core.yaml)
 
 This document defines the language-neutral seam between the **Spatial Mesh Engine** and a single linked **Game Template** (for example, [`boids-benchmark`](../../templates/boids-benchmark/spec.md)).
 
@@ -50,16 +50,17 @@ All simulation-path inputs and outputs use `q32_32` fixed-point values per [`ADR
 
 Every pure Arbiter gameplay callback (`resolve_game_action`, `resolve_internal_relay`, `on_projectile_hit`, `on_global_event`) returns an `ActionOutcome` value instead of mutating engine memory directly. The Arbiter applies the outcome after the callback returns, preserving lock-free isolation and deterministic ordering.
 
-An `ActionOutcome` contains six bounded collections (each capped per `MEM-01`):
+An `ActionOutcome` (canonical layout in [`engine.entity_core`](../../schemas/engine/entity_core.yaml)) contains seven bounded collections (each capped per `MEM-01`):
 
 | Field | Semantics & Engine Application Rule |
 | :--- | :--- |
-| **`entity_mutations`** | List of per-entity core patches (velocity, knockback impulse, rotation, `move_speed`, `time_scale`, `is_active`) and replacement `game_ext: bytes`. The engine MUST apply mutations in **strictly ascending `EntityId` order** (`DET-02`) and MUST ignore targets not owned by the executing Arbiter. |
-| **`projectile_spawns`** | List of new engine projectile descriptors (`owner_id`, optional `target_id`, `position`, `velocity`, `speed`, lifetime/fuse ticks, `pierce_remaining`, `homing`, `CollisionGeometry`, opaque `game_payload: bytes`). The engine allocates IDs deterministically from the tick context and simulates motion/handoffs without reading `game_payload`. |
-| **`opaque_relays`** | List of directed cross-boundary messages (`target_id`, `target_arbiter_id` or Ghost lookup, `impact_tick`, `impact_id`, opaque `relay_payload: bytes`) sent over authenticated intra-mesh RUDP (`NET-03`). The receiving Arbiter deduplicates each relay through its idempotency ledger before calling `resolve_internal_relay`. |
-| **`hard_events`** | List of durable off-tick events (`event_type`, opaque `payload: bytes`) enqueued to a bounded non-blocking channel for the Meta Event Bus publisher (`NO-IO-01`). If the outbound channel is full, backpressure metrics increment deterministically without blocking the 60Hz tick. |
-| **`downstream_notifications`** | List of game-defined notification frames (`recipient_id`, opaque `payload: bytes`) delivered via Edge Nodes to interested clients after the tick commits. |
-| **`global_event_escalations`** | List of spatial escalation requests (`epicenter`, `CollisionGeometry`, `pulse_interval_ticks`, `duration_ticks`, `execute_at_tick`, opaque `game_payload: bytes`) forwarded to the Mesh Controller. If the Controller RPC is unavailable, the engine emits an explicit `ActionFailed` rejection so the proposer can roll back or refund. |
+| **`entity_mutations`** | `ordered_map<EntityId, EntityRecord>` of updated core kinematics (`velocity`, `knockback_vel`, `facing`, `move_speed`, `time_scale`, `is_active`) and replacement `game_ext: bytes`. The engine MUST apply mutations in **strictly ascending `EntityId` order** (`DET-02`) and MUST ignore targets not owned by the executing Arbiter. |
+| **`spawn_projectiles`** | `vec<ProjectileActor>` descriptors (`owner_id`, optional `homing_target`, `position`, `velocity`, `collision`, `pierce_remaining`, `fuse_remaining_ticks`, `ttl_ticks`, `origin_arbiter_id`, `data_epoch`, opaque `game_payload: bytes`). The engine allocates IDs deterministically from the tick context and simulates motion/handoffs without reading `game_payload`. |
+| **`spawn_zones`** | `vec<ZoneActor>` stationary or entity-attached periodic collision regions (`owner_id`, optional `attached_entity`, `position`, `collision`, pulse schedule, `data_epoch`, opaque `game_payload: bytes`). |
+| **`outgoing_relays`** | `vec<OpaqueRelay>` directed cross-boundary messages (`target_arbiter_id`, `event_id`, opaque `payload: bytes`) sent over authenticated intra-mesh RUDP (`NET-03`). The receiving Arbiter deduplicates each relay through its idempotency ledger before calling `resolve_internal_relay`. |
+| **`hard_events`** | `vec<HardEventRecord>` durable off-tick events (`event_id`, `topic`, `partition_key`, `event_type`, `tick`, opaque `payload: bytes`) enqueued to a bounded non-blocking channel for the Meta Event Bus publisher (`NO-IO-01`). If the outbound channel is full, backpressure metrics increment deterministically without blocking the 60Hz tick. |
+| **`downstream_notifications`** | `vec<NotificationFrame>` game-defined notification frames (`target_entity`, opaque `payload: bytes`) delivered via Edge Nodes to interested clients after the tick commits. |
+| **`global_event_requests`** | `vec<GlobalEventRequest>` spatial escalation requests (`event_id`, `center`, `collision`, `lead_time_ticks`, `data_epoch`, opaque `payload: bytes`) forwarded to the Mesh Controller. If the Controller RPC is unavailable, the engine emits an explicit `ActionFailed` rejection so the proposer can roll back or refund. |
 
 ### 3.1 Mutation Conflict & Ordering Rules
 

@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "profile": "arbiter",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "max_slew_us_per_frame": 50,
+  "max_abs_offset_us": 1000,
+  "outlier_threshold_ticks": 300,
+  "cases": [
+    {
+      "local_tick": 100,
+      "controller_tick": 110,
+      "prev_offset_us": 0,
+      "ticks_since_heartbeat": 0,
+      "expected": {
+        "next_offset_us": 50,
+        "ignored_outlier": false,
+        "degraded_warning": false
+      }
+    },
+    {
+      "local_tick": 101,
+      "controller_tick": 111,
+      "prev_offset_us": 50,
+      "ticks_since_heartbeat": 0,
+      "expected": {
+        "next_offset_us": 100,
+        "ignored_outlier": false,
+        "degraded_warning": false
+      }
+    },
+    {
+      "local_tick": 102,
+      "controller_tick": 500,
+      "prev_offset_us": 100,
+      "ticks_since_heartbeat": 0,
+      "expected": {
+        "next_offset_us": 100,
+        "ignored_outlier": true,
+        "degraded_warning": false
+      }
+    },
+    {
+      "local_tick": 103,
+      "controller_tick": 103,
+      "prev_offset_us": 100,
+      "ticks_since_heartbeat": 0,
+      "expected": {
+        "next_offset_us": 50,
+        "ignored_outlier": false,
+        "degraded_warning": false
+      }
+    },
+    {
+      "local_tick": 104,
+      "controller_tick": null,
+      "prev_offset_us": 50,
+      "ticks_since_heartbeat": 180,
+      "expected": {
+        "next_offset_us": 0,
+        "ignored_outlier": false,
+        "degraded_warning": false
+      }
+    },
+    {
+      "local_tick": 105,
+      "controller_tick": null,
+      "prev_offset_us": 0,
+      "ticks_since_heartbeat": 600,
+      "expected": {
+        "next_offset_us": 0,
+        "ignored_outlier": false,
+        "degraded_warning": true
+      }
+    }
+  ]
+}

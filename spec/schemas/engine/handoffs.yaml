@@ -1,0 +1,199 @@
+schema_version: 1
+namespace: engine.handoffs
+imports:
+  - ./primitives.yaml
+  - ./entity_core.yaml
+types:
+  LedgerEntrySnapshot:
+    kind: record
+    doc: "Single deduplication key entry captured from an Arbiter idempotency ring bucket."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: accepted_tick, type: u64 }
+
+  LedgerBucketSnapshot:
+    kind: record
+    doc: "Bounded snapshot of one tick bucket in the idempotency ledger ring."
+    fields:
+      - { name: tick_bucket, type: u64 }
+      - { name: entries, type: "vec<LedgerEntrySnapshot>", max_len: 4096 }
+      - { name: saturated_fail_closed, type: bool }
+
+  ProjectileSnapshot:
+    kind: record
+    doc: "Mid-flight projectile state transferred between neighboring Arbiters."
+    fields:
+      - { name: actor, type: ProjectileActor }
+      - { name: source_arbiter_id, type: u32 }
+      - { name: target_arbiter_id, type: u32 }
+      - { name: handoff_tick, type: u64 }
+
+  ProjectileHandoffMessage:
+    kind: enum
+    tag_type: u8
+    doc: "Three-phase boundary handoff protocol messages for ProjectileActor ownership."
+    variants:
+      - id: 0
+        name: Prepare
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: snapshot, type: ProjectileSnapshot }
+      - id: 1
+        name: Ack
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: accepted, type: bool }
+      - id: 2
+        name: Commit
+        fields:
+          - { name: handoff_id, type: uuid }
+      - id: 3
+        name: Abort
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: reason, type: u8 }
+
+  EntitySnapshot:
+    kind: record
+    doc: "Authoritative entity state and recent dedupe keys for boundary handoff."
+    fields:
+      - { name: record, type: EntityRecord }
+      - { name: source_arbiter_id, type: u32 }
+      - { name: target_arbiter_id, type: u32 }
+      - { name: handoff_tick, type: u64 }
+      - { name: data_epoch, type: u32 }
+      - { name: recent_ledger_keys, type: "vec<LedgerEntrySnapshot>", max_len: 64 }
+
+  EntityHandoffMessage:
+    kind: enum
+    tag_type: u8
+    doc: "Three-phase boundary handoff protocol messages for EntityRecord ownership."
+    variants:
+      - id: 0
+        name: Prepare
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: snapshot, type: EntitySnapshot }
+      - id: 1
+        name: Ack
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: accepted, type: bool }
+      - id: 2
+        name: Commit
+        fields:
+          - { name: handoff_id, type: uuid }
+      - id: 3
+        name: Abort
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: reason, type: u8 }
+
+  SplitSnapshot:
+    kind: record
+    doc: "Initial state snapshot transferred from parent Arbiter to child Arbiter during split."
+    fields:
+      - { name: split_id, type: uuid }
+      - { name: parent_arbiter_id, type: u32 }
+      - { name: child_arbiter_id, type: u32 }
+      - { name: parent_bounds, type: Rect }
+      - { name: child_bounds, type: Rect }
+      - { name: snapshot_tick, type: u64 }
+      - { name: data_epoch, type: u32 }
+      - { name: entities, type: "vec<EntityRecord>", max_len: 4096 }
+      - { name: projectiles, type: "vec<ProjectileActor>", max_len: 4096 }
+      - { name: zones, type: "vec<ZoneActor>", max_len: 512 }
+      - { name: ledger_buckets, type: "vec<LedgerBucketSnapshot>", max_len: 64 }
+
+  SplitWalDelta:
+    kind: record
+    doc: "Per-tick incremental mutation stream emitted during split catch-up."
+    fields:
+      - { name: split_id, type: uuid }
+      - { name: tick, type: u64 }
+      - { name: entity_updates, type: "vec<EntityRecord>", max_len: 1024 }
+      - { name: removed_entities, type: "vec<EntityId>", max_len: 1024 }
+      - { name: ledger_entries, type: "vec<LedgerEntrySnapshot>", max_len: 1024 }
+
+  SplitHandoffMessage:
+    kind: enum
+    tag_type: u8
+    doc: "Three-phase protocol messages orchestrating an Arbiter cell split."
+    variants:
+      - id: 0
+        name: Prepare
+        fields:
+          - { name: snapshot, type: SplitSnapshot }
+      - id: 1
+        name: WalDelta
+        fields:
+          - { name: delta, type: SplitWalDelta }
+      - id: 2
+        name: Ack
+        fields:
+          - { name: split_id, type: uuid }
+          - { name: last_applied_tick, type: u64 }
+      - id: 3
+        name: Commit
+        fields:
+          - { name: split_id, type: uuid }
+          - { name: cutover_tick, type: u64 }
+      - id: 4
+        name: Abort
+        fields:
+          - { name: split_id, type: uuid }
+          - { name: reason, type: u8 }
+
+  MergeSnapshot:
+    kind: record
+    doc: "Initial state snapshot transferred from retiring Arbiter to absorbing Arbiter during merge."
+    fields:
+      - { name: merge_id, type: uuid }
+      - { name: retiring_arbiter_id, type: u32 }
+      - { name: absorbing_arbiter_id, type: u32 }
+      - { name: merged_bounds, type: Rect }
+      - { name: snapshot_tick, type: u64 }
+      - { name: data_epoch, type: u32 }
+      - { name: entities, type: "vec<EntityRecord>", max_len: 4096 }
+      - { name: projectiles, type: "vec<ProjectileActor>", max_len: 4096 }
+      - { name: zones, type: "vec<ZoneActor>", max_len: 512 }
+      - { name: ledger_buckets, type: "vec<LedgerBucketSnapshot>", max_len: 64 }
+
+  MergeWalDelta:
+    kind: record
+    doc: "Per-tick incremental mutation stream emitted during merge catch-up."
+    fields:
+      - { name: merge_id, type: uuid }
+      - { name: tick, type: u64 }
+      - { name: entity_updates, type: "vec<EntityRecord>", max_len: 1024 }
+      - { name: removed_entities, type: "vec<EntityId>", max_len: 1024 }
+      - { name: ledger_entries, type: "vec<LedgerEntrySnapshot>", max_len: 1024 }
+
+  MergeHandoffMessage:
+    kind: enum
+    tag_type: u8
+    doc: "Three-phase protocol messages orchestrating an Arbiter cell merge."
+    variants:
+      - id: 0
+        name: Prepare
+        fields:
+          - { name: snapshot, type: MergeSnapshot }
+      - id: 1
+        name: WalDelta
+        fields:
+          - { name: delta, type: MergeWalDelta }
+      - id: 2
+        name: Ack
+        fields:
+          - { name: merge_id, type: uuid }
+          - { name: last_applied_tick, type: u64 }
+      - id: 3
+        name: Commit
+        fields:
+          - { name: merge_id, type: uuid }
+          - { name: cutover_tick, type: u64 }
+      - id: 4
+        name: Abort
+        fields:
+          - { name: merge_id, type: uuid }
+          - { name: reason, type: u8 }

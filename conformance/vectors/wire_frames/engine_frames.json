@@ -1,0 +1,169 @@
+{
+  "schema_version": 1,
+  "profile": "wire",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "valid_records": [
+    {
+      "type": "ClientEnvelope",
+      "value": {
+        "wire_version": 1,
+        "lane": "Action",
+        "client_seq": 42,
+        "client_tick": 600,
+        "intent_id": 1,
+        "event_id": "11111111-2222-4333-8444-555555555555",
+        "payload": "deadbeef"
+      },
+      "hex": "0100012a000000580200000000000001001111111122224333844455555555555504000000deadbeef"
+    },
+    {
+      "type": "ActionProposal",
+      "value": {
+        "event_id": "11111111-2222-4333-8444-555555555555",
+        "entity_id": 4294967303,
+        "client_tick": 600,
+        "data_epoch": 2,
+        "action": {
+          "variant": "Movement",
+          "move_dir_x": 4294967296,
+          "move_dir_y": -2147483648,
+          "client_seq": 42
+        }
+      },
+      "hex": "11111111222243338444555555555555070000000100000058020000000000000200000000000000000100000000000080ffffffff2a000000"
+    },
+    {
+      "type": "ActionOutcome",
+      "value": {
+        "entity_mutations": [
+          [
+            10,
+            {
+              "core": {
+                "entity_id": 10,
+                "position": {
+                  "x": 4294967296,
+                  "y": 8589934592
+                },
+                "velocity": {
+                  "x": 0,
+                  "y": 0
+                },
+                "facing": 0,
+                "knockback_vel": {
+                  "x": 0,
+                  "y": 0
+                },
+                "move_speed": 25769803776,
+                "weight": 4294967296,
+                "time_scale": 4294967296,
+                "radius": 2147483648,
+                "last_movement_tick": 600,
+                "is_active": true,
+                "movement_class": "Normal"
+              },
+              "game_ext": "aabb"
+            }
+          ],
+          [
+            20,
+            {
+              "core": {
+                "entity_id": 20,
+                "position": {
+                  "x": 4294967296,
+                  "y": 8589934592
+                },
+                "velocity": {
+                  "x": 0,
+                  "y": 0
+                },
+                "facing": 0,
+                "knockback_vel": {
+                  "x": 0,
+                  "y": 0
+                },
+                "move_speed": 25769803776,
+                "weight": 4294967296,
+                "time_scale": 4294967296,
+                "radius": 2147483648,
+                "last_movement_tick": 600,
+                "is_active": true,
+                "movement_class": "Normal"
+              },
+              "game_ext": "ccdd"
+            }
+          ]
+        ],
+        "spawn_projectiles": [],
+        "spawn_zones": [],
+        "outgoing_relays": [],
+        "hard_events": [],
+        "downstream_notifications": [],
+        "global_event_requests": []
+      },
+      "hex": "020000000a000000000000000a00000000000000000000000100000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010002000000aabb14000000000000001400000000000000000000000100000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010002000000ccdd000000000000000000000000000000000000000000000000"
+    },
+    {
+      "type": "EdgeEnvelope",
+      "value": {
+        "variant": "WorldSnapshot",
+        "server_tick": 601,
+        "data_epoch": 2,
+        "dilation_factor": 2147483648,
+        "entities": [
+          {
+            "entity_id": 10,
+            "position": {
+              "x": 100,
+              "y": -200
+            },
+            "velocity": {
+              "x": 10,
+              "y": 0
+            },
+            "facing_quantized": 0,
+            "is_active": true,
+            "game_ext_delta": "0102"
+          }
+        ],
+        "despawned": [
+          99
+        ]
+      },
+      "hex": "055902000000000000020000000000008000000000010000000a000000000000006400000038ffffff0a000000000000000000000001020000000102010000006300000000000000"
+    },
+    {
+      "type": "ControllerCommand",
+      "value": {
+        "variant": "PrepareDataEpoch",
+        "manifest": {
+          "new_epoch": 3,
+          "asset_uri": "https://cdn.example.invalid/epochs/v3.bin",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "hex": "05030000002900000068747470733a2f2f63646e2e6578616d706c652e696e76616c69642f65706f6368732f76332e62696eaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ],
+  "malformed_records": [
+    {
+      "name": "action_outcome_unsorted_ordered_map",
+      "type": "ActionOutcome",
+      "hex": "0200000014000000000000001400000000000000000000000100000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010002000000ccdd0a000000000000000a00000000000000000000000100000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000001000000000000000100000000000080000000005802000000000000010002000000aabb000000000000000000000000000000000000000000000000",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "downstream_action_failed_invalid_utf8",
+      "type": "DownstreamPayload",
+      "hex": "0311111111222243338444555555555555040002000000fffe",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "client_envelope_exceeds_max_len",
+      "type": "ClientEnvelope",
+      "hex": "0100012a0000005802000000000000010011111111222243338444555555555555e9fd000000",
+      "expected_error": "MalformedFrame"
+    }
+  ]
+}

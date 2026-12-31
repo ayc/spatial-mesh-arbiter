@@ -1,0 +1,59 @@
+# Meta Session Manager & Registry
+
+- **Status:** Normative (Phase 2)
+- **Authority:** [`ADR-0002`](../../decisions/0002-event-bus-redpanda.md), [`ADR-0003`](../../decisions/0003-engine-game-boundary.md)
+- **Invariants:** `MEM-01`, `NET-01`, `BOUND-01`, `BOUND-02`
+- **Referenced Schemas:** [`engine.envelopes`](../../schemas/engine/envelopes.yaml), [`engine.client_wire`](../../schemas/engine/client_wire.yaml), [`EntityId`](../../schemas/engine/primitives.yaml)
+
+---
+
+## 1. Engine-Owned Session Registry (`SessionMapping`)
+
+The Meta Platform's Session Manager maintains the canonical active-session registry (backed by Redis) tracking every live player or AI-controlled entity session via `SessionMapping` (`../../schemas/engine/envelopes.yaml`):
+
+| Field | Type | Responsibility |
+| :--- | :--- | :--- |
+| `session_id` | `uuid` | Unique active network session identifier. |
+| `account_id` | `uuid` | Authenticated persistent account identity (never trusted from client input). |
+| `entity_id` | `EntityId` | Authoritative 64-bit generational simulation ID (`[32-bit index \| 32-bit generation]`). |
+| `edge_node_id` | `u32` | Hosting Edge Node (`EdgeNodeRegistration`) or AI Node (`AiNodeRegistration`). |
+| `arbiter_id` | `u32` | Current authoritative Spatial Arbiter owning `entity_id`. |
+| `data_epoch` | `u32` | Immutable asset/balance dictionary version active for the session. |
+
+### 1.1 Single-Allocator `EntityId` Rule
+
+Meta Platform is the **sole allocator** of `EntityId` values (`BOUND-01`). Spatial Arbiters never mint `EntityId` values locally:
+
+- Newly allocated slot indices start at `generation = 1`.
+- Reusing a despawned slot index MUST increment `generation` prior to reassignment to prevent delayed-packet ABA aliasing.
+- Splits, merges, and boundary handoffs transfer `EntityId` unchanged.
+
+---
+
+## 2. Authentication, Concurrency & Rate Limits
+
+1. **Single Concurrent Session:** `max_sessions_per_account = 1`. A concurrent login attempt for an `account_id` with a live non-orphaned `SessionMapping` MUST either reject with `AuthStatus::SessionConflict` or execute explicit prior-session teardown per deployment policy.
+2. **Login Rate Limit:** Authentication attempts are capped at **`10` requests per minute** per account/source (`AuthStatus::RateLimited` on excess).
+3. **Token Lifetimes:** Access token TTL is **`3600` seconds** (`1 hour`); refresh token TTL is **`604800` seconds** (`7 days`).
+4. **Open Auth Gap:** `GAP(T2-04)` — Exact cryptographic token encoding/signing format, Edge local validation vs. Meta introspection cache, and single-use refresh-token rotation policy remain open in [`spec/gaps/T2-04-session-lifecycle-and-auth.md`](../../gaps/T2-04-session-lifecycle-and-auth.md).
+
+---
+
+## 3. Edge & AI Node Liveness (Heartbeat TTL)
+
+Every Edge Node registers via `EdgeNodeRegistration` and every AI Node Runtime via `AiNodeRegistration`:
+
+1. **Heartbeat Cadence:** Registered nodes refresh their liveness key every **`2` seconds** with a **`6`-second TTL** (`3` missed heartbeats).
+2. **Transition to `Orphaned`:** Upon TTL expiry, the Session Manager marks the node dead and bulk-transitions all `SessionMapping` records bound to `edge_node_id` to `Orphaned`, notifying affected Arbiters (`../../protocols/edge-crash.md`).
+3. **Transition to `Dead` / Pruned:** Orphaned `SessionMapping` entries persist for a **`300`-second** (`5 min`) grace TTL to allow fast `AuthRequest { resume_session_id }` reconnection, after which expired mappings are pruned (`Dead`) and future logins execute a fresh Spawn Handshake (`spawn-handshake.md`).
+
+---
+
+## 4. Logout Modes (`engine.logout`)
+
+Logout is an engine-owned lifecycle flow (`ADR-0003` §6.5, `../../protocols/spawn-and-logout.md`) initiated via `EngineIntentId.LOGOUT` (`"0x0002"`):
+
+| Mode | Condition | Behavior |
+| :--- | :--- | :--- |
+| **Safe-Zone Instant Logout** | `EngineAction::InitiateLogout { is_safe_zone: true }` | Arbiter immediately marks entity inactive/despawns and emits `DownstreamPayload::EntityDespawn`; Meta deletes `SessionMapping`; Edge sends `EdgeEnvelope::LogoutComplete` and closes the socket. |
+| **Wilderness Fuse Logout** | `EngineAction::InitiateLogout { is_safe_zone: false }` | Arbiter arms a **`60`-second** (`3600`-tick) logout fuse; if uninterrupted (and not cancelled by reconnect), Arbiter despawns the entity on expiry and notifies Edge/Meta to finalize teardown (`EdgeEnvelope::LogoutComplete`). |
