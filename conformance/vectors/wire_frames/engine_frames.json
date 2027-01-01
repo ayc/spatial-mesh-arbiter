@@ -2,12 +2,12 @@
   "schema_version": 1,
   "profile": "wire",
   "generated_by": "tools/spec-oracle/oracle.py",
-  "wire_protocol_version": 10,
+  "wire_protocol_version": 11,
   "valid_records": [
     {
       "type": "ClientEnvelope",
       "value": {
-        "wire_version": 10,
+        "wire_version": 11,
         "lane": "Action",
         "client_seq": 42,
         "client_tick": 600,
@@ -15,7 +15,7 @@
         "event_id": "11111111-2222-4333-8444-555555555555",
         "payload": "2a000000000000000100000000000000000000000000000001000000000000000000000001000000"
       },
-      "hex": "0a00012a0000005802000000000000010011111111222243338444555555555555280000002a000000000000000100000000000000000000000000000001000000000000000000000001000000"
+      "hex": "0b00012a0000005802000000000000010011111111222243338444555555555555280000002a000000000000000100000000000000000000000000000001000000000000000000000001000000"
     },
     {
       "type": "ClientMovementInput",
@@ -56,12 +56,12 @@
         "variant": "ClientHello",
         "auth": {
           "account_token": "tok_abc123",
-          "client_build": "0.1.0-alpha.10",
-          "protocol_version": 10,
+          "client_build": "0.1.0-alpha.11",
+          "protocol_version": 11,
           "resume_session_id": null
         }
       },
-      "hex": "000a000000746f6b5f6162633132330e000000302e312e302d616c7068612e31300a0000"
+      "hex": "000a000000746f6b5f6162633132330e000000302e312e302d616c7068612e31310b0000"
     },
     {
       "type": "ClientControlPayload",
@@ -1147,6 +1147,41 @@
       "hex": "0e4444444455554666877788888888888800"
     },
     {
+      "type": "ArbiterControlMessage",
+      "value": {
+        "variant": "FinalizeSplitAck",
+        "split_id": "10000000-0000-4000-8000-000000000001",
+        "topology_epoch": 5
+      },
+      "hex": "0f1000000000004000800000000000000105000000"
+    },
+    {
+      "type": "ArbiterControlMessage",
+      "value": {
+        "variant": "FinalizeMergeAck",
+        "merge_id": "10000000-0000-4000-8000-000000000002",
+        "topology_epoch": 6
+      },
+      "hex": "101000000000004000800000000000000206000000"
+    },
+    {
+      "type": "ArbiterControlMessage",
+      "value": {
+        "variant": "RebalanceAbortAck",
+        "op_id": "10000000-0000-4000-8000-000000000001",
+        "compensating_epoch": 7
+      },
+      "hex": "111000000000004000800000000000000107000000"
+    },
+    {
+      "type": "ArbiterControlMessage",
+      "value": {
+        "variant": "NeighborsUpdatedAck",
+        "topology_epoch": 6
+      },
+      "hex": "1206000000"
+    },
+    {
       "type": "EdgeControlMessage",
       "value": {
         "variant": "ClaimSessionRoute",
@@ -1339,7 +1374,7 @@
     {
       "type": "MeshAuthHeader",
       "value": {
-        "wire_version": 10,
+        "wire_version": 11,
         "channel": "ReliableUnordered",
         "auth_epoch": 3,
         "sender_kind": "Edge",
@@ -1351,7 +1386,7 @@
         "ack_bits": 0,
         "hmac_tag": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
-      "hex": "0a000103000000010500000000160000000100000000000000000000000000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "hex": "0b000103000000010500000000160000000100000000000000000000000000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     },
     {
       "type": "HandoffRejectReason",
@@ -3448,7 +3483,7 @@
     {
       "name": "client_envelope_exceeds_max_len",
       "type": "ClientEnvelope",
-      "hex": "0a00012a0000005802000000000000010011111111222243338444555555555555e9fd000000",
+      "hex": "0b00012a0000005802000000000000010011111111222243338444555555555555e9fd000000",
       "expected_error": "MalformedFrame"
     }
   ]

@@ -314,6 +314,66 @@
       "dual_ownership": false
     }
   },
+  "delayed_ack_effective_commit_tick_cases": [
+    {
+      "name": "delayed_ack_200_inside_window_1369_not_committed",
+      "input": {
+        "handoff_id": "55555555-6666-4777-8888-999999999931",
+        "handoff_seq": 3,
+        "entity_id": 10,
+        "commit_tick": 100,
+        "ack_arrival_tick": 200,
+        "commit_arrival_tick": 1369,
+        "receiver_knows_handoff": false,
+        "receiver_alive": true
+      },
+      "expected": {
+        "prepare_expiry_tick": 520,
+        "sender_action": "RolledBackOnReject",
+        "peer_status": "NotCommitted",
+        "commit_ack_status": "NotCommitted",
+        "commit_ack_accepted": false,
+        "final_owner": "Sender",
+        "session_reconnect_required": false,
+        "probe_reply_status": null,
+        "probe_reply_committed": null,
+        "tombstone_written": true,
+        "delayed_commit_ack_accepted": false,
+        "sender_owns": true,
+        "receiver_owns": false,
+        "dual_ownership": false
+      }
+    },
+    {
+      "name": "delayed_ack_200_at_cutoff_1370_unknown",
+      "input": {
+        "handoff_id": "55555555-6666-4777-8888-999999999932",
+        "handoff_seq": 3,
+        "entity_id": 10,
+        "commit_tick": 100,
+        "ack_arrival_tick": 200,
+        "commit_arrival_tick": 1370,
+        "receiver_knows_handoff": false,
+        "receiver_alive": true
+      },
+      "expected": {
+        "prepare_expiry_tick": 520,
+        "sender_action": "DiscardedOnUnknown",
+        "peer_status": "Unknown",
+        "commit_ack_status": "Unknown",
+        "commit_ack_accepted": null,
+        "final_owner": "Discarded",
+        "session_reconnect_required": true,
+        "probe_reply_status": null,
+        "probe_reply_committed": null,
+        "tombstone_written": false,
+        "delayed_commit_ack_accepted": null,
+        "sender_owns": false,
+        "receiver_owns": false,
+        "dual_ownership": false
+      }
+    }
+  ],
   "probe_commit_race_cases": [
     {
       "name": "probe_before_same_tick_delayed_commit_fences_shadow",

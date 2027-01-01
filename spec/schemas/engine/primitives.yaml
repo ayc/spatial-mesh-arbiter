@@ -156,7 +156,7 @@ types:
     variants:
       - { id: 0, name: Committed }
       - { id: 1, name: NotCommitted }
-      - { id: 2, name: Unknown, doc: "Fail-closed status when receiver_tick + COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS >= commit_tick + COMPLETED_HANDOFF_CACHE_TTL_TICKS (1170) or cache is full with no shadow; sender MUST discard, never roll back." }
+      - { id: 2, name: Unknown, doc: "Fail-closed status when receiver_tick + COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS >= commit_tick + COMPLETED_HANDOFF_CACHE_TTL_TICKS (1170); sender MUST discard, never roll back." }
 
   LeaseAndCutoverLimits:
     kind: const_group
@@ -165,7 +165,7 @@ types:
     values:
       - { name: ARBITER_LEASE_DURATION_MS, value: 10000, doc: "10s host-monotonic fail-stop Arbiter lease duration (strictly > max 5s Raft election + 1s heartbeat cadence, strictly < CONTROLLER_REASSIGN_LEASE_MS)." }
       - { name: CONTROLLER_REASSIGN_LEASE_MS, value: 12000, doc: "12s Controller dead-Arbiter reassignment lease (2000 ms safety margin over ARBITER_LEASE_DURATION_MS)." }
-      - { name: CONTROLLER_GRANT_FRESHNESS_MS, value: 2000, doc: "2s maximum heartbeat arrival age checked by Controller before Raft-committing AssignJurisdiction or FinalizeSplit." }
+      - { name: CONTROLLER_GRANT_FRESHNESS_MS, value: 2000, doc: "2s maximum heartbeat arrival age checked by Controller before Raft-committing AssignJurisdiction, FinalizeSplit, or MergeCommitted." }
       - { name: PREPARE_SHADOW_TTL_TICKS, value: 420, doc: "7s handoff receiver shadow TTL (240-tick slack past COMMIT_ACK_RETRY_TICKS)." }
       - { name: PRE_FREEZE_SETTLE_BUDGET_TICKS, value: 240, doc: "4s minimum PreFreeze lead time before cutover_tick (>= COMMIT_ACK_RETRY_TICKS + TCP adjudication round-trip)." }
       - { name: SPLIT_CUTOVER_TIMEOUT_TICKS, value: 600, doc: "10s single-decider Controller wait window for Split/Merge promotion (exceeds 2-5s Raft election)." }

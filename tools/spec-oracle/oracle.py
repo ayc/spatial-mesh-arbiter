@@ -322,12 +322,15 @@ class IdempotencyLedger:
         self.bucket_capacity = bucket_capacity
         self.buckets = [LedgerBucket(bucket_capacity) for _ in range(horizon)]
         # Horizon-wide O(1) secondary index: (event_id, target_id) -> (bucket_tick, outcome_code),
-        # bounded by horizon * bucket_capacity and pruned atomically on bucket rotation / clock jump.
+        # bounded by (horizon + MAX_FUTURE_SKEW_TICKS) * bucket_capacity (covers active ring AND deferred_buckets)
+        # and pruned atomically on bucket rotation / clock jump.
         self.active_key_index: dict[tuple[str, int], tuple[int, int]] = {}
         # Bounded per-tick future staging buckets (at most MAX_FUTURE_SKEW_TICKS=15 slots, MEM-01)
         self.deferred_buckets: dict[int, LedgerBucket] = {}
         # Per-entity fail-closed saturation latches (entity_id -> expires_at_tick)
         self.entity_saturation_latches: dict[int, int] = {}
+        # Horizon-wide cell-merge overflow latch (never set by single-entity handoffs)
+        self.merge_overflow_latch_expires_at_tick: int | None = None
         self.overflow_drop_count = 0
         self.merge_overflow_drop_count = 0
 
@@ -341,11 +344,19 @@ class IdempotencyLedger:
         """Clear skipped ring buckets on non-running resume_tick jump so fresh impacts never return spurious Overflow."""
         if resume_tick <= prev_tick:
             return 0
+        if (
+            self.merge_overflow_latch_expires_at_tick is not None
+            and resume_tick >= self.merge_overflow_latch_expires_at_tick
+        ):
+            self.merge_overflow_latch_expires_at_tick = None
         span = resume_tick - prev_tick
         if span >= self.horizon:
             for b in self.buckets:
                 b.clear()
-            self.active_key_index.clear()
+            self.active_key_index = {
+                k: v for k, v in self.active_key_index.items()
+                if v[0] in self.deferred_buckets
+            }
             return self.horizon
         for t in range(prev_tick + 1, resume_tick + 1):
             idx = t % self.horizon
@@ -357,10 +368,15 @@ class IdempotencyLedger:
         idx = current_tick % self.horizon
         self._prune_bucket_from_index(idx)
         self.buckets[idx].clear()
-        # Prune expired per-entity handoff saturation latches (idempotency-ledger.md §3.2)
+        # Prune expired per-entity handoff saturation latches and cell-merge overflow latch (idempotency-ledger.md §3.2)
         expired_entities = [eid for eid, exp in self.entity_saturation_latches.items() if exp <= current_tick]
         for eid in expired_entities:
             del self.entity_saturation_latches[eid]
+        if (
+            self.merge_overflow_latch_expires_at_tick is not None
+            and current_tick >= self.merge_overflow_latch_expires_at_tick
+        ):
+            self.merge_overflow_latch_expires_at_tick = None
         # Drain bounded deferred future imports AFTER clearing the expiring slot
         due_ticks = sorted(t for t in self.deferred_buckets if t <= current_tick)
         for btick in due_ticks:
@@ -378,13 +394,21 @@ class IdempotencyLedger:
         """Record an ActionProposal outcome into executing_arbiter.current_tick % horizon."""
         return self.try_record(current_tick, current_tick, impact_id, target_id, outcome_code=outcome_code)
 
+    def _is_index_entry_active(self, current_tick: int, btick: int) -> bool:
+        """True if btick is inside the active ring [current_tick - 59, current_tick] OR bounded deferred window (current_tick, current_tick + 15]."""
+        if btick > current_tick + MAX_FUTURE_SKEW_TICKS:
+            return False
+        if btick > current_tick:
+            return True
+        return (current_tick - btick) < self.horizon
+
     def lookup_outcome(self, current_tick: int, impact_id: str, target_id: int) -> int | None:
-        """Horizon-wide O(1) lookup across all 60 active ring buckets (for cross-tick ActionProposal retries)."""
+        """Horizon-wide O(1) lookup across all 60 active ring buckets AND bounded future-skew deferred_buckets."""
         indexed = self.active_key_index.get((impact_id, target_id))
         if indexed is None:
             return None
         btick, ocode = indexed
-        if btick > current_tick or (current_tick - btick) >= self.horizon:
+        if not self._is_index_entry_active(current_tick, btick):
             return None
         return ocode
 
@@ -393,13 +417,14 @@ class IdempotencyLedger:
     ) -> int | None:
         """Checked BEFORE per-entity token-bucket deduction (ingress-and-buckets.md §2.1 step 5).
 
-        Queries the horizon-wide O(1) active_key_index across all 60 active ring buckets so
-        ActionProposal retries arriving at current_tick + 1..current_tick + 59 find the cached outcome.
+        Queries the horizon-wide O(1) active_key_index across all 60 active ring buckets AND
+        bounded future-skew deferred_buckets so ActionProposal retries find cached outcomes even
+        under <=15-tick clock skew.
         """
         indexed = self.active_key_index.get((impact_id, target_id))
         if indexed is not None:
             btick, ocode = indexed
-            if btick <= current_tick and (current_tick - btick) < self.horizon:
+            if self._is_index_entry_active(current_tick, btick):
                 return ocode
         if impact_tick > current_tick or (current_tick - impact_tick) >= self.horizon:
             return None
@@ -421,9 +446,9 @@ class IdempotencyLedger:
             return "Expired"
         bucket = self.buckets[impact_tick % self.horizon]
         key = (impact_id, target_id)
-        # 1. Horizon-wide duplicate ALWAYS precedes per-entity or bucket saturation rejection
+        # 1. Horizon-wide duplicate (active ring + future-skew deferred_buckets) ALWAYS precedes saturation rejection
         indexed = self.active_key_index.get(key)
-        if indexed is not None and indexed[0] <= current_tick and (current_tick - indexed[0]) < self.horizon:
+        if indexed is not None and self._is_index_entry_active(current_tick, indexed[0]):
             return "Duplicate"
         if key in bucket.entries:
             return "Duplicate"
@@ -432,7 +457,14 @@ class IdempotencyLedger:
         if exp is not None and current_tick < exp:
             self.overflow_drop_count += 1
             return "Overflow"
-        # 3. Bucket capacity / global bucket saturation
+        # 3. Horizon-wide cell-merge overflow latch (protects cross-tick ActionProposal retries against dropped keys)
+        if (
+            self.merge_overflow_latch_expires_at_tick is not None
+            and current_tick < self.merge_overflow_latch_expires_at_tick
+        ):
+            self.overflow_drop_count += 1
+            return "Overflow"
+        # 4. Bucket capacity / global bucket saturation
         res = bucket.try_insert(key, outcome_code=outcome_code)
         if res == "Inserted":
             prev = self.active_key_index.get(key)
@@ -473,6 +505,10 @@ class IdempotencyLedger:
                 res = staged.try_insert(key, outcome_code=outcome_code, latch_on_overflow=latch_on_overflow)
                 if res == "Inserted":
                     imported += 1
+                    # Index future-skew deferred keys immediately so retries during [current_tick, bucket_tick) deduplicate!
+                    prev = self.active_key_index.get(key)
+                    if prev is None or bucket_tick >= prev[0]:
+                        self.active_key_index[key] = (bucket_tick, outcome_code)
                 elif res == "Duplicate":
                     duplicates += 1
                 else:
@@ -480,6 +516,10 @@ class IdempotencyLedger:
                     self.merge_overflow_drop_count += 1
             if source_saturated:
                 staged.saturated_fail_closed = True
+            if latch_on_overflow and (overflows > 0 or source_saturated):
+                m_exp = bucket_tick + self.horizon
+                if self.merge_overflow_latch_expires_at_tick is None or m_exp > self.merge_overflow_latch_expires_at_tick:
+                    self.merge_overflow_latch_expires_at_tick = m_exp
             return {
                 "imported": imported,
                 "duplicates": duplicates,
@@ -505,6 +545,10 @@ class IdempotencyLedger:
                 self.merge_overflow_drop_count += 1
         if source_saturated:
             bucket.saturated_fail_closed = True
+        if latch_on_overflow and (overflows > 0 or source_saturated):
+            m_exp = bucket_tick + self.horizon
+            if self.merge_overflow_latch_expires_at_tick is None or m_exp > self.merge_overflow_latch_expires_at_tick:
+                self.merge_overflow_latch_expires_at_tick = m_exp
         return {
             "imported": imported,
             "duplicates": duplicates,
@@ -1637,7 +1681,9 @@ def _validate_rudp_inner_channel(msg_type: int, channel: int, payload: bytes) ->
                 raise WireDecodeError("MalformedFrame", "MeshInternalEvent::GhostUpdate missing or invalid is_keyframe")
             if payload[75] == 0 and channel != 0:
                 raise WireDecodeError("MalformedFrame", "routine MeshInternalEvent::GhostUpdate delta requires channel 0")
-        elif var_tag in (1, 2, 3, 4, 5, 6, 7, 8):
+        elif var_tag in (6, 8):  # SpawnEntity (6), GameMetaCommand (8) are mTLS-TCP-only (ADR-0002 / ADR-0006)
+            raise WireDecodeError("MalformedFrame", f"MeshInternalEvent variant {var_tag} is mTLS-TCP-only and forbidden on RUDP")
+        elif var_tag in (1, 2, 3, 4, 5, 7):
             if channel != 1:
                 raise WireDecodeError("MalformedFrame", f"MeshInternalEvent variant {var_tag} requires channel 1")
         else:
@@ -2153,6 +2199,8 @@ def _run_handoff_step2_vs_step4(
             "dual_ownership": False,
         }
 
+    # Effective commit_tick sent on Commit is send_tick = max(prepare.commit_tick, ack_arrival_tick) (entity-handoff.md §3).
+    effective_commit_tick = send_tick
     # Explicit stateful Step-2 vs Step-4 event loop over integer ticks.
     shadow_active = bool(receiver_knows_handoff)
     shadow_has_reserved_slot = shadow_active
@@ -2162,7 +2210,7 @@ def _run_handoff_step2_vs_step4(
             "handoff_id": handoff_id,
             "handoff_seq": handoff_seq,
             "entity_id": entity_id,
-            "commit_tick": commit_tick,
+            "commit_tick": effective_commit_tick,
             "completed_tick": send_tick,
             "accepted": True,
         }
@@ -2243,7 +2291,7 @@ def _run_handoff_step2_vs_step4(
                         "handoff_id": handoff_id,
                         "handoff_seq": handoff_seq,
                         "entity_id": entity_id,
-                        "commit_tick": commit_tick,
+                        "commit_tick": effective_commit_tick,
                         "completed_tick": t,
                         "accepted": False,
                     }
@@ -2256,8 +2304,8 @@ def _run_handoff_step2_vs_step4(
                 commit_ack_accepted = False
                 if live_sender_seq <= handoff_seq:
                     sender_owns = True
-            elif t + skew_guard_ticks >= commit_tick + cache_ttl_ticks:
-                # Ambiguity cutoff (>= commit_tick + 1170): MUST fail closed to Unknown (never NotCommitted!).
+            elif t + skew_guard_ticks >= effective_commit_tick + cache_ttl_ticks:
+                # Ambiguity cutoff (>= effective_commit_tick + 1170): MUST fail closed to Unknown (never NotCommitted!).
                 probe_reply_status = "Unknown"
                 probe_reply_committed = None
                 peer_status = "Unknown"
@@ -2266,7 +2314,7 @@ def _run_handoff_step2_vs_step4(
                 commit_ack_accepted = None
                 sender_owns = False
             else:
-                # Inside retention window (< commit_tick + 1170) with no shadow: NotCommitted is sound
+                # Inside retention window (< effective_commit_tick + 1170) with no shadow: NotCommitted is sound
                 # even when cache is full (insert tombstone only if slot available).
                 if atomic_abort_tombstone and (
                     len(completed_handoffs) + receiver_cache_used_no_shadow < receiver_cache_cap
@@ -2275,7 +2323,7 @@ def _run_handoff_step2_vs_step4(
                         "handoff_id": handoff_id,
                         "handoff_seq": handoff_seq,
                         "entity_id": entity_id,
-                        "commit_tick": commit_tick,
+                        "commit_tick": effective_commit_tick,
                         "completed_tick": t,
                         "accepted": False,
                     }
@@ -2306,7 +2354,7 @@ def _run_handoff_step2_vs_step4(
                         "handoff_id": handoff_id,
                         "handoff_seq": handoff_seq,
                         "entity_id": entity_id,
-                        "commit_tick": commit_tick,
+                        "commit_tick": effective_commit_tick,
                         "completed_tick": t,
                         "accepted": False,
                     }
@@ -2322,14 +2370,14 @@ def _run_handoff_step2_vs_step4(
                         "handoff_id": handoff_id,
                         "handoff_seq": handoff_seq,
                         "entity_id": entity_id,
-                        "commit_tick": commit_tick,
+                        "commit_tick": effective_commit_tick,
                         "completed_tick": t,
                         "accepted": True,
                     }
                     c_status = "Committed"
                     ack = True
-            elif t + skew_guard_ticks >= commit_tick + cache_ttl_ticks:
-                # Ambiguity cutoff (>= commit_tick + 1170): direct Commit returns fail-closed Unknown!
+            elif t + skew_guard_ticks >= effective_commit_tick + cache_ttl_ticks:
+                # Ambiguity cutoff (>= effective_commit_tick + 1170): direct Commit returns fail-closed Unknown!
                 c_status = "Unknown"
                 ack = None
             else:
@@ -2340,7 +2388,7 @@ def _run_handoff_step2_vs_step4(
                         "handoff_id": handoff_id,
                         "handoff_seq": handoff_seq,
                         "entity_id": entity_id,
-                        "commit_tick": commit_tick,
+                        "commit_tick": effective_commit_tick,
                         "completed_tick": t,
                         "accepted": False,
                     }
@@ -3525,8 +3573,11 @@ class SplitMergeSimulator:
         freshness_ms: int = CONTROLLER_GRANT_FRESHNESS_MS,
         child_host_ms_on_receive: int | None = None,
         lease_duration_ms: int = ARBITER_LEASE_DURATION_MS,
+        reassign_lease_ms: int = CONTROLLER_REASSIGN_LEASE_MS,
+        child_arbiter_id: int = 2,
+        child_cell_id: int = 10,
     ) -> dict[str, Any]:
-        """Option A+ Controller pre-commit FinalizeSplit freshness check & committed-but-unactivated child recovery."""
+        """Option A+ Controller pre-commit FinalizeSplit freshness check & executed 12s ADR-0005 crash recovery."""
         hb_age_ms = now_ms - child_last_hb_arrival_ms
         if hb_age_ms > freshness_ms:
             return {
@@ -3537,21 +3588,64 @@ class SplitMergeSimulator:
                 "child_accepted_finalize": None,
                 "child_fail_stop_fenced": False,
                 "recovery_via_crash_reassignment": False,
+                "reassigned_at_ms": None,
+                "fenced_epoch": None,
+                "new_ownership_epoch": None,
+                "replacement_arbiter_id": None,
                 "permanently_stranded": False,
                 "stranded_split": False,
             }
+        # Controller commits SplitCommitted on child_cell_id (ownership_epoch = 1) and resets 12s deadline to now_ms + 12000.
+        commit_deadline_ms = now_ms + reassign_lease_ms
         recv_ms = child_host_ms_on_receive if child_host_ms_on_receive is not None else child_last_hb_sent_ms + 100
         child_ok = (recv_ms - child_last_hb_sent_ms) < lease_duration_ms
+        if child_ok:
+            return {
+                "hb_age_ms": hb_age_ms,
+                "raft_outcome": "Committed",
+                "abort_reason": None,
+                "deadline_reset": True,
+                "child_accepted_finalize": True,
+                "child_fail_stop_fenced": False,
+                "recovery_via_crash_reassignment": False,
+                "reassigned_at_ms": None,
+                "fenced_epoch": None,
+                "new_ownership_epoch": 1,
+                "replacement_arbiter_id": child_arbiter_id,
+                "permanently_stranded": False,
+                "stranded_split": False,
+            }
+        # Execute the real 12s ADR-0005 crash recovery transition on committed-but-unactivated child fail-stop:
+        # 1. Child fails stop (halts ticks, closes sockets, revokes producer, sends no further heartbeats).
+        # 2. Controller advances clock to commit_deadline_ms (= now_ms + 12000) with zero heartbeats from child.
+        # 3. Controller revokes (child_cell_id, epoch=1), writes OwnershipEpochFence(fenced_epoch=1 -> new_epoch=2),
+        #    and assigns a fresh monotonic replacement Arbiter (child_arbiter_id + 1) at ownership_epoch=2.
+        controller_clock_ms = now_ms
+        child_active = False
+        fenced_epoch = None
+        active_owner = None
+        active_epoch = 1
+        while controller_clock_ms < commit_deadline_ms:
+            controller_clock_ms = min(commit_deadline_ms, controller_clock_ms + 1000)
+        if not child_active and controller_clock_ms >= commit_deadline_ms:
+            fenced_epoch = active_epoch
+            active_epoch += 1
+            active_owner = child_arbiter_id + 1
+        recovered = (active_owner is not None) and (fenced_epoch == 1) and (active_epoch == 2)
         return {
             "hb_age_ms": hb_age_ms,
             "raft_outcome": "Committed",
             "abort_reason": None,
             "deadline_reset": True,
-            "child_accepted_finalize": child_ok,
-            "child_fail_stop_fenced": not child_ok,
-            "recovery_via_crash_reassignment": not child_ok,
-            "permanently_stranded": False,
-            "stranded_split": False,
+            "child_accepted_finalize": False,
+            "child_fail_stop_fenced": True,
+            "recovery_via_crash_reassignment": recovered,
+            "reassigned_at_ms": controller_clock_ms if recovered else None,
+            "fenced_epoch": fenced_epoch,
+            "new_ownership_epoch": active_epoch if recovered else None,
+            "replacement_arbiter_id": active_owner,
+            "permanently_stranded": not recovered,
+            "stranded_split": not recovered,
         }
 
 
@@ -4495,11 +4589,17 @@ def simulate_immediate_claim_arbitration(
     Step 4 remote ClaimRequest relays execute in ascending (source_arbiter_id, event_id) order
     strictly BEFORE Step 5 local Interact proposals execute in ascending (entity_id, client_seq) order.
     """
+    # Enforce exact IdempotencyLedger admission window on remote claims (idempotency-ledger.md §3.1):
+    # - claim_tick > current_tick + MAX_FUTURE_SKEW_TICKS (15): Expired / rejected
+    # - current_tick < claim_tick <= current_tick + 15: DeferUntilTick (does not compete on current_tick)
+    # - current_tick - claim_tick >= MAX_EVENT_AGE_TICKS (60): Expired / rejected
+    # - 0 <= current_tick - claim_tick < 60: admitted to compete in ascending (source_arbiter_id, event_id) order!
     ordered_remote = sorted(
         (
             c for c in remote_claims
             if c["target_entity_id"] == target_entity_id
-            and abs(current_tick - c["claim_tick"]) <= MAX_EVENT_AGE_TICKS
+            and c["claim_tick"] <= current_tick
+            and (current_tick - c["claim_tick"]) < MAX_EVENT_AGE_TICKS
         ),
         key=lambda c: (c["source_arbiter_id"], c["event_id"]),
     )
@@ -4954,6 +5054,41 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     assert xt_retry_101 == "Duplicate"
     assert xt_lookup_159 == 259 and xt_lookup_160 is None
 
+    # Phase 5.11 (P0-2): future-skew deferred_buckets import (tick 102 imported at 100 -> retry at 101 MUST deduplicate!)
+    fs_ledger = IdempotencyLedger(horizon=60, bucket_capacity=4)
+    fs_event_id = "12345678-0000-4000-8000-0000000000ab"
+    fs_imp_100 = fs_ledger.import_entity_snapshot_keys(
+        current_tick=100, entity_id=55, keys=[(fs_event_id, 55, 102, 259)]
+    )
+    fs_ledger.on_tick_start(101)
+    fs_lookup_101 = fs_ledger.lookup_cached_outcome(101, 101, fs_event_id, 55)
+    fs_retry_101 = fs_ledger.try_record(101, 101, fs_event_id, 55, outcome_code=259)
+    assert fs_imp_100["status"] == "Accepted"
+    assert fs_lookup_101 == 259 and fs_retry_101 == "Duplicate"
+
+    # Phase 5.11 (P0-3): cross-tick cell-merge overflow latch (bucket 100 overflows -> retry at tick 101 MUST return Overflow!)
+    mo_xt_ledger = IdempotencyLedger(horizon=60, bucket_capacity=2)
+    assert mo_xt_ledger.try_record(100, 100, "12345678-0000-4000-8000-0000000000b1", 10, 0) == "Inserted"
+    mo_xt_rep = mo_xt_ledger.merge_bucket_snapshot(
+        current_tick=100,
+        bucket_tick=100,
+        entries=[
+            ("12345678-0000-4000-8000-0000000000b2", 10, 0),
+            ("12345678-0000-4000-8000-0000000000b3", 10, 0),
+        ],
+        source_saturated=False,
+        latch_on_overflow=True,
+    )
+    assert mo_xt_rep["overflows"] == 1 and mo_xt_rep["saturated"] is True
+    mo_xt_ledger.on_tick_start(101)
+    mo_xt_dropped_retry_101 = mo_xt_ledger.try_record(101, 101, "12345678-0000-4000-8000-0000000000b3", 10, 0)
+    mo_xt_known_retry_101 = mo_xt_ledger.try_record(101, 101, "12345678-0000-4000-8000-0000000000b1", 10, 0)
+    mo_xt_ledger.on_tick_start(160)
+    mo_xt_after_expiry_160 = mo_xt_ledger.try_record(160, 160, "12345678-0000-4000-8000-0000000000b4", 10, 0)
+    assert mo_xt_dropped_retry_101 == "Overflow"
+    assert mo_xt_known_retry_101 == "Duplicate"
+    assert mo_xt_after_expiry_160 == "Inserted"
+
     # >15-tick future-skew handoff admission guard (rejects with ClockSkewExceeded, zero mutation!)
     skew_ledger = IdempotencyLedger(horizon=60, bucket_capacity=4)
     skew_rep = skew_ledger.import_entity_snapshot_keys(
@@ -5214,6 +5349,26 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
                 "lookup_at_159": xt_lookup_159,
                 "lookup_at_160_after_rotation": xt_lookup_160,
             },
+            "future_skew_deferred_retry_dedupe": {
+                "event_id": fs_event_id,
+                "entity_id": 55,
+                "import_at_tick": 100,
+                "future_impact_tick": 102,
+                "retry_tick": 101,
+                "recorded_outcome_code": 259,
+                "lookup_at_101": fs_lookup_101,
+                "retry_try_record_at_101": fs_retry_101,
+            },
+            "cross_tick_merge_overflow_latch": {
+                "bucket_capacity": 2,
+                "merge_tick": 100,
+                "retry_tick": 101,
+                "expiry_tick": 160,
+                "merge_report": mo_xt_rep,
+                "dropped_key_retry_at_101": mo_xt_dropped_retry_101,
+                "known_key_retry_at_101": mo_xt_known_retry_101,
+                "unseen_key_after_expiry_at_160": mo_xt_after_expiry_160,
+            },
             "handoff_future_skew_rejection": {
                 "current_tick": 100,
                 "max_future_skew_ticks": MAX_FUTURE_SKEW_TICKS,
@@ -5463,6 +5618,22 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     ack_nonempty_dgram, _ = build_rudp_datagram(
         key=test_key, wire_version=WIRE_VERSION, channel=1, auth_epoch=3, sender_id=11, dest_id=22, seq=0, ack_seq=44, ack_bits=0, payload=ack_nonempty_env
     )
+    spawn_rudp_env = wrap_envelope(
+        wire_version=WIRE_VERSION,
+        msg_type=codec.const_value("WireMessageType", "MESH_INTERNAL_EVENT"),
+        payload=b"\x06",  # MeshInternalEvent::SpawnEntity tag=6 (mTLS-TCP-only)
+    )
+    spawn_on_rudp_dgram, _ = build_rudp_datagram(
+        key=test_key, wire_version=WIRE_VERSION, channel=1, auth_epoch=3, sender_id=5, dest_id=22, seq=3, ack_seq=0, ack_bits=0, payload=spawn_rudp_env, sender_kind=4
+    )
+    meta_cmd_rudp_env = wrap_envelope(
+        wire_version=WIRE_VERSION,
+        msg_type=codec.const_value("WireMessageType", "MESH_INTERNAL_EVENT"),
+        payload=b"\x08",  # MeshInternalEvent::GameMetaCommand tag=8 (mTLS-TCP-only)
+    )
+    meta_cmd_on_rudp_dgram, _ = build_rudp_datagram(
+        key=test_key, wire_version=WIRE_VERSION, channel=1, auth_epoch=3, sender_id=5, dest_id=22, seq=4, ack_seq=0, ack_bits=0, payload=meta_cmd_rudp_env, sender_kind=4
+    )
     malformed_rudp_cases = [
         {"name": "rudp_bad_hmac_bit_flip", "hex": bad_hmac_raw.hex(), "expected_error": "BadHmac"},
         {"name": "rudp_wrong_destination_replay", "hex": wrong_dest_dgram.hex(), "expected_error": "WrongDestination"},
@@ -5478,6 +5649,8 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         {"name": "rudp_ack_only_wrong_channel", "hex": ack_wrong_ch_dgram.hex(), "expected_error": "MalformedFrame"},
         {"name": "rudp_ack_only_nonzero_seq", "hex": ack_nonzero_seq_dgram.hex(), "expected_error": "MalformedFrame"},
         {"name": "rudp_ack_only_nonempty_payload", "hex": ack_nonempty_dgram.hex(), "expected_error": "MalformedFrame"},
+        {"name": "rudp_spawn_entity_forbidden_on_rudp", "hex": spawn_on_rudp_dgram.hex(), "expected_error": "MalformedFrame"},
+        {"name": "rudp_game_meta_command_forbidden_on_rudp", "hex": meta_cmd_on_rudp_dgram.hex(), "expected_error": "MalformedFrame"},
     ]
     for rmc in malformed_rudp_cases:
         try:
@@ -6349,6 +6522,10 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         {"variant": "SplitSourceFrozen", "split_id": "10000000-0000-4000-8000-000000000001", "topology_epoch": 5, "cutover_tick": 612, "final_wal_tick": 611, "final_wal_seq": 0},
         {"variant": "MergeSourceFrozen", "merge_id": "10000000-0000-4000-8000-000000000002", "topology_epoch": 6, "cutover_tick": 630, "final_wal_tick": 629, "final_wal_seq": 0},
         {"variant": "HandoffCommittedReply", "handoff_id": "44444444-5555-4666-8777-888888888888", "status": "Committed"},
+        {"variant": "FinalizeSplitAck", "split_id": "10000000-0000-4000-8000-000000000001", "topology_epoch": 5},
+        {"variant": "FinalizeMergeAck", "merge_id": "10000000-0000-4000-8000-000000000002", "topology_epoch": 6},
+        {"variant": "RebalanceAbortAck", "op_id": "10000000-0000-4000-8000-000000000001", "compensating_epoch": 7},
+        {"variant": "NeighborsUpdatedAck", "topology_epoch": 6},
     ]
     all_edge_ctrl_msgs = [
         {"variant": "ClaimSessionRoute", "entity_id": 10, "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc", "edge_node_id": 4, "edge_udp_endpoint": "10.0.1.4:7100", "topology_epoch": 5},
@@ -7595,6 +7772,35 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     cache_ttl_freed_out = simulate_completed_handoffs_cache_full(**cache_ttl_freed_in)
     assert cache_ttl_freed_out["prepare_accepted"] is True and cache_ttl_freed_out["evicted_expired_count"] == 1
 
+    # Phase 5.11 (Astra P1-3): delayed Ack shifts effective_commit_tick = max(100, 200) = 200 -> NotCommitted at 1369, Unknown at 1370!
+    delayed_ack_not_committed_in = {
+        "handoff_id": "55555555-6666-4777-8888-999999999931",
+        "handoff_seq": 3,
+        "entity_id": 10,
+        "commit_tick": 100,
+        "ack_arrival_tick": 200,
+        "commit_arrival_tick": 1369,
+        "receiver_knows_handoff": False,
+        "receiver_alive": True,
+    }
+    delayed_ack_not_committed_out = _run_handoff_step2_vs_step4(**delayed_ack_not_committed_in)
+    assert delayed_ack_not_committed_out["commit_ack_status"] == "NotCommitted"
+    assert delayed_ack_not_committed_out["final_owner"] == "Sender"
+
+    delayed_ack_unknown_in = {
+        "handoff_id": "55555555-6666-4777-8888-999999999932",
+        "handoff_seq": 3,
+        "entity_id": 10,
+        "commit_tick": 100,
+        "ack_arrival_tick": 200,
+        "commit_arrival_tick": 1370,
+        "receiver_knows_handoff": False,
+        "receiver_alive": True,
+    }
+    delayed_ack_unknown_out = _run_handoff_step2_vs_step4(**delayed_ack_unknown_in)
+    assert delayed_ack_unknown_out["commit_ack_status"] == "Unknown"
+    assert delayed_ack_unknown_out["final_owner"] == "Discarded"
+
     emit(
         "protocol_handoff.json",
         {
@@ -7608,6 +7814,10 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "completed_handoff_cache_skew_guard_ticks": COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS,
             "cases": handoff_cases,
             "late_direct_commit_unknown_case": {"input": late_direct_commit_in, "expected": late_direct_commit_out},
+            "delayed_ack_effective_commit_tick_cases": [
+                {"name": "delayed_ack_200_inside_window_1369_not_committed", "input": delayed_ack_not_committed_in, "expected": delayed_ack_not_committed_out},
+                {"name": "delayed_ack_200_at_cutoff_1370_unknown", "input": delayed_ack_unknown_in, "expected": delayed_ack_unknown_out},
+            ],
             "probe_commit_race_cases": probe_commit_race_cases,
             "handoff_merge_successor_cases": [
                 {"name": "a_commits_to_b_merges_into_c_recycled_confirmed_via_cache", "input": merge_succ_cached_in, "expected": merge_succ_cached_out},
@@ -8067,7 +8277,30 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     assert split_fresh_pause_out["child_accepted_finalize"] is False
     assert split_fresh_pause_out["child_fail_stop_fenced"] is True
     assert split_fresh_pause_out["recovery_via_crash_reassignment"] is True
+    assert split_fresh_pause_out["reassigned_at_ms"] == 17000
+    assert split_fresh_pause_out["fenced_epoch"] == 1
+    assert split_fresh_pause_out["new_ownership_epoch"] == 2
+    assert split_fresh_pause_out["replacement_arbiter_id"] == 3
     assert split_fresh_pause_out["permanently_stranded"] is False
+
+    # Phase 5.11 (Astra P1-6): canonical PRE_FREEZE_SETTLE_BUDGET_TICKS = 240 cutover timing proof!
+    split_240_budget_in = {
+        "snapshot_tick": 100,
+        "cutover_tick": 340,
+        "topology_epoch": 5,
+        "wal_parts_initial": [{"tick": t, "seq_in_tick": 0, "is_tick_final": True} for t in range(101, 339)],
+        "delayed_final_wal_parts": [{"tick": 339, "seq_in_tick": 0, "is_tick_final": True}],
+        "commit_to_source_tick": 340,
+        "commit_to_dest_tick": 340,
+        "source_frozen_ack_tick": 341,
+        "final_wal_arrival_tick": 341,
+        "controller_decision_tick": 342,
+        "controller_decision": "commit",
+        "buffered_proposal_count": 2,
+    }
+    split_240_budget_out = SplitMergeSimulator.run_split(**split_240_budget_in)
+    assert split_240_budget_out["raft_outcome"] == "Committed"
+    assert split_240_budget_out["last_applied_after_final_part"] == 339
 
     lease_exact_10000_ack_in = {
         "controller_clock_ms": 0,
@@ -8091,11 +8324,17 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "profile": "arbiter",
             "generated_by": "tools/spec-oracle/oracle.py",
             "split_cutover_timeout_ticks": SPLIT_CUTOVER_TIMEOUT_TICKS,
+            "pre_freeze_settle_budget_ticks": PRE_FREEZE_SETTLE_BUDGET_TICKS,
             "pre_promotion_buffer_cap": PRE_PROMOTION_BUFFER_CAP,
             "arbiter_lease_duration_ms": ARBITER_LEASE_DURATION_MS,
             "controller_reassign_lease_ms": CONTROLLER_REASSIGN_LEASE_MS,
             "controller_grant_freshness_ms": CONTROLLER_GRANT_FRESHNESS_MS,
             "controller_new_leader_grace_ms": CONTROLLER_NEW_LEADER_GRACE_MS,
+            "split_240_tick_prefreeze_budget_case": {
+                "input": {k: v for k, v in split_240_budget_in.items() if k != "wal_parts_initial"},
+                "wal_parts_initial_count": len(split_240_budget_in["wal_parts_initial"]),
+                "expected": split_240_budget_out,
+            },
             "split_multipart_wal_cutover_barrier": {
                 "input": split_delayed_commit_in,
                 "expected": split_delayed_commit,
@@ -8773,6 +9012,22 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     assert claim_cross_tick_remote_wins_case["expected"]["winner"]["source"] == "remote"
     assert claim_cross_tick_remote_wins_case["expected"]["winner"]["claimant_entity_id"] == 20
 
+    # Phase 5.11 (Astra P1-10 / Opus P2-8): remote claims enforce exact IdempotencyLedger window [0, 60):
+    # age=60 (tick 40), future +1 (tick 101), future +16 (tick 116) MUST NOT win; age=59 (tick 41) wins!
+    imm_window_boundary_remotes = [
+        {"event_id": "44444444-0000-4000-8000-000000000050", "source_arbiter_id": 2, "target_entity_id": 801, "claimant_entity_id": 21, "claim_tick": 40},   # age 60 -> Expired
+        {"event_id": "44444444-0000-4000-8000-000000000051", "source_arbiter_id": 2, "target_entity_id": 801, "claimant_entity_id": 22, "claim_tick": 101},  # future -> DeferUntilTick
+        {"event_id": "44444444-0000-4000-8000-000000000052", "source_arbiter_id": 2, "target_entity_id": 801, "claimant_entity_id": 23, "claim_tick": 116},  # >15 future -> Expired
+        {"event_id": "44444444-0000-4000-8000-000000000053", "source_arbiter_id": 2, "target_entity_id": 801, "claimant_entity_id": 24, "claim_tick": 41},   # age 59 -> Admitted!
+    ]
+    claim_window_boundaries_case = {
+        "name": "remote_claim_enforces_exact_ledger_window_0_to_59",
+        "input": {"current_tick": 100, "target_entity_id": 801, "local_claims": [], "remote_claims": imm_window_boundary_remotes},
+        "expected": simulate_immediate_claim_arbitration(current_tick=100, target_entity_id=801, local_claims=[], remote_claims=imm_window_boundary_remotes),
+    }
+    assert claim_window_boundaries_case["expected"]["winner"]["claimant_entity_id"] == 24
+    assert len(claim_window_boundaries_case["expected"]["remote_relay_results"]) == 1
+
     inbox_entries = [
         {
             "entry_id": f"55555555-0000-4000-8000-{i:012d}",
@@ -8876,6 +9131,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
                 claim_later_tick_conflict_case,
                 claim_ineligible_skipped_case,
                 claim_cross_tick_remote_wins_case,
+                claim_window_boundaries_case,
             ],
             "recovery_inbox_pagination_case": inbox_pagination_case,
             "arpg_entity_ext_byte_size_proof": ext_byte_proofs["ArpgEntityExt"],

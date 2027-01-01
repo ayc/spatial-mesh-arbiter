@@ -3147,6 +3147,70 @@
         ],
         "inventory_sync_authoritative": true
       }
+    },
+    {
+      "name": "remote_claim_enforces_exact_ledger_window_0_to_59",
+      "input": {
+        "current_tick": 100,
+        "target_entity_id": 801,
+        "local_claims": [],
+        "remote_claims": [
+          {
+            "event_id": "44444444-0000-4000-8000-000000000050",
+            "source_arbiter_id": 2,
+            "target_entity_id": 801,
+            "claimant_entity_id": 21,
+            "claim_tick": 40
+          },
+          {
+            "event_id": "44444444-0000-4000-8000-000000000051",
+            "source_arbiter_id": 2,
+            "target_entity_id": 801,
+            "claimant_entity_id": 22,
+            "claim_tick": 101
+          },
+          {
+            "event_id": "44444444-0000-4000-8000-000000000052",
+            "source_arbiter_id": 2,
+            "target_entity_id": 801,
+            "claimant_entity_id": 23,
+            "claim_tick": 116
+          },
+          {
+            "event_id": "44444444-0000-4000-8000-000000000053",
+            "source_arbiter_id": 2,
+            "target_entity_id": 801,
+            "claimant_entity_id": 24,
+            "claim_tick": 41
+          }
+        ]
+      },
+      "expected": {
+        "tick": 100,
+        "already_claimed_before_tick": false,
+        "claimed_after_tick": true,
+        "winner": {
+          "source": "remote",
+          "event_id": "44444444-0000-4000-8000-000000000053",
+          "source_arbiter_id": 2,
+          "claimant_entity_id": 24
+        },
+        "despawn_entity_ids": [
+          801
+        ],
+        "local_acks": [],
+        "local_rejections": [],
+        "remote_relay_results": [
+          {
+            "claim_id": "44444444-0000-4000-8000-000000000053",
+            "target_entity_id": 801,
+            "claimant_entity_id": 24,
+            "won": true,
+            "reject_reason_code": 0
+          }
+        ],
+        "inventory_sync_authoritative": true
+      }
     }
   ],
   "recovery_inbox_pagination_case": {

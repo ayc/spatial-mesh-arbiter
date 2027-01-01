@@ -89,7 +89,7 @@ types:
       - { id: 0, name: ReceiverDead }
       - { id: 1, name: Committed }
       - { id: 2, name: NotCommitted }
-      - { id: 3, name: Unknown, doc: "Fail-closed status when cache TTL expired or cache is full with no shadow; sender MUST discard local entity without rollback." }
+      - { id: 3, name: Unknown, doc: "Fail-closed status when receiver_tick + COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS >= commit_tick + COMPLETED_HANDOFF_CACHE_TTL_TICKS (1170); sender MUST discard local entity without rollback." }
 
   ArbiterControlMessage:
     kind: enum
@@ -186,10 +186,33 @@ types:
           - { name: final_wal_seq, type: u32 }
       - id: 14
         name: HandoffCommittedReply
-        doc: "Receiver reply to CheckHandoffCommitted: checks completed_handoffs first (even while PreFreeze/CutoverFrozen), then actively simulated live authoritative ownership (excluding held-aside CommittedPendingAck copies) with live_seq >= handoff_seq -> Committed, then active ShadowPendingCommit (atomic purge + abort tombstone -> NotCommitted), then if receiver_tick + COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS >= commit_tick + COMPLETED_HANDOFF_CACHE_TTL_TICKS (1170) -> Unknown, else NotCommitted (insert tombstone if slot available)."
+        doc: "Receiver reply to CheckHandoffCommitted: checks completed_handoffs (including staged MergeSnapshot/MergeWalDelta completed_handoffs while in AwaitingCommitDecision, and live cache even while PreFreeze/CutoverFrozen) first, then actively simulated or staged-merge live authoritative ownership (excluding held-aside CommittedPendingAck copies) with live_seq >= handoff_seq -> Committed, then active ShadowPendingCommit (atomic purge + abort tombstone -> NotCommitted), then if receiver_tick + COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS >= commit_tick + COMPLETED_HANDOFF_CACHE_TTL_TICKS (1170) -> Unknown, else NotCommitted (insert tombstone if slot available)."
         fields:
           - { name: handoff_id, type: uuid }
           - { name: status, type: HandoffCommittedStatus }
+      - id: 15
+        name: FinalizeSplitAck
+        doc: "Durable Arbiter acknowledgement confirming FinalizeSplit was applied so Raft leader failover re-drive can retire SplitCommitted post-commit actions."
+        fields:
+          - { name: split_id, type: uuid }
+          - { name: topology_epoch, type: u32 }
+      - id: 16
+        name: FinalizeMergeAck
+        doc: "Durable Arbiter acknowledgement confirming FinalizeMerge was applied (and retiring completed_handoffs imported) so Raft leader failover re-drive can retire MergeCommitted post-commit actions."
+        fields:
+          - { name: merge_id, type: uuid }
+          - { name: topology_epoch, type: u32 }
+      - id: 17
+        name: RebalanceAbortAck
+        doc: "Durable Arbiter acknowledgement confirming AbortSplit or AbortMerge was applied so Raft leader failover re-drive can retire committed Aborted ops without leaving frozen sources stuck."
+        fields:
+          - { name: op_id, type: uuid }
+          - { name: compensating_epoch, type: u32 }
+      - id: 18
+        name: NeighborsUpdatedAck
+        doc: "Durable Arbiter acknowledgement confirming UpdateNeighbors was applied for topology_epoch so Raft leader failover re-drive converges across all adjacent Arbiters."
+        fields:
+          - { name: topology_epoch, type: u32 }
 
   EdgeControlMessage:
     kind: enum
@@ -391,7 +414,7 @@ types:
           - { name: controller_tick, type: u64 }
       - id: 22
         name: CheckHandoffCommitted
-        doc: "Controller TCP probe processed in Step 2 (before Step 4 mesh messages). Check order: (1) completed_handoffs (even while PreFreeze/CutoverFrozen), (2) actively simulated live authoritative ownership (excluding held-aside CommittedPendingAck copies) with live_seq >= handoff_seq -> Committed, (3) active ShadowPendingCommit -> atomic purge + abort tombstone -> NotCommitted, (4) if receiver_tick + COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS >= commit_tick + COMPLETED_HANDOFF_CACHE_TTL_TICKS (1170) -> Unknown, else NotCommitted (insert tombstone if slot available)."
+        doc: "Controller TCP probe processed in Step 2 (before Step 4 mesh messages). Check order: (1) completed_handoffs (including staged MergeSnapshot/MergeWalDelta completed_handoffs while in AwaitingCommitDecision, and live cache even while PreFreeze/CutoverFrozen), (2) actively simulated or staged-merge live authoritative ownership (excluding held-aside CommittedPendingAck copies) with live_seq >= handoff_seq -> Committed, (3) active ShadowPendingCommit -> atomic purge + abort tombstone -> NotCommitted, (4) if receiver_tick + COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS >= commit_tick + COMPLETED_HANDOFF_CACHE_TTL_TICKS (1170) -> Unknown, else NotCommitted (insert tombstone if slot available)."
         fields:
           - { name: handoff_id, type: uuid }
           - { name: handoff_seq, type: u64 }
@@ -408,7 +431,7 @@ types:
   MeshInternalEvent:
     kind: enum
     tag_type: u8
-    doc: "Authenticated intra-mesh event exchanged between Arbiters over RUDP."
+    doc: "Authenticated intra-mesh event exchanged between Arbiters over RUDP, except SpawnEntity and GameMetaCommand which travel exclusively over mTLS 1.3 TCP from Meta to Arbiter."
     variants:
       - id: 0
         name: GhostUpdate

@@ -22,9 +22,10 @@ Because the engine is game-blind (`BOUND-01`), the ledger stores only deduplicat
 | `MAX_EVENT_AGE_TICKS` | `LedgerLimits` in [`primitives.yaml`](../../schemas/engine/primitives.yaml) | `60` | Fixed ring horizon (1 second at 60Hz). |
 | `idempotency_bucket_capacity` | `BootConfig` in [`config.yaml`](../../schemas/engine/config.yaml) | `8192` | Maximum distinct keys stored in any single tick bucket. |
 | `buckets[0..60]` | Runtime ring | Empty | Fixed array of `MAX_EVENT_AGE_TICKS` buckets; each holds `entries` (ordered unique set of `(impact_id, target_id)`) and `saturated_fail_closed: bool`. |
-| `active_key_index` | Bounded O(1) index (`<= 60 * 8192`) | Empty | Horizon-wide secondary index mapping `(event_id, entity_id) -> (bucket_tick, outcome_code)` across all `60` active ring buckets; pruned atomically whenever a bucket clears on rotation or clock jump. |
-| `deferred_buckets` | Bounded map (`<= 15` future ticks) | Empty | Future-tick import staging map `tick -> BoundedBucket` (each capped at `idempotency_bucket_capacity` entries + `saturated_fail_closed: bool`, `MEM-01`). |
+| `active_key_index` | Bounded O(1) index (`<= 75 * 8192`) | Empty | Horizon-wide secondary index mapping `(event_id, entity_id) -> (bucket_tick, outcome_code)` across all `60` active ring buckets **plus up to `15` future-skew `deferred_buckets`**; pruned atomically whenever a bucket clears on rotation or clock jump. |
+| `deferred_buckets` | Bounded map (`<= 15` future ticks) | Empty | Future-tick import staging map `tick -> BoundedBucket` (each capped at `idempotency_bucket_capacity` entries + `saturated_fail_closed: bool`, `MEM-01`); entries are indexed into `active_key_index` immediately upon import so cross-tick retries during the future-skew window never double-execute. |
 | `entity_saturation_latches` | Ordered map (`EntityId -> u64`) | Empty | Per-entity fail-closed expiry tick (`expires_at_tick`) installed on saturated single-entity handoff without latching global Arbiter buckets. |
+| `merge_overflow_latch_expires_at_tick` | `option<u64>` | `None` | Horizon-wide fail-closed expiry tick (`max(existing, bucket_tick + MAX_EVENT_AGE_TICKS)`) installed strictly on cell-merge bucket overflow or `source_saturated` import (`latch_on_overflow = true`, never single-entity handoffs), protecting cross-tick `ActionProposal` retries (which hash to `current_tick`) against dropped keys until `bucket_tick + 60`. |
 | `overflow_drop_count` | Telemetry counter (`u64`) | `0` | Incremented on each live `try_record` returning `Overflow`. |
 | `merge_overflow_drop_count` | Telemetry counter (`u64`) | `0` | Incremented on each merge-imported key returning `Overflow`. |
 
@@ -75,8 +76,10 @@ function on_tick_start(ledger, current_tick: u64):
         remove key from ledger.active_key_index if ledger.active_key_index[key].bucket_tick % MAX_EVENT_AGE_TICKS == idx
     ledger.buckets[idx].entries.clear()
     ledger.buckets[idx].saturated_fail_closed = false
-    // Prune expired per-entity handoff saturation latches
+    // Prune expired per-entity handoff saturation latches and merge overflow latch
     remove all (eid, expires_at) from ledger.entity_saturation_latches where expires_at <= current_tick
+    if ledger.merge_overflow_latch_expires_at_tick != None and current_tick >= ledger.merge_overflow_latch_expires_at_tick:
+        ledger.merge_overflow_latch_expires_at_tick = None
     // Drain any bounded deferred future-tick imports that are now due (never wiped by clear above)
     for tick in ascending(keys(ledger.deferred_buckets)) where tick <= current_tick:
         staged = ledger.deferred_buckets.pop(tick)
@@ -109,7 +112,7 @@ function try_insert(bucket, key: (uuid, EntityId), capacity: u32, latch_on_overf
 ### 3.4 Live Event Recording (`try_record`)
 
 ```text
-function try_record(ledger, current_tick: u64, impact_tick: u64, key: (uuid, EntityId)) -> LedgerInsertResult | Expired | DeferUntilTick:
+function try_record(ledger, current_tick: u64, impact_tick: u64, key: (uuid, EntityId), outcome_code: u16 = 0) -> LedgerInsertResult | Expired | DeferUntilTick:
     if impact_tick > current_tick:
         if impact_tick - current_tick > MAX_FUTURE_SKEW_TICKS:
             return Expired
@@ -122,10 +125,10 @@ function try_record(ledger, current_tick: u64, impact_tick: u64, key: (uuid, Ent
     bucket = ledger.buckets[idx]
     (_, target_id) = key
 
-    // 1. Horizon-wide duplicate ALWAYS beats Overflow (even across ticks or under global/per-entity saturation)
+    // 1. Horizon-wide duplicate ALWAYS beats Overflow (across active ring AND future-skew deferred_buckets!)
     if key in ledger.active_key_index:
         (btick, _) = ledger.active_key_index[key]
-        if btick <= current_tick and current_tick - btick < MAX_EVENT_AGE_TICKS:
+        if btick <= current_tick + MAX_FUTURE_SKEW_TICKS and (btick > current_tick or current_tick - btick < MAX_EVENT_AGE_TICKS):
             return Duplicate
     if key in bucket.entries:
         return Duplicate
@@ -135,9 +138,17 @@ function try_record(ledger, current_tick: u64, impact_tick: u64, key: (uuid, Ent
         ledger.overflow_drop_count += 1
         return Overflow
 
-    // 3. Bucket capacity / global bucket saturation
+    // 3. Horizon-wide cell-merge overflow latch (protects cross-tick ActionProposal retries against dropped keys)
+    if ledger.merge_overflow_latch_expires_at_tick != None and current_tick < ledger.merge_overflow_latch_expires_at_tick:
+        ledger.overflow_drop_count += 1
+        return Overflow
+
+    // 4. Bucket capacity / global bucket saturation
     result = try_insert(bucket, key, ledger.capacity)
-    if result == Overflow:
+    if result == Inserted:
+        if key not in ledger.active_key_index or impact_tick >= ledger.active_key_index[key].bucket_tick:
+            ledger.active_key_index[key] = (impact_tick, outcome_code)
+    else if result == Overflow:
         ledger.overflow_drop_count += 1
     return result
 ```
@@ -157,43 +168,31 @@ During a sibling merge, the loser transfers active ring buckets plus any `deferr
 The winner merges each snapshot deterministically:
 
 ```text
-function merge_bucket_snapshot(
-    ledger,
-    current_tick: u64,
-    bucket_tick: u64,
-    entries: ordered_list<(uuid, EntityId)>,
-    source_saturated: bool,
-    latch_on_overflow: bool = true,
-) -> MergeReport:
-    // Bounded future-tick guard (MEM-01): stage into per-tick bounded deferred bucket (during Merge, > 15 MUST abort with ClockSkewExceeded)
+function merge_bucket_snapshot(ledger, current_tick: u64, bucket_tick: u64, entries: ordered_list<(uuid, EntityId)>, source_saturated: bool, latch_on_overflow: bool = true) -> MergeReport:
     if bucket_tick > current_tick:
         if bucket_tick - current_tick > MAX_FUTURE_SKEW_TICKS:
             return ClockSkewExceeded   // Never silently discard protective keys during Merge or Handoff!
-        staged = ledger.deferred_buckets.get_or_create(bucket_tick)
-        imported = 0; duplicates = 0; overflows = 0
-        for key in sort_ascending(entries):   // DET-02
-            result = try_insert(staged, key, ledger.capacity, latch_on_overflow)
-            if result == Inserted: imported += 1
-            else if result == Duplicate: duplicates += 1
-            else: overflows += 1; ledger.merge_overflow_drop_count += 1
-        if source_saturated:
-            staged.saturated_fail_closed = true
-        return MergeReport(imported, duplicates, overflows, staged.saturated_fail_closed)
-
-    if current_tick - bucket_tick >= MAX_EVENT_AGE_TICKS:
+        target = ledger.deferred_buckets.get_or_create(bucket_tick)   // Bounded future-tick staging (MEM-01)
+    else if current_tick - bucket_tick >= MAX_EVENT_AGE_TICKS:
         return MergeReport(0, 0, 0, false)
+    else:
+        target = ledger.buckets[bucket_tick % MAX_EVENT_AGE_TICKS]
 
-    bucket = ledger.buckets[bucket_tick % MAX_EVENT_AGE_TICKS]
     imported = 0; duplicates = 0; overflows = 0
-    for key in sort_ascending(entries):   // DET-02
-        result = try_insert(bucket, key, ledger.capacity, latch_on_overflow)
-        if result == Inserted: imported += 1
+    for (key, outcome_code) in sort_ascending(entries):   // DET-02
+        result = try_insert(target, key, ledger.capacity, latch_on_overflow)
+        if result == Inserted:
+            imported += 1
+            // Index BOTH active ring AND deferred future-skew keys into active_key_index immediately!
+            if key not in ledger.active_key_index or bucket_tick >= ledger.active_key_index[key].bucket_tick:
+                ledger.active_key_index[key] = (bucket_tick, outcome_code)
         else if result == Duplicate: duplicates += 1
         else: overflows += 1; ledger.merge_overflow_drop_count += 1
-
     if source_saturated:
-        bucket.saturated_fail_closed = true
-    return MergeReport(imported, duplicates, overflows, bucket.saturated_fail_closed)
+        target.saturated_fail_closed = true
+    if latch_on_overflow and (overflows > 0 or source_saturated):
+        ledger.merge_overflow_latch_expires_at_tick = max(ledger.merge_overflow_latch_expires_at_tick or 0, bucket_tick + MAX_EVENT_AGE_TICKS)
+    return MergeReport(imported, duplicates, overflows, target.saturated_fail_closed)
 ```
 
 - **Single-entity handoff import (`import_entity_snapshot_keys`):** Before mutating any bucket or latch, check **every** transferred entry for excessive future skew: if `impact_tick - current_tick > MAX_FUTURE_SKEW_TICKS` (`15`), the receiver MUST reject the handoff (`Ack { accepted: false, reject_reason: HandoffRejectReason::ClockSkewExceeded }`) rather than silently dropping protective keys! Otherwise call `merge_bucket_snapshot(..., source_saturated=false, latch_on_overflow=false)` preserving `outcome_code: u16` so single-entity migrations **NEVER** set or extend global `bucket.saturated_fail_closed` (`MEM-01`). Only overflowing keys contribute to `max_overflow_impact_tick` (strictly NOT `max(current_tick, max_valid_tick)`), and `source_latch_expiry > current_tick` never extends on repeat crossings without overflow:
@@ -205,11 +204,11 @@ function merge_bucket_snapshot(
   if max_overflow_impact_tick != None:
       latch_expiry = max(latch_expiry or 0, max_overflow_impact_tick + MAX_EVENT_AGE_TICKS)
   ```
-- **Cached outcome lookup (`lookup_cached_outcome`):** Checked BEFORE per-entity token-bucket deduction (`ingress-and-buckets.md` §2.1 step 5). **Insertion** for `ActionProposal` selects bucket `executing_arbiter.current_tick % 60`. **Lookup** queries the horizon-wide O(1) secondary index `active_key_index: HashMap<(uuid, EntityId), (bucket_tick, outcome_code)>` (bounded by `60 * 8192` and pruned atomically on bucket rotation / clock jump) across **all `60` active ring buckets**, so retries arriving at `current_tick + 1..current_tick + 59` ALWAYS find the cached `outcome_code: u16` (`0 = Accepted`, `1..=255 = RejectReason + 1`, `0x0100..=0xFFFF = Game-plugin ActionRejection.reason_code`).
+- **Cached outcome lookup (`lookup_cached_outcome`):** Checked BEFORE per-entity token-bucket deduction (`ingress-and-buckets.md` §2.1 step 5). **Insertion** for `ActionProposal` selects bucket `executing_arbiter.current_tick % 60`. **Lookup** queries the horizon-wide O(1) secondary index `active_key_index: HashMap<(uuid, EntityId), (bucket_tick, outcome_code)>` (bounded by `75 * 8192`, covering all `60` active ring buckets **plus up to `15` future-skew `deferred_buckets`**, and pruned atomically on bucket rotation / clock jump), so retries arriving at `current_tick + 1..current_tick + 59` — including retries arriving while a future-skew imported entry sits in `deferred_buckets` — ALWAYS find the cached `outcome_code: u16` (`0 = Accepted`, `1..=255 = RejectReason + 1`, `0x0100..=0xFFFF = Game-plugin ActionRejection.reason_code`).
 
 ### 4.1 Merge Overflow Latch & 4.2 Transferable `EventDedupeRing`
 
-On cell merge, two valid buckets below `capacity` may overflow their union; `latch_on_overflow=true` latches `bucket.saturated_fail_closed = true` (and preserves `source_saturated=true` even with zero unseen keys) so dropped keys return `Overflow` fail-closed until slot rotation at `bucket_tick + MAX_EVENT_AGE_TICKS`.
+On cell merge, two valid buckets below `capacity` may overflow their union; `latch_on_overflow=true` latches `bucket.saturated_fail_closed = true` (and preserves `source_saturated=true` even with zero unseen keys) AND advances `merge_overflow_latch_expires_at_tick = max(existing, bucket_tick + MAX_EVENT_AGE_TICKS)` so dropped keys fail closed with `Overflow` both for same-`impact_tick` relays AND for cross-tick `ActionProposal` retries hashing to `current_tick` until slot rotation at `bucket_tick + MAX_EVENT_AGE_TICKS` (while known keys in `active_key_index` still return `Duplicate`). Single-entity handoffs pass `latch_on_overflow = false` and `source_saturated = false`, so they NEVER trip `merge_overflow_latch_expires_at_tick`.
 
 For `SpawnEntity`, `GameMetaCommand`, and `EdgeNodeDead`, Arbiter maintains a dedicated bounded transferable **`EventDedupeRing`** storing `EventDedupeEntry { event_id, entity_id, recorded_tick, issued_tick, outcome_code }` (`42` bytes per entry; `outcome_code: u16` with `0 = Accepted/Applied`, `1..=255 = Engine RejectReason or SpawnRejectReason discriminant + 1`; `EVENT_DEDUPE_CAPACITY = 8192`, `EVENT_DEDUPE_TTL_TICKS = 3600` = 60s), a global fail-closed `ring_saturation_latch_expires_at_tick: option<u64>`, and a **per-entity** map `entity_event_dedupe_latches: ordered_map<EntityId, u64>` (mirroring `entity_saturation_latches`, carried across split/merge via `SplitSnapshot`/`MergeSnapshot`/`SplitWalDelta`/`MergeWalDelta` and per-entity handoff via `EntitySnapshot.event_dedupe_latch_expires_at_tick`):
 - `try_record(current_tick, issued_tick, event_id, entity_id, outcome_code = 0)`: rejects any command with `issued_tick > current_tick + MAX_FUTURE_SKEW_TICKS` (forward skew) OR `issued_tick + EVENT_DEDUPE_TTL_TICKS <= current_tick` (stale; i.e., `current_tick >= issued_tick + EVENT_DEDUPE_TTL_TICKS` on the exact TTL boundary) as `Expired` / `ClockSkewExceeded` FIRST (for `SpawnEntity`, returning `SpawnRejectReason::Expired (6)` fail-closed), evicts entries whose `expires_at_tick <= current_tick` (plus expired `entity_event_dedupe_latches`), returns `Duplicate` (with cached `outcome_code` for exact idempotent replay) if present, returns `QueueFull` (mapped to `SpawnRejectReason::Expired (6)` for `SpawnEntity`) if globally full/latched (`current_tick < ring_saturation_latch_expires_at_tick`) OR per-entity latched (`current_tick < entity_event_dedupe_latches[entity_id]`), else stores entry with `expires_at_tick = max(recorded_tick, issued_tick) + EVENT_DEDUPE_TTL_TICKS`.

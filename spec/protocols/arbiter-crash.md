@@ -38,7 +38,7 @@ In **v1**, a Spatial Arbiter crash is a **bounded-loss (total soft-state loss)**
 2. **Meta Platform Reconciliation (`../engine/meta-platform/crash-recovery.md`):**
    - Meta consumes `ArbiterCrashedEvent` idempotently by `event_id` (committing Redpanda offset after Postgres commit) and persists `partition_end_offsets`.
    - Meta invalidates all `SessionMapping` entries bound to `crashed_arbiter_id` / `affected_entities`.
-   - Meta waits until consumer committed offsets satisfy `>= end_offset` across **every** partition (including empty = `0`) **and** zero unresolved rows exist in **`meta.dlq_pending`** for `(stack_id, cell_id, fenced_epoch)` (`WHERE resolved = false` — keyed on `HardEventRecord` coordinates, never `crashed_arbiter_id`!) before running conditional `WHERE status = 'PENDING'` refunds; spatial loot deferral matches `loot.drops.(location_x, location_y)` scoped strictly by **`stack_id = $stack_id`** inside `ArbiterCrashedEvent.lost_bounds`.
+   - Meta waits until consumer committed offsets satisfy `>= end_offset` across **every** partition (including empty = `0`) **and** zero unresolved rows exist in **`meta.dlq_pending`** for `(stack_id, cell_id, fenced_epoch)` OR undecodable poison sentinel `(stack_id, cell_id = 0, ownership_epoch = 0)` (`WHERE resolved = false` — keyed on `HardEventRecord` coordinates, never `crashed_arbiter_id`!) before running conditional `WHERE status = 'PENDING'` refunds; spatial loot deferral matches `loot.drops.(location_x, location_y)` scoped strictly by **`stack_id = $stack_id`** inside `ArbiterCrashedEvent.lost_bounds`.
 
 ---
 

@@ -495,6 +495,42 @@ def test_ledger_future_skew_and_merge_mutants() -> None:
     xt_l.on_tick_start(160)
     assert xt_l.lookup_outcome(160, xt["event_id"], xt["entity_id"]) is None
 
+    # Phase 5.11 (Astra P0-2): Future-skew deferred import at tick 100 (impact_tick=102) MUST dedupe retry at tick 101!
+    fsd = data["future_skew_deferred_retry_dedupe"]
+    assert fsd["lookup_at_101"] == 259 and fsd["retry_try_record_at_101"] == "Duplicate"
+    fsd_l = oracle.IdempotencyLedger(horizon=60, bucket_capacity=4)
+    fsd_l.merge_bucket_snapshot(
+        current_tick=100,
+        bucket_tick=102,
+        entries=[(fsd["event_id"], fsd["entity_id"], 259)],
+    )
+    assert fsd_l.lookup_cached_outcome(101, 101, fsd["event_id"], fsd["entity_id"]) == 259
+    assert fsd_l.try_record(101, 101, fsd["event_id"], fsd["entity_id"], outcome_code=259) == "Duplicate"
+    fsd_l.on_tick_start(102)
+    assert fsd_l.try_record(102, 102, fsd["event_id"], fsd["entity_id"], outcome_code=259) == "Duplicate"
+
+    # Phase 5.11 (Astra P0-3): Merge overflow on bucket 100 latches fail-closed across tick 101 retries until tick 160!
+    cmo = data["cross_tick_merge_overflow_latch"]
+    assert cmo["merge_report"]["saturated"] is True
+    assert cmo["dropped_key_retry_at_101"] == "Overflow"
+    assert cmo["known_key_retry_at_101"] == "Duplicate"
+    assert cmo["unseen_key_after_expiry_at_160"] == "Inserted"
+    cmo_l = oracle.IdempotencyLedger(horizon=60, bucket_capacity=2)
+    cmo_l.try_record(100, 100, "12345678-0000-4000-8000-0000000000b1", 1)
+    cmo_l.merge_bucket_snapshot(
+        current_tick=100,
+        bucket_tick=100,
+        entries=[
+            ("12345678-0000-4000-8000-0000000000b2", 2),
+            ("12345678-0000-4000-8000-0000000000b3", 3),
+        ],
+    )
+    assert cmo_l.merge_overflow_latch_expires_at_tick == 160
+    assert cmo_l.try_record(101, 101, "12345678-0000-4000-8000-0000000000b3", 3) == "Overflow"
+    assert cmo_l.try_record(101, 101, "12345678-0000-4000-8000-0000000000b2", 2) == "Duplicate"
+    cmo_l.on_tick_start(160)
+    assert cmo_l.try_record(160, 160, "12345678-0000-4000-8000-0000000000b4", 4) == "Inserted"
+
     # Deterministic UUIDv5 ID derivation proof (including engine-initiated callback IDs!)
     did = data["deterministic_id_derivation"]
     assert did["derived_spawn_event_id"] == oracle.derive_event_id(
@@ -686,6 +722,8 @@ def test_wire_codec_and_frame_integrity() -> None:
         "rudp_ack_only_wrong_channel",
         "rudp_ack_only_nonzero_seq",
         "rudp_ack_only_nonempty_payload",
+        "rudp_spawn_entity_forbidden_on_rudp",
+        "rudp_game_meta_command_forbidden_on_rudp",
     } <= mal_rudp_names
     for rmc in pf["malformed_rudp_datagrams"]:
         try:
@@ -903,6 +941,16 @@ def test_handoff_and_split_merge_mutants() -> None:
     assert ldc_actual["sender_owns"] is False
     assert ldc_actual["dual_ownership"] is False
 
+    # Phase 5.11 (Astra P1-1): Delayed Ack uses effective_commit_tick = max(commit_tick, ack_arrival_tick) = 200 -> 1369 NotCommitted, 1370 Unknown!
+    dack_cases = ph["delayed_ack_effective_commit_tick_cases"]
+    assert len(dack_cases) == 2
+    for dc in dack_cases:
+        assert oracle._run_handoff_step2_vs_step4(**dc["input"]) == dc["expected"], dc["name"]
+    assert dack_cases[0]["expected"]["commit_ack_status"] == "NotCommitted"
+    assert dack_cases[0]["expected"]["final_owner"] == "Sender"
+    assert dack_cases[1]["expected"]["commit_ack_status"] == "Unknown"
+    assert dack_cases[1]["expected"]["final_owner"] == "Discarded"
+
     psm = json.loads((VECTORS_DIR / "protocol_split_merge.json").read_text(encoding="utf-8"))
     sm_case = psm["split_multipart_wal_cutover_barrier"]
     assert oracle.SplitMergeSimulator.run_split(**sm_case["input"]) == sm_case["expected"]
@@ -1070,7 +1118,18 @@ def test_handoff_and_split_merge_mutants() -> None:
     assert oracle.SplitMergeSimulator.simulate_finalize_split_freshness_gate(**fsp_pause["input"]) == fsp_pause["expected"]
     assert fsp_pause["expected"]["child_fail_stop_fenced"] is True
     assert fsp_pause["expected"]["recovery_via_crash_reassignment"] is True
+    assert fsp_pause["expected"]["reassigned_at_ms"] == 17000
+    assert fsp_pause["expected"]["fenced_epoch"] == 1
+    assert fsp_pause["expected"]["new_ownership_epoch"] == 2
+    assert fsp_pause["expected"]["replacement_arbiter_id"] == 3
     assert fsp_pause["expected"]["permanently_stranded"] is False
+
+    # Phase 5.11: 240-tick PreFreeze settlement budget split case (snapshot_tick=100, cutover_tick=340)
+    sp240 = psm["split_240_tick_prefreeze_budget_case"]
+    assert sp240["wal_parts_initial_count"] == 238
+    assert sp240["expected"]["cutover_tick"] - sp240["expected"]["snapshot_tick"] == 240
+    assert sp240["expected"]["raft_outcome"] == "Committed"
+    assert sp240["expected"]["dual_ownership_ticks"] == 0
     ex10 = psm["arbiter_exact_10000ms_ack_fences_first"]
     assert oracle.SplitMergeSimulator.run_heartbeat_lease_fence(**ex10["input"]) == ex10["expected"]
     assert ex10["expected"]["arbiter_self_fenced_at_ms"] == 10000 and ex10["expected"]["final_lease_fenced"] is True
@@ -1398,6 +1457,12 @@ def test_arpg_combat_math_mutants() -> None:
     assert c_xt["expected"]["winner"]["source"] == "remote"
     assert c_xt["expected"]["winner"]["claimant_entity_id"] == 20
     assert c_xt["expected"]["despawn_entity_ids"] == [800]
+
+    # Phase 5.11 (Astra P1-11): Remote claim enforces exact [0, 60) ledger window (tick 40 expired, 101/116 future rejected, 41 wins!)
+    c_win = acm["claim_arbitration_cases"][5]
+    assert oracle.simulate_immediate_claim_arbitration(**c_win["input"]) == c_win["expected"]
+    assert c_win["expected"]["winner"]["claimant_entity_id"] == 24
+    assert len(c_win["expected"]["remote_relay_results"]) == 1
 
     # Recovery inbox pagination (101 entries -> 100 + 1; survives claiming page-1 last entry & mandatory now_unix_s!)
     try:
@@ -2202,11 +2267,12 @@ def test_spec_check_catches_injected_violations() -> None:
         )
         assert any("engine schema layout digest mismatch" in e for e in proto_errs), proto_errs
 
-    # Mutant F (Pass 5.9a / 5.10): mutating or deleting a frozen historical digest MUST FAIL!
+    # Mutant F (Pass 5.9a / 5.10 / 5.11): mutating or deleting a frozen historical digest MUST FAIL!
     with tempfile.TemporaryDirectory() as td:
         bad_manifest = json.loads((REPO_ROOT / "spec" / "schemas" / "WIRE_LAYOUT_DIGESTS.json").read_text(encoding="utf-8"))
         bad_manifest["engine"]["8"] = "0" * 64
         bad_manifest["engine"]["9"] = "1" * 64
+        bad_manifest["engine"]["10"] = "2" * 64
         del bad_manifest["games"]["arpg"]["5"]
         del bad_manifest["games"]["arpg"]["7"]
         bm_file = pathlib.Path(td) / "WIRE_LAYOUT_DIGESTS.json"
@@ -2219,6 +2285,7 @@ def test_spec_check_catches_injected_violations() -> None:
         )
         assert any("historical engine['8']" in e for e in hist_errs), hist_errs
         assert any("historical engine['9']" in e for e in hist_errs), hist_errs
+        assert any("historical engine['10']" in e for e in hist_errs), hist_errs
         assert any("historical games.arpg['5']" in e for e in hist_errs), hist_errs
         assert any("historical games.arpg['7']" in e for e in hist_errs), hist_errs
 
@@ -2228,9 +2295,10 @@ sim_composition = _load_module("sim_composition", REPO_ROOT / "tools" / "spec-or
 
 def test_composition_fuzz_regression() -> None:
     caught = sim_composition.reproduce_5_8_bugs()
-    assert len(caught) == 10, f"expected 10/10 Phase 5.8/5.9 bugs caught, got {len(caught)}: {sorted(caught)}"
+    assert len(caught) == 12, f"expected 12/12 Phase 5.8–5.11 bugs caught, got {len(caught)}: {sorted(caught)}"
+    sim_composition.run_spec_timing_window_check()
     sim_composition.run_option_a_plus_fuzz(num_traces=100, ticks_per_trace=260)
-    sim_composition.run_no_crash_conservation_fuzz(num_traces=100)
+    sim_composition.run_no_crash_conservation_fuzz(num_traces=100, ticks_per_trace=260)
 
 
 def main() -> int:

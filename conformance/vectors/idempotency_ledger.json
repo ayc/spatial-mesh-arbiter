@@ -483,6 +483,32 @@
     "lookup_at_159": 259,
     "lookup_at_160_after_rotation": null
   },
+  "future_skew_deferred_retry_dedupe": {
+    "event_id": "12345678-0000-4000-8000-0000000000ab",
+    "entity_id": 55,
+    "import_at_tick": 100,
+    "future_impact_tick": 102,
+    "retry_tick": 101,
+    "recorded_outcome_code": 259,
+    "lookup_at_101": 259,
+    "retry_try_record_at_101": "Duplicate"
+  },
+  "cross_tick_merge_overflow_latch": {
+    "bucket_capacity": 2,
+    "merge_tick": 100,
+    "retry_tick": 101,
+    "expiry_tick": 160,
+    "merge_report": {
+      "imported": 1,
+      "duplicates": 0,
+      "overflows": 1,
+      "saturated": true,
+      "deferred": false
+    },
+    "dropped_key_retry_at_101": "Overflow",
+    "known_key_retry_at_101": "Duplicate",
+    "unseen_key_after_expiry_at_160": "Inserted"
+  },
   "handoff_future_skew_rejection": {
     "current_tick": 100,
     "max_future_skew_ticks": 15,

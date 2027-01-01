@@ -3,11 +3,62 @@
   "profile": "arbiter",
   "generated_by": "tools/spec-oracle/oracle.py",
   "split_cutover_timeout_ticks": 600,
+  "pre_freeze_settle_budget_ticks": 240,
   "pre_promotion_buffer_cap": 1024,
   "arbiter_lease_duration_ms": 10000,
   "controller_reassign_lease_ms": 12000,
   "controller_grant_freshness_ms": 2000,
   "controller_new_leader_grace_ms": 12000,
+  "split_240_tick_prefreeze_budget_case": {
+    "input": {
+      "snapshot_tick": 100,
+      "cutover_tick": 340,
+      "topology_epoch": 5,
+      "delayed_final_wal_parts": [
+        {
+          "tick": 339,
+          "seq_in_tick": 0,
+          "is_tick_final": true
+        }
+      ],
+      "commit_to_source_tick": 340,
+      "commit_to_dest_tick": 340,
+      "source_frozen_ack_tick": 341,
+      "final_wal_arrival_tick": 341,
+      "controller_decision_tick": 342,
+      "controller_decision": "commit",
+      "buffered_proposal_count": 2
+    },
+    "wal_parts_initial_count": 238,
+    "expected": {
+      "snapshot_tick": 100,
+      "cutover_tick": 340,
+      "topology_epoch": 5,
+      "wal_delay_ticks": 1,
+      "controller_decision_delay_ticks": 1,
+      "controller_decision_input": "commit",
+      "last_applied_before_final_part": 338,
+      "can_promote_before_final": false,
+      "last_applied_after_final_part": 339,
+      "final_wal_seq": 0,
+      "source_frozen_emitted_tick": 340,
+      "source_frozen_received_at_controller": true,
+      "source_frozen_proof_matched": true,
+      "split_promoted_emitted_tick": 341,
+      "parent_self_unfroze": false,
+      "child_simulated_early": false,
+      "parent_tokens_charged_during_cutover_frozen": false,
+      "raft_outcome": "Committed",
+      "control_reply_to_both": "FinalizeSplit",
+      "compensating_epoch": null,
+      "buffered_accepted": 2,
+      "buffered_rejected_queue_full": 0,
+      "buffered_replayed_no_double_charge": 2,
+      "buffered_rejected_topology_changed": 0,
+      "dual_ownership_ticks": 0,
+      "final_owner": "ChildArbiter"
+    }
+  },
   "split_multipart_wal_cutover_barrier": {
     "input": {
       "snapshot_tick": 100,
@@ -1225,6 +1276,10 @@
       "child_accepted_finalize": null,
       "child_fail_stop_fenced": false,
       "recovery_via_crash_reassignment": false,
+      "reassigned_at_ms": null,
+      "fenced_epoch": null,
+      "new_ownership_epoch": null,
+      "replacement_arbiter_id": null,
       "permanently_stranded": false,
       "stranded_split": false
     }
@@ -1245,6 +1300,10 @@
       "child_accepted_finalize": true,
       "child_fail_stop_fenced": false,
       "recovery_via_crash_reassignment": false,
+      "reassigned_at_ms": null,
+      "fenced_epoch": null,
+      "new_ownership_epoch": 1,
+      "replacement_arbiter_id": 2,
       "permanently_stranded": false,
       "stranded_split": false
     }
@@ -1265,6 +1324,10 @@
       "child_accepted_finalize": false,
       "child_fail_stop_fenced": true,
       "recovery_via_crash_reassignment": true,
+      "reassigned_at_ms": 17000,
+      "fenced_epoch": 1,
+      "new_ownership_epoch": 2,
+      "replacement_arbiter_id": 3,
       "permanently_stranded": false,
       "stranded_split": false
     }

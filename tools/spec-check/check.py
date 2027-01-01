@@ -2474,6 +2474,7 @@ FROZEN_HISTORICAL_WIRE_DIGESTS: dict[str, Any] = {
     "engine": {
         "8": "49e7d67c390921dfeda9f3c5dc98b52fcbfeab9d3743b76eba0db6adf45d3960",
         "9": "75477929ee4e07061c4a909ec17d4351d151157b1e7b0097b33e8b6d9ef6500b",
+        "10": "67fc517ad4ed84657e7f42e754bcc5f26cc917cdd9d73a2e1458b5db6c3c5d15",
     },
     "games": {
         "arpg": {

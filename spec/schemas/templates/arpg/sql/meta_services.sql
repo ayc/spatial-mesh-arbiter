@@ -609,6 +609,9 @@ CREATE TABLE meta.crash_drain_barriers (
 );
 
 -- Unresolved DLQ triage barrier keyed on HardEventRecord fields (stack_id, cell_id, ownership_epoch, event_id).
+-- Undecodable poison records (whose cell_id/ownership_epoch cannot be parsed) MUST be inserted with
+-- sentinel (cell_id = 0, ownership_epoch = 0) (live leased cell_id >= 1, active ownership_epoch >= 1),
+-- blocking crash refunds stack-wide until resolved = true.
 CREATE TABLE meta.dlq_pending (
     stack_id        BIGINT NOT NULL CHECK (stack_id >= 0 AND stack_id <= 4294967295),
     cell_id         BIGINT NOT NULL CHECK (cell_id >= 0 AND cell_id <= 4294967295),
