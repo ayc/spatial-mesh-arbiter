@@ -2443,7 +2443,7 @@ def test_composition_fuzz_regression() -> None:
     import itertools
 
     caught = sim_composition.reproduce_5_8_bugs()
-    assert len(caught) == 27, f"expected 27/27 Phase 5.8–5.18 bugs caught, got {len(caught)}: {sorted(caught)}"
+    assert len(caught) == 29, f"expected 29/29 Phase 5.8–5.19 bugs caught, got {len(caught)}: {sorted(caught)}"
     # Phase 5.18 (Astra P2-1): converge_event_bus_fences MUST be unconditionally commutative & associative
     # across pairwise shapes AND all 3! = 6 permutations of 3-row inputs!
     fence_pairs = [
