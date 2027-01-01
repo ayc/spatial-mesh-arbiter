@@ -116,7 +116,7 @@ sleep_us = max(0, FRAME_BUDGET_US - sim_elapsed_us + state.frame_pacing_offset_m
 ```
 
 - When `sim_elapsed_us >= FRAME_BUDGET_US + frame_pacing_offset_micros`, `sleep_us = 0` and the next tick begins immediately.
-- `current_tick` MUST always advance monotonically by `+1` — snapping forward or jumping backward is strictly forbidden (`DET-04`).
+- `current_tick` MUST always advance monotonically by `+1` during live simulation — snapping forward or jumping backward is strictly forbidden (`DET-04`), except during one-time non-running clock bootstrap (`AssignJurisdiction.start_tick`, `FinalizeSplit.resume_tick`, or `ReadmitArbiter.resume_tick`).
 
 ---
 
@@ -129,14 +129,16 @@ sleep_us = max(0, FRAME_BUDGET_US - sim_elapsed_us + state.frame_pacing_offset_m
 | **Extended outage (`since_last > 600` ticks)** | Emit single degraded control-plane warning; continue self-paced **only** while TCP lease remains valid (e.g., Scenario P isolates `SyncHeartbeat` loss). |
 | **Recovery** | First valid non-outlier `SyncHeartbeat` clears `metronome_degraded` and resumes normal slew tracking. |
 
-### 5.1 Mandatory Heartbeat-Lease Self-Fencing
+### 5.1 Mandatory Host-Monotonic Heartbeat-Lease Self-Fencing
 
-To prevent split-brain crash replacement during network isolation or GC pauses:
+To prevent split-brain crash replacement across GC/VM pauses, overload, and 2–5s Raft elections:
 
-- `ARBITER_SELF_FENCE_TICKS = 180` (3s) and `CONTROLLER_REASSIGN_LEASE_TICKS = 240` (4s, 60-tick safety margin).
-- Every Arbiter tracks `lease_expires_tick = last_controller_heartbeat_ack_tick + ARBITER_SELF_FENCE_TICKS`, renewed strictly on `ControllerCommand::HeartbeatAck` (separate from pacing-only `SyncClock` so one-way blackholes still fence).
-- When `current_tick >= lease_expires_tick`, the isolated Arbiter MUST transition immediately to **`SelfFenced`**: halt authoritative simulation, stop emitting deltas, hard events, and handoffs, and reject ingress (`ActionFailed` / `RejectReason::TopologyChanged`) until re-admitted or terminated.
-- Controller MUST NOT declare the Arbiter dead or reassign its cell until `>= CONTROLLER_REASSIGN_LEASE_TICKS` (`240` ticks) have elapsed since the last acknowledged heartbeat lease.
+- `ARBITER_LEASE_DURATION_MS = 10000` (10s), `CONTROLLER_REASSIGN_LEASE_MS = 12000` (12s, 2000 ms safety margin), and `CONTROLLER_NEW_LEADER_GRACE_MS = 12000` (12s post-election grace).
+- Before invoking pure `tick()`, the host runner reads the OS monotonic clock (`host_monotonic_ms: u64`, recorded in the tick replay log so `tick()` never calls clock syscalls directly, `NO-IO-01`, `DET-03`).
+- `ArbiterHeartbeat` carries `{ sent_monotonic_ms, ownership_epoch, retained_data_epochs, ... }`; `ControllerCommand::HeartbeatAck` returns `{ acked_sent_monotonic_ms, ownership_epoch, controller_tick }`. Arbiter renews strictly from send time: `lease_expires_monotonic_ms = acked_sent_monotonic_ms + ARBITER_LEASE_DURATION_MS` (eliminating late-ACK skew; separate from pacing-only `SyncClock`).
+- Before Step 1 of `tick()`, if `host_monotonic_ms >= lease_expires_monotonic_ms`, the Arbiter MUST transition immediately to **`SelfFenced`**: halt authoritative simulation, stop emitting deltas, hard events, and handoffs, and reject ingress (`ActionFailed` / `RejectReason::TopologyChanged`).
+- On reconnect, a `SelfFenced` Arbiter sends `ArbiterControlMessage::RequestReadmission { arbiter_id, ownership_epoch, last_tick }`. Controller replies `ControllerCommand::ReadmitArbiter` (incremented `ownership_epoch`) if the cell was NOT reassigned, or `ControllerCommand::DrainAndShutdown` if it was.
+- Controller MUST NOT declare the Arbiter dead or reassign its cell until `>= CONTROLLER_REASSIGN_LEASE_MS` (`12000` ms) have elapsed since the last heartbeat, and a new Raft leader MUST wait `CONTROLLER_NEW_LEADER_GRACE_MS = 12000` before expiring leases it never observed.
 
 ---
 

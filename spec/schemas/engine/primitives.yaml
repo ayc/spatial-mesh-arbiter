@@ -72,12 +72,13 @@ types:
 
   MeshAuthHeader:
     kind: record
-    doc: "Canonical 63-byte intra-mesh RUDP authentication header per ADR-0006."
+    doc: "Canonical 67-byte intra-mesh RUDP authentication header per ADR-0006."
     fields:
       - { name: wire_version, type: u16 }
       - { name: channel, type: RudpChannel }
       - { name: auth_epoch, type: u32 }
       - { name: sender_id, type: u32 }
+      - { name: dest_id, type: u32, doc: "Destination node ID verified against local_node_id to prevent cross-node replay." }
       - { name: seq, type: u64 }
       - { name: ack_seq, type: u64 }
       - { name: ack_bits, type: u32 }
@@ -132,18 +133,34 @@ types:
     doc: "Compile-time / protocol-level ring horizon constants."
     values:
       - { name: MAX_EVENT_AGE_TICKS, value: 60 }
+      - { name: MAX_FUTURE_SKEW_TICKS, value: 15, doc: "Maximum tolerated forward tick skew before deferring/rejecting ledger imports." }
       - { name: MAX_CLIENT_WS_FRAME_BYTES, value: 65536 }
 
   LeaseAndCutoverLimits:
     kind: const_group
     type: u64
-    doc: "Canonical lease, handoff shadow, cutover timeout, and EventDedupeRing TTL constants (Pass 5.5a)."
+    doc: "Canonical host-monotonic lease, handoff shadow, cutover timeout, and EventDedupeRing TTL constants (Pass 5.6a)."
     values:
-      - { name: ARBITER_SELF_FENCE_TICKS, value: 180, doc: "3s isolated Arbiter self-fence lease expiry (strictly < CONTROLLER_REASSIGN_LEASE_TICKS)." }
-      - { name: CONTROLLER_REASSIGN_LEASE_TICKS, value: 240, doc: "4s Controller dead-Arbiter reassignment lease (60-tick margin over ARBITER_SELF_FENCE_TICKS)." }
+      - { name: ARBITER_LEASE_DURATION_MS, value: 10000, doc: "10s host-monotonic Arbiter lease duration (strictly > max 5s Raft election + 1s heartbeat cadence, strictly < CONTROLLER_REASSIGN_LEASE_MS)." }
+      - { name: CONTROLLER_REASSIGN_LEASE_MS, value: 12000, doc: "12s Controller dead-Arbiter reassignment lease (2000 ms safety margin over ARBITER_LEASE_DURATION_MS)." }
       - { name: PREPARE_SHADOW_TTL_TICKS, value: 420, doc: "7s handoff receiver shadow TTL (240-tick slack past COMMIT_ACK_RETRY_TICKS)." }
       - { name: SPLIT_CUTOVER_TIMEOUT_TICKS, value: 600, doc: "10s single-decider Controller wait window for Split/Merge promotion (exceeds 2-5s Raft election)." }
       - { name: EVENT_DEDUPE_TTL_TICKS, value: 3600, doc: "60s retention horizon in EventDedupeRing independent of arrival tick." }
+
+  ControllerElectionLimits:
+    kind: const_group
+    type: u64
+    doc: "Canonical Mesh Controller post-election grace window (Pass 5.6a)."
+    values:
+      - { name: CONTROLLER_NEW_LEADER_GRACE_MS, value: 12000, doc: "12s grace period after a Raft leader election during which the new leader MUST NOT expire Arbiter leases it never observed." }
+
+  HandoffCacheLimits:
+    kind: const_group
+    type: u64
+    doc: "Canonical receiver completed-handoff cache retention and capacity bounds (Pass 5.6a)."
+    values:
+      - { name: COMPLETED_HANDOFF_CACHE_TTL_TICKS, value: 3600, doc: "60s receiver retention window for CompletedHandoffEntry idempotent CommitAck replies." }
+      - { name: COMPLETED_HANDOFF_CACHE_MAX_ENTRIES, value: 4096, doc: "Hard entry cap on receiver completed-handoff cache." }
 
   RudpLimits:
     kind: const_group
@@ -157,7 +174,7 @@ types:
   ProtocolLimits:
     kind: const_group
     type: u64
-    doc: "Canonical cross-process engine protocol caps and metronome gain (Pass 5.5a)."
+    doc: "Canonical cross-process engine protocol caps and metronome gain (Pass 5.6a)."
     values:
       - { name: MAX_RETAINED_DATA_EPOCHS, value: 4, doc: "Maximum retained ref-counted Data Epoch slots per Arbiter." }
       - { name: MAX_ATTACHED_ZONES_PER_HOST, value: 8, doc: "Maximum attached ZoneActor instances per host entity (matches EntitySnapshot.attached_zones)." }

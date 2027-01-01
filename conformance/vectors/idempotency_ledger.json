@@ -189,6 +189,7 @@
       56
     ],
     "expected_import_report": {
+      "status": "Accepted",
       "entity_id": 55,
       "saturation_latch_expires_at_tick": 260,
       "had_overflow": false,
@@ -196,6 +197,7 @@
       "global_latch": false
     },
     "repeat_crossing_report": {
+      "status": "Accepted",
       "entity_id": 55,
       "saturation_latch_expires_at_tick": 260,
       "had_overflow": false,
@@ -226,6 +228,7 @@
         ]
       ],
       "expected": {
+        "status": "Accepted",
         "entity_id": 55,
         "saturation_latch_expires_at_tick": 110,
         "had_overflow": true,
@@ -252,6 +255,7 @@
         ]
       ],
       "expected": {
+        "status": "Accepted",
         "entity_id": 55,
         "saturation_latch_expires_at_tick": 160,
         "had_overflow": true,
@@ -278,6 +282,7 @@
         ]
       ],
       "expected": {
+        "status": "Accepted",
         "entity_id": 55,
         "saturation_latch_expires_at_tick": 161,
         "had_overflow": true,
@@ -292,28 +297,38 @@
     "steps": [
       {
         "current_tick": 100,
+        "issued_tick": 100,
         "event_id": "99999999-0000-4000-8000-000000000001",
+        "entity_id": 10,
         "expected": "Inserted"
       },
       {
         "current_tick": 101,
+        "issued_tick": 100,
         "event_id": "99999999-0000-4000-8000-000000000001",
+        "entity_id": 10,
         "expected": "Duplicate"
       },
       {
         "current_tick": 105,
+        "issued_tick": 100,
         "event_id": "99999999-0000-4000-8000-000000000001",
+        "entity_id": 10,
         "expected": "Duplicate"
       },
       {
         "current_tick": 3699,
+        "issued_tick": 100,
         "event_id": "99999999-0000-4000-8000-000000000001",
+        "entity_id": 10,
         "expected": "Duplicate"
       },
       {
         "current_tick": 3700,
+        "issued_tick": 100,
         "event_id": "99999999-0000-4000-8000-000000000001",
-        "expected": "Inserted"
+        "entity_id": 10,
+        "expected": "Expired"
       }
     ]
   },
@@ -323,27 +338,37 @@
     "steps": [
       {
         "current_tick": 100,
+        "issued_tick": 100,
         "event_id": "99999999-0000-4000-8000-000000000011",
+        "entity_id": 10,
         "expected": "Inserted"
       },
       {
         "current_tick": 101,
+        "issued_tick": 101,
         "event_id": "99999999-0000-4000-8000-000000000012",
+        "entity_id": 10,
         "expected": "Inserted"
       },
       {
         "current_tick": 105,
+        "issued_tick": 105,
         "event_id": "99999999-0000-4000-8000-000000000013",
+        "entity_id": 10,
         "expected": "QueueFull"
       },
       {
         "current_tick": 105,
+        "issued_tick": 100,
         "event_id": "99999999-0000-4000-8000-000000000011",
+        "entity_id": 10,
         "expected": "Duplicate"
       },
       {
         "current_tick": 3700,
+        "issued_tick": 3700,
         "event_id": "99999999-0000-4000-8000-000000000013",
+        "entity_id": 10,
         "expected": "Inserted"
       }
     ]
@@ -369,6 +394,7 @@
     ],
     "source_latch_expiry": 161,
     "expected_import_report": {
+      "status": "Accepted",
       "entity_id": 77,
       "saturation_latch_expires_at_tick": 161,
       "had_overflow": false,
@@ -415,5 +441,45 @@
       "deferred": true
     },
     "expected_stored_deferred_keys": 3
+  },
+  "event_dedupe_ring_handoff_transfer": {
+    "exported_entries": [
+      {
+        "event_id": "99999999-0000-4000-8000-000000000077",
+        "entity_id": 55,
+        "recorded_tick": 100
+      }
+    ],
+    "import_at_tick": 120,
+    "expected_import_report": {
+      "imported": 1,
+      "duplicates": 0,
+      "expired": 0,
+      "queue_full": 0
+    },
+    "post_handoff_replay_at_125": "Duplicate",
+    "post_ttl_replay_at_3700": "Expired"
+  },
+  "outcome_code_u16_separation": {
+    "engine_rate_limited_discriminant": 3,
+    "engine_rate_limited_outcome_code": 4,
+    "game_conflict_reason_code": 3,
+    "game_conflict_outcome_code": 259,
+    "lookup_accepted": 0,
+    "lookup_engine_reject": 4,
+    "lookup_game_reject": 259
+  },
+  "handoff_future_skew_rejection": {
+    "current_tick": 100,
+    "max_future_skew_ticks": 15,
+    "rejected_impact_tick": 116,
+    "expected_report": {
+      "status": "ClockSkewExceeded",
+      "entity_id": 99,
+      "saturation_latch_expires_at_tick": null,
+      "had_overflow": false,
+      "max_overflow_impact_tick": null,
+      "global_latch": false
+    }
   }
 }

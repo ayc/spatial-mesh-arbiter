@@ -10,7 +10,24 @@ types:
     fields:
       - { name: event_id, type: uuid }
       - { name: target_id, type: EntityId }
-      - { name: outcome_code, type: u8, doc: "0 = Accepted (ActionAck / applied internal relay); 1..255 = RejectReason discriminant + 1 for cached ActionFailed replay." }
+      - { name: outcome_code, type: u16, doc: "0 = Accepted (ActionAck / applied internal relay); 1..=255 = Engine RejectReason discriminant + 1; 0x0100..=0xFFFF = Game-plugin ActionRejection.reason_code (disjoint from engine codes)." }
+
+  EventDedupeEntry:
+    kind: record
+    doc: "Transferable EventDedupeRing entry preserving event_id deduplication across handoffs, splits, and merges (MEM-01)."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: entity_id, type: EntityId }
+      - { name: recorded_tick, type: u64 }
+
+  CompletedHandoffEntry:
+    kind: record
+    doc: "Completed handoff cache entry retained for COMPLETED_HANDOFF_CACHE_TTL_TICKS (3600) so duplicate Commit frames receive idempotent CommitAck replies."
+    fields:
+      - { name: handoff_id, type: uuid }
+      - { name: handoff_seq, type: u64 }
+      - { name: completed_tick, type: u64 }
+      - { name: accepted, type: bool }
 
   LedgerBucketSnapshot:
     kind: record
@@ -86,11 +103,11 @@ types:
       - { name: event_id, type: uuid }
       - { name: target_id, type: EntityId }
       - { name: impact_tick, type: u64 }
-      - { name: outcome_code, type: u8, doc: "0 = Accepted (ActionAck / applied internal relay); 1..255 = RejectReason discriminant + 1 for cached ActionFailed replay." }
+      - { name: outcome_code, type: u16, doc: "0 = Accepted (ActionAck / applied internal relay); 1..=255 = Engine RejectReason discriminant + 1; 0x0100..=0xFFFF = Game-plugin ActionRejection.reason_code (disjoint from engine codes)." }
 
   EntitySnapshot:
     kind: record
-    doc: "Authoritative entity state, attached zones, recent dedupe keys, and optional per-entity saturation expiry tick for boundary handoff without latching global buckets."
+    doc: "Authoritative entity state, attached zones, recent dedupe keys, transferable EventDedupeRing entries, and optional per-entity saturation expiry tick for boundary handoff."
     fields:
       - { name: record, type: EntityRecord }
       - { name: attached_zones, type: "vec<ZoneActor>", max_len: 8, doc: "Entity-attached ZoneActors transferred atomically with the owner entity." }
@@ -99,6 +116,7 @@ types:
       - { name: handoff_tick, type: u64 }
       - { name: data_epoch, type: u32 }
       - { name: recent_ledger_keys, type: "vec<EntityLedgerKey>", max_len: 64 }
+      - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 64, doc: "Entity-scoped EventDedupeRing entries surviving handoff." }
       - { name: saturation_latch_expires_at_tick, type: "option<u64>", doc: "Exact expiry tick max(existing_latch, max_omitted_impact_tick + MAX_EVENT_AGE_TICKS) if the entity exceeded 64 recent keys or originated from a saturated bucket; None otherwise." }
 
   EntityHandoffMessage:
@@ -171,6 +189,8 @@ types:
       - { name: pending_global_events, type: "vec<GlobalEventEnvelope>", max_len: 64 }
       - { name: ledger_buckets, type: "vec<LedgerBucketSnapshot>", max_len: 80, doc: "Covers up to 60 active ring buckets plus up to 15 deferred future buckets (<= 75 total)." }
       - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 4096 }
+      - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 1024 }
+      - { name: completed_handoffs, type: "vec<CompletedHandoffEntry>", max_len: 512 }
 
   SplitWalDelta:
     kind: record
@@ -192,6 +212,7 @@ types:
       - { name: ledger_entries, type: "vec<EntityLedgerKey>", max_len: 1024 }
       - { name: saturated_ledger_ticks, type: "vec<u64>", max_len: 64 }
       - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 1024 }
+      - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 256 }
 
   SplitHandoffMessage:
     kind: enum
@@ -248,6 +269,8 @@ types:
       - { name: pending_global_events, type: "vec<GlobalEventEnvelope>", max_len: 64 }
       - { name: ledger_buckets, type: "vec<LedgerBucketSnapshot>", max_len: 80, doc: "Covers up to 60 active ring buckets plus up to 15 deferred future buckets (<= 75 total)." }
       - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 4096 }
+      - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 1024 }
+      - { name: completed_handoffs, type: "vec<CompletedHandoffEntry>", max_len: 512 }
 
   MergeWalDelta:
     kind: record
@@ -269,6 +292,7 @@ types:
       - { name: ledger_entries, type: "vec<EntityLedgerKey>", max_len: 1024 }
       - { name: saturated_ledger_ticks, type: "vec<u64>", max_len: 64 }
       - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 1024 }
+      - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 256 }
 
   MergeHandoffMessage:
     kind: enum

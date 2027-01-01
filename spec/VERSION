@@ -1,5 +1,5 @@
-spec_version: "0.1.0-alpha.5"
-wire_protocol_version: 5
+spec_version: "0.1.0-alpha.6"
+wire_protocol_version: 6
 schema_grammar_version: 1
 game_schema_versions:
   arpg: 3

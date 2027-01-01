@@ -95,7 +95,23 @@
       "expected": "Accepted"
     },
     {
-      "seq": 5,
+      "seq": 7,
+      "expected": "Accepted"
+    },
+    {
+      "seq": 6,
+      "expected": "ReplaySeq"
+    },
+    {
+      "seq": 7,
+      "expected": "ReplaySeq"
+    },
+    {
+      "seq": 134,
+      "expected": "Accepted"
+    },
+    {
+      "seq": 70,
       "expected": "ReplaySeq"
     }
   ],

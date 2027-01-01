@@ -11,7 +11,7 @@
 
 Intra-mesh reliable UDP (`RUDP`) guarantees at-least-once delivery across cell seams, retries, handoff windows, and sibling merges. `EventIdempotencyLedger` prevents duplicate application of cross-boundary relays, impacts (`opaque_relays`), `ActionProposal` discrete actions, `SpawnEntity`, `EdgeNodeDead`, and `GameMetaCommand` events while enforcing bounded per-Arbiter memory (`MEM-01`) and fail-closed overflow protection (`MEM-02`).
 
-Because the engine is game-blind (`BOUND-01`), the ledger stores only deduplication keys `(impact_id: uuid, target_id: EntityId)` plus a 1-byte `outcome_code: u8` (`0 = Accepted`, `1..255 = RejectReason + 1` for cached `ActionAck`/`ActionFailed` replay across handoffs) indexed by `impact_tick: u64`—never game payloads. For `SpawnEntity`, `GameMetaCommand`, and `EdgeNodeDead`, see `EventDedupeRing` (§4.2) keyed strictly by `event_id` independent of arrival tick.
+Because the engine is game-blind (`BOUND-01`), the ledger stores only deduplication keys `(impact_id: uuid, target_id: EntityId)` plus a 2-byte `outcome_code: u16` (`0 = Accepted`, `1..=255 = RejectReason + 1`, `0x0100..=0xFFFF = Game-plugin ActionRejection.reason_code` — e.g., ARPG `Conflict = 3` maps to `0x0100 | 3 = 259`, disjoint from engine `RateLimited`!) indexed by `impact_tick: u64`—never game payloads. For `SpawnEntity`, `GameMetaCommand`, and `EdgeNodeDead`, see `EventDedupeRing` (§4.2) keyed strictly by `event_id` with bounded `issued_tick` replay horizon and transferable `EventDedupeEntry` export/import.
 
 ---
 
@@ -189,7 +189,7 @@ function merge_bucket_snapshot(
     return MergeReport(imported, duplicates, overflows, bucket.saturated_fail_closed)
 ```
 
-- **Single-entity handoff import (`import_entity_snapshot_keys`):** Calls `merge_bucket_snapshot(..., source_saturated=false, latch_on_overflow=false)` so single-entity migrations **NEVER** set or extend global `bucket.saturated_fail_closed` (`MEM-01`). Only overflowing keys contribute to `max_overflow_impact_tick` (strictly NOT `max(current_tick, max_valid_tick)`), and `source_latch_expiry > current_tick` never extends on repeat crossings without overflow:
+- **Single-entity handoff import (`import_entity_snapshot_keys`):** Before mutating any bucket or latch, check **every** transferred entry for excessive future skew: if `impact_tick - current_tick > MAX_FUTURE_SKEW_TICKS` (`15`), the receiver MUST reject the handoff (`ClockSkewExceeded` / `Abort`) rather than silently dropping protective keys! Otherwise call `merge_bucket_snapshot(..., source_saturated=false, latch_on_overflow=false)` preserving `outcome_code: u16` so single-entity migrations **NEVER** set or extend global `bucket.saturated_fail_closed` (`MEM-01`). Only overflowing keys contribute to `max_overflow_impact_tick` (strictly NOT `max(current_tick, max_valid_tick)`), and `source_latch_expiry > current_tick` never extends on repeat crossings without overflow:
   ```text
   max_overflow_impact_tick = max(itick for itick where rep.overflows > 0) or None
   latch_expiry = existing_entity_latch
@@ -198,12 +198,16 @@ function merge_bucket_snapshot(
   if max_overflow_impact_tick != None:
       latch_expiry = max(latch_expiry or 0, max_overflow_impact_tick + MAX_EVENT_AGE_TICKS)
   ```
+- **Cached outcome lookup (`lookup_cached_outcome`):** Checked BEFORE per-entity token-bucket deduction (`ingress-and-buckets.md` §2.1 step 5). Returns `Some(outcome_code: u16)` if `(event_id, target_id)` exists in bucket `impact_tick % MAX_EVENT_AGE_TICKS` within horizon (`0 = Accepted`, `1..=255 = RejectReason + 1`, `0x0100..=0xFFFF = Game-plugin ActionRejection.reason_code`).
 
-### 4.1 Merge Overflow Latch & 4.2 `EventDedupeRing`
+### 4.1 Merge Overflow Latch & 4.2 Transferable `EventDedupeRing`
 
 On cell merge, two valid buckets below `capacity` may overflow their union; `latch_on_overflow=true` latches `bucket.saturated_fail_closed = true` (and preserves `source_saturated=true` even with zero unseen keys) so dropped keys return `Overflow` fail-closed until slot rotation at `bucket_tick + MAX_EVENT_AGE_TICKS`.
 
-For `SpawnEntity`, `GameMetaCommand`, and `EdgeNodeDead`, Arbiter maintains a dedicated bounded **`EventDedupeRing`** keyed strictly by `event_id: uuid` (independent of arrival `current_tick`): `EVENT_DEDUPE_CAPACITY = 8192`, `EVENT_DEDUPE_TTL_TICKS = 3600` (60s). O(1) lookup returns `Duplicate` across any replay tick within TTL; FIFO eviction drops entries with `current_tick >= recorded_tick + 3600`. If full of unexpired entries, insert fails closed with `QueueFull` (never silent drops).
+For `SpawnEntity`, `GameMetaCommand`, and `EdgeNodeDead`, Arbiter maintains a dedicated bounded transferable **`EventDedupeRing`** storing `EventDedupeEntry { event_id, entity_id, recorded_tick }` (`EVENT_DEDUPE_CAPACITY = 8192`, `EVENT_DEDUPE_TTL_TICKS = 3600` = 60s):
+- `try_record(current_tick, issued_tick, event_id, entity_id)`: rejects any command with `current_tick >= issued_tick + EVENT_DEDUPE_TTL_TICKS` as `Expired` FIRST (eliminating post-TTL resurrection and double-application!), evicts entries with `current_tick >= recorded_tick + 3600`, returns `Duplicate` if present, returns `QueueFull` if full of unexpired entries (never silent drops), else stores `(entity_id, current_tick)`.
+- `export_for_entity(entity_id)`: returns entity-scoped `EventDedupeEntry` records (`max_len: 64` on `EntitySnapshot`; `max_len: 1024` on `SplitSnapshot`/`MergeSnapshot`, `max_len: 256` on `SplitWalDelta`/`MergeWalDelta`).
+- `import_entries(entries, current_tick)`: discards already-expired entries, deduplicates existing `event_id`s, preserves FIFO expiry order by `recorded_tick`, and fails closed with `QueueFull` on overflow.
 
 ---
 

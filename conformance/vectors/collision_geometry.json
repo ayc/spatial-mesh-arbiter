@@ -435,6 +435,19 @@
       "px": 21474836480,
       "py": 21474836480,
       "expected": false
+    },
+    {
+      "p0x": 0,
+      "p0y": 0,
+      "p1x": 17179869184,
+      "p1y": 0,
+      "radius": 8589934592,
+      "angle_degrees": 42949672960,
+      "dir_x": 0,
+      "dir_y": 4294967296,
+      "px": 8589934592,
+      "py": 7730941133,
+      "expected": true
     }
   ],
   "swept_box_point_cases": [
@@ -461,6 +474,18 @@
       "px": 21474836480,
       "py": 21474836480,
       "expected": false
+    },
+    {
+      "p0x": 0,
+      "p0y": 0,
+      "p1x": 2147483648,
+      "p1y": 0,
+      "width": 536870912,
+      "length": 4294967296,
+      "rotation_rad": 0,
+      "px": 1073741824,
+      "py": 0,
+      "expected": true
     }
   ],
   "projectile_speed_cap_cases": [
@@ -469,7 +494,7 @@
       "width": 8589934592,
       "length": 25769803776,
       "min_dim": 8589934592,
-      "speed_per_tick": 137438953472,
+      "speed_per_tick": 68719476736,
       "expected_valid": true
     },
     {
@@ -477,21 +502,23 @@
       "width": 8589934592,
       "length": 25769803776,
       "min_dim": 8589934592,
-      "speed_per_tick": 141733920768,
+      "speed_per_tick": 73014444032,
       "expected_valid": false
     },
     {
       "shape": "Cone",
       "radius": 6442450944,
-      "min_dim": 6442450944,
-      "speed_per_tick": 103079215104,
+      "angle_degrees": 257698037760,
+      "min_dim": 6442450839,
+      "speed_per_tick": 51539606712,
       "expected_valid": true
     },
     {
       "shape": "Cone",
       "radius": 6442450944,
-      "min_dim": 6442450944,
-      "speed_per_tick": 107374182400,
+      "angle_degrees": 257698037760,
+      "min_dim": 6442450839,
+      "speed_per_tick": 51539606713,
       "expected_valid": false
     }
   ],

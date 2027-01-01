@@ -19,7 +19,7 @@ This document defines the language-neutral runtime, transport, and architectural
 - **Segmented Transport Bindings (`ADR-0006`):**
   - **Client ↔ Edge:** Single binary WebSocket (`TCP_NODELAY=true`), hard 64 KiB (`65536` bytes) frame cap, 5s ping / 15s idle timeout.
   - **Controller ↔ Arbiter:** TCP with 4-byte `u32` LE length prefix + canonical envelope.
-  - **Edge ↔ Arbiter & Arbiter ↔ Arbiter:** Raw UDP carrying the canonical 63-byte `MeshAuthHeader` + constant-time `HMAC-SHA256` verification before queue ingress (`NET-03`).
+  - **Edge ↔ Arbiter & Arbiter ↔ Arbiter:** Raw UDP carrying the canonical 67-byte `MeshAuthHeader` + constant-time `HMAC-SHA256` verification before queue ingress (`NET-03`).
 - **Meta Event Bus (`ADR-0002`):** **Redpanda** (Kafka API) provides durable, at-least-once delivery for asynchronous `HardEventRecord` streams, partitioned by `entity_id` with DLQ routing ([`event-bus-and-dlq.md`](../engine/meta-platform/event-bus-and-dlq.md)).
 - **Asset Distribution (`NO-IO-01`):** Data Epoch bundles (`https://` or `file://`) are fetched and SHA-256 verified by an off-tick worker and handed to the 60Hz loop via a lock-free bounded SPSC queue (`cap = 2`, [`data-epoch.md`](../engine/mesh-controller/data-epoch.md)).
 

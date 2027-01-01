@@ -7,7 +7,7 @@
       "name": "Organic Split (Hitless Handoff)",
       "profile": "mesh",
       "requires_game": "boids-benchmark",
-      "setup": "Spawn 15 bots walking toward (0,0) with max_entities_per_arbiter=10.",
+      "setup": "Spawn 15 bots walking toward (0,0) with split_entity_threshold=10.",
       "timeout_ms": 5000,
       "assertions": [
         "controller.active_arbiters >= 2 within 5000ms after 11th entity enters cell",
@@ -21,13 +21,13 @@
       "name": "Cross-Border Projectiles & Ghost Relays",
       "profile": "mesh",
       "requires_game": "boids-benchmark",
-      "setup": "5 bots on Arbiter West (x=-8m) and 5 bots on Arbiter East (x=+8m) across seam x=0 (16m separation, well inside 32m 120-tick travel at 16m/s) firing linear projectiles across the shared boundary.",
+      "setup": "5 bots on Arbiter West (x=-8m) and 5 bots on Arbiter East (x=+0.8m) across seam x=0 (inside projectile radius 1.5m at seam crossing) firing linear projectiles across the shared boundary.",
       "timeout_ms": 5000,
       "assertions": [
         "ghost_updates_received > 0 on both neighboring Arbiters",
         "projectile impact fires as a cross-border OpaqueRelay before destination transfer (cross_border_opaque_relays_applied >= 1)",
         "every cross-border OpaqueRelay event_id is applied at most once (duplicate_hits == 0)",
-        "all intra-mesh RUDP datagrams pass 63-byte HMAC-SHA256 verification"
+        "all intra-mesh RUDP datagrams pass 67-byte HMAC-SHA256 verification"
       ]
     },
     {
@@ -35,10 +35,10 @@
       "name": "Blackhole Kinematic Dilation",
       "profile": "mesh",
       "requires_game": "boids-benchmark",
-      "setup": "Spawn 30 bots onto (0,0) with min_cell_size_meters=20.0, safe_entity_threshold=10, critical_entity_threshold=30.",
+      "setup": "Spawn 30 bots onto (0,0) with min_cell_size=20.0, safe_entity_threshold=10, critical_entity_threshold=30.",
       "timeout_ms": 5000,
       "assertions": [
-        "controller refuses split below min_cell_size_meters (cell width >= 20.0 and height >= 20.0)",
+        "controller refuses split below min_cell_size (cell width >= 20.0 and height >= 20.0)",
         "arbiter.dilation_factor_raw == 858993459 (exact 0.2 in Q32.32) once 30 entities reside in cell",
         "every 60Hz tick executes continuously (no skipped ticks); per-tick kinematic step scales by dilation_factor",
         "DownstreamPayload::DilationTelemetry delivered to connected clients"

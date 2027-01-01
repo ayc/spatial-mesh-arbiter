@@ -708,7 +708,7 @@ SEMVER_RE = re.compile(
 
 
 def validate_version_manifest(vdata: Any, errors: list[str]) -> tuple[int, int | None]:
-    """Validate spec/VERSION strict SemVer, wire_protocol_version, schema_grammar_version, and game_schema_versions."""
+    """Validate spec/VERSION strict SemVer, u16 wire_protocol_version, schema_grammar_version, and required u16 game_schema_versions."""
     if not isinstance(vdata, dict):
         errors.append("spec/VERSION: top-level document must be a mapping.")
         return 1, None
@@ -716,27 +716,38 @@ def validate_version_manifest(vdata: Any, errors: list[str]) -> tuple[int, int |
     if not isinstance(spec_ver, str) or not SEMVER_RE.match(spec_ver):
         errors.append(f"spec/VERSION: spec_version {spec_ver!r} is not valid SemVer.")
     wpv = vdata.get("wire_protocol_version")
-    if not _is_strict_int(wpv) or wpv <= 0:
-        errors.append(f"spec/VERSION: wire_protocol_version {wpv!r} must be a positive integer.")
+    if not _is_strict_int(wpv) or not (1 <= wpv <= 65535):
+        errors.append(
+            f"spec/VERSION: wire_protocol_version {wpv!r} must be a u16 integer in [1, 65535]."
+        )
     sgv = vdata.get("schema_grammar_version")
     if not _is_strict_int(sgv) or sgv <= 0:
         errors.append(f"spec/VERSION: schema_grammar_version {sgv!r} must be a positive integer.")
         sgv = 1
     gsv = vdata.get("game_schema_versions")
     arpg_ver: int | None = None
-    if isinstance(gsv, dict) and "arpg" in gsv:
-        av = gsv["arpg"]
-        if not _is_strict_int(av) or av <= 0:
-            errors.append(f"spec/VERSION: game_schema_versions.arpg {av!r} must be a positive integer.")
-        else:
-            arpg_ver = av
+    if not isinstance(gsv, dict) or not gsv:
+        errors.append("spec/VERSION: game_schema_versions must be a non-empty mapping of u16 versions.")
+    else:
+        for gname, gval in gsv.items():
+            if not _is_strict_int(gval) or not (1 <= gval <= 65535):
+                errors.append(
+                    f"spec/VERSION: game_schema_versions.{gname} {gval!r} must be a u16 integer in [1, 65535]."
+                )
+        if "arpg" in gsv and _is_strict_int(gsv["arpg"]) and 1 <= gsv["arpg"] <= 65535:
+            arpg_ver = gsv["arpg"]
     return sgv, arpg_ver
+
+
+CUTOVER_MINUS_RE = re.compile(r"cutover_tick\s*-\s*(\d+)")
+PROSE_CONST_EQ_RE = re.compile(r"\b([A-Z][A-Z0-9_]{2,})(?:\s*:\s*[a-z0-9_]+)?\s*=\s*`?(\d+)`?(?!\s*x\b)")
+PROSE_CONST_PAREN_RE = re.compile(r"`([A-Z][A-Z0-9_]{2,})`\s*\(\s*`(\d+)`\s*\)")
 
 
 def validate_split_fence_and_snapshot_caps(
     index: SchemaIndex, errors: list[str], root: pathlib.Path = REPO_ROOT
 ) -> None:
-    """Enforce SplitSnapshot/MergeSnapshot ledger_buckets max_len >= 80 and split.md cutover_tick - 1 fence."""
+    """Enforce SplitSnapshot/MergeSnapshot ledger_buckets max_len >= 80 and exact cutover_tick - 1 fence in split.md & merge.md."""
     for snap_type in ("SplitSnapshot", "MergeSnapshot"):
         if snap_type in index.record_fields:
             fdef = index.record_fields[snap_type].get("ledger_buckets")
@@ -746,13 +757,53 @@ def validate_split_fence_and_snapshot_caps(
                     f"handoffs.yaml: {snap_type}.ledger_buckets.max_len ({cap!r}) MUST be >= 80 "
                     f"(60 live + 15 deferred future-skew buckets)."
                 )
-    split_md = root / "spec" / "protocols" / "split.md"
-    if split_md.exists():
-        stext = split_md.read_text(encoding="utf-8")
-        if "cutover_tick - 2" in stext:
-            errors.append("spec/protocols/split.md: forbidden split promotion fence drift 'cutover_tick - 2' (must be 'cutover_tick - 1').")
-        if "cutover_tick - 1" not in stext:
-            errors.append("spec/protocols/split.md: missing required split promotion fence 'cutover_tick - 1'.")
+    for proto_name in ("split.md", "merge.md"):
+        pmd = root / "spec" / "protocols" / proto_name
+        if pmd.exists():
+            ptext = pmd.read_text(encoding="utf-8")
+            bad_offsets = sorted({int(m.group(1)) for m in CUTOVER_MINUS_RE.finditer(ptext) if int(m.group(1)) != 1})
+            for k in bad_offsets:
+                errors.append(
+                    f"spec/protocols/{proto_name}: forbidden promotion fence drift 'cutover_tick - {k}' (must be 'cutover_tick - 1')."
+                )
+            if not re.search(r"cutover_tick\s*-\s*1\b", ptext):
+                errors.append(
+                    f"spec/protocols/{proto_name}: missing required promotion fence 'cutover_tick - 1'."
+                )
+
+
+def validate_prose_constants_against_yaml(
+    index: SchemaIndex, errors: list[str], root: pathlib.Path = REPO_ROOT
+) -> None:
+    """Generic prose-vs-YAML verifier: scan ALL spec/**/*.md for CONSTANT_NAME = <int> or `CONSTANT_NAME` (`<int>`)."""
+    yaml_consts: dict[str, set[int]] = {}
+    for tname, tdef in index.types.items():
+        if not isinstance(tdef, dict) or tdef.get("kind") != "const_group":
+            continue
+        for entry in tdef.get("values") or []:
+            cname = entry.get("name")
+            cval = entry.get("value")
+            if isinstance(cname, str) and _is_strict_int(cval):
+                yaml_consts.setdefault(cname, set()).add(cval)
+
+    spec_dir = root / "spec"
+    if not spec_dir.exists() or not yaml_consts:
+        return
+    for md in sorted(spec_dir.rglob("*.md")):
+        rel = md.relative_to(root).as_posix()
+        text = md.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for rx in (PROSE_CONST_EQ_RE, PROSE_CONST_PAREN_RE):
+                for m in rx.finditer(line):
+                    cname, raw_val = m.group(1), int(m.group(2))
+                    if cname not in yaml_consts:
+                        continue
+                    allowed = yaml_consts[cname]
+                    if raw_val not in allowed:
+                        expected_str = str(next(iter(allowed))) if len(allowed) == 1 else str(sorted(allowed))
+                        errors.append(
+                            f"{rel}:{lineno}: constant drift in prose: '{cname}' = {raw_val} != YAML {expected_str}."
+                        )
 
 
 def validate_critical_constants_cross_check(
@@ -769,12 +820,24 @@ def validate_critical_constants_cross_check(
         return None
 
     expected_grouped_consts = {
+        "LedgerLimits": {
+            "MAX_EVENT_AGE_TICKS": 60,
+            "MAX_FUTURE_SKEW_TICKS": 15,
+            "MAX_CLIENT_WS_FRAME_BYTES": 65536,
+        },
         "LeaseAndCutoverLimits": {
-            "ARBITER_SELF_FENCE_TICKS": 180,
-            "CONTROLLER_REASSIGN_LEASE_TICKS": 240,
+            "ARBITER_LEASE_DURATION_MS": 10000,
+            "CONTROLLER_REASSIGN_LEASE_MS": 12000,
             "PREPARE_SHADOW_TTL_TICKS": 420,
             "SPLIT_CUTOVER_TIMEOUT_TICKS": 600,
             "EVENT_DEDUPE_TTL_TICKS": 3600,
+        },
+        "ControllerElectionLimits": {
+            "CONTROLLER_NEW_LEADER_GRACE_MS": 12000,
+        },
+        "HandoffCacheLimits": {
+            "COMPLETED_HANDOFF_CACHE_TTL_TICKS": 3600,
+            "COMPLETED_HANDOFF_CACHE_MAX_ENTRIES": 4096,
         },
         "RudpLimits": {
             "RUDP_RELIABLE_WINDOW": 32,
@@ -799,11 +862,16 @@ def validate_critical_constants_cross_check(
                     errors.append(
                         f"Canonical constant drift: {grp_name}::{cname} = {actual!r}, expected {expected!r}."
                     )
-    sf = all_proto_vals.get("ARBITER_SELF_FENCE_TICKS")
-    rl = all_proto_vals.get("CONTROLLER_REASSIGN_LEASE_TICKS")
-    if _is_strict_int(sf) and _is_strict_int(rl) and not (sf < rl):
+    ld = all_proto_vals.get("ARBITER_LEASE_DURATION_MS")
+    rl = all_proto_vals.get("CONTROLLER_REASSIGN_LEASE_MS")
+    ng = all_proto_vals.get("CONTROLLER_NEW_LEADER_GRACE_MS")
+    if _is_strict_int(ld) and _is_strict_int(rl) and not (ld < rl):
         errors.append(
-            f"Lease fence violation: ARBITER_SELF_FENCE_TICKS ({sf}) MUST be strictly < CONTROLLER_REASSIGN_LEASE_TICKS ({rl})."
+            f"Lease fence violation: ARBITER_LEASE_DURATION_MS ({ld}) MUST be strictly < CONTROLLER_REASSIGN_LEASE_MS ({rl})."
+        )
+    if _is_strict_int(ng) and _is_strict_int(rl) and not (ng >= rl):
+        errors.append(
+            f"Lease grace violation: CONTROLLER_NEW_LEADER_GRACE_MS ({ng}) MUST be >= CONTROLLER_REASSIGN_LEASE_MS ({rl})."
         )
 
     # Cross-check oracle.py constant assignments
@@ -813,12 +881,16 @@ def validate_critical_constants_cross_check(
         for cname in (
             "SPLIT_CUTOVER_TIMEOUT_TICKS",
             "PRE_PROMOTION_BUFFER_CAP",
-            "ARBITER_SELF_FENCE_TICKS",
-            "CONTROLLER_REASSIGN_LEASE_TICKS",
+            "ARBITER_LEASE_DURATION_MS",
+            "CONTROLLER_REASSIGN_LEASE_MS",
+            "CONTROLLER_NEW_LEADER_GRACE_MS",
+            "COMPLETED_HANDOFF_CACHE_TTL_TICKS",
+            "COMPLETED_HANDOFF_CACHE_MAX_ENTRIES",
             "COMMIT_ACK_RETRY_TICKS",
             "PREPARE_SHADOW_TTL_TICKS",
             "EVENT_DEDUPE_CAPACITY",
             "EVENT_DEDUPE_TTL_TICKS",
+            "MAX_FUTURE_SKEW_TICKS",
             "RUDP_RELIABLE_WINDOW",
             "RUDP_SENDER_QUEUE_MAX",
             "MAX_RETAINED_DATA_EPOCHS",
@@ -830,6 +902,9 @@ def validate_critical_constants_cross_check(
                 errors.append(
                     f"tools/spec-oracle/oracle.py: constant {cname} = {m.group(1) if m else None!r} != YAML {yval}."
                 )
+
+    # Generic prose-vs-YAML scan across ALL spec/**/*.md
+    validate_prose_constants_against_yaml(index, errors, root=root)
 
     # Cross-check ADR-0006 RUDP window/queue & metronome.md gain
     adr6 = root / "spec" / "decisions" / "0006-transport-and-spec-versioning.md"
@@ -845,10 +920,10 @@ def validate_critical_constants_cross_check(
         gain_val = all_proto_vals.get("METRONOME_GAIN_US_PER_TICK") or 200
         if not re.search(rf"`METRONOME_GAIN_US_PER_TICK`\s*\|\s*`{gain_val}`", mtext):
             errors.append(f"spec/engine/spatial-arbiter/metronome.md: METRONOME_GAIN_US_PER_TICK table value != {gain_val}.")
-        sf_v = sf if sf is not None else 180
-        rl_v = rl if rl is not None else 240
-        if f"`ARBITER_SELF_FENCE_TICKS = {sf_v}`" not in mtext or f"`CONTROLLER_REASSIGN_LEASE_TICKS = {rl_v}`" not in mtext:
-            errors.append("spec/engine/spatial-arbiter/metronome.md: missing canonical self-fence / reassign lease constants.")
+        ld_v = ld if ld is not None else 10000
+        rl_v = rl if rl is not None else 12000
+        if f"`ARBITER_LEASE_DURATION_MS = {ld_v}`" not in mtext or f"`CONTROLLER_REASSIGN_LEASE_MS = {rl_v}`" not in mtext:
+            errors.append("spec/engine/spatial-arbiter/metronome.md: missing canonical host-monotonic lease constants.")
 
     # Cross-check prose max_len mentions against YAML schema declarations
     prose_max_len_checks = [
@@ -1147,8 +1222,8 @@ def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
             )
 
     def check_udp_mtu(type_name: str, variant_name: str | None = None) -> None:
-        # 63B MeshAuthHeader + 8B ADR-0004 envelope header = 71B overhead; IPv4 UDP max = 65507B
-        UDP_MAX_PAYLOAD = 65507 - 71
+        # 67B MeshAuthHeader + 8B ADR-0004 envelope header = 75B overhead; IPv4 UDP max = 65507B
+        UDP_MAX_PAYLOAD = 65507 - 75
         if type_name not in index.types:
             return
         if variant_name is None:

@@ -61,15 +61,15 @@ projectile.position = Vec2F(
 
 After motion integration:
 
-- **`fuse_remaining_ticks == 0` means no fuse timer:** The projectile is armed immediately on spawn and detonates only on impact, hit-cap exhaustion (`64` hits), or `ttl_ticks` expiry. A fuse timer is armed **iff `fuse_remaining_ticks > 0`** (decremented at fixed 60Hz via `u32_sub_sat`, never scaled by dilation, `DET-04`); while `fuse_remaining_ticks > 0`, the projectile does not evaluate entity collision hits, and it triggers fuse detonation on the exact transition `1 -> 0`.
-- Decrement `ttl_ticks` using fixed 60Hz saturating subtraction by `1`.
-- **Spawn speed cap against swept tunneling:** At projectile spawn validation, define `min_dim = min(width, length)` for `CollisionGeometry::Box` and `min_dim = radius` for `CollisionGeometry::Cone`, and reject/clamp any projectile whose `speed_per_tick > 16 * min_dim` so the 16-sample swept cap cannot tunnel.
+- **`fuse_remaining_ticks == 0` means no fuse timer:** The projectile is armed immediately on spawn and detonates only on impact or hit-cap exhaustion (`64` hits). A fuse timer is armed **iff `fuse_remaining_ticks > 0`** (decremented at fixed 60Hz via `u32_sub_sat`, never scaled by dilation, `DET-04`); while `fuse_remaining_ticks > 0`, the projectile does not evaluate entity collision hits, and it triggers fuse detonation on the exact transition `1 -> 0`.
+- Decrement `ttl_ticks` using fixed 60Hz saturating subtraction by `1`. TTL expiry (`ttl_ticks == 0` without fuse `1 -> 0` or impact) removes the projectile cleanly **without** AoE detonation.
+- **Spawn speed cap against swept tunneling:** At projectile spawn validation, define `min_dim = min(width, length)` for `CollisionGeometry::Box` and `min_dim = min(radius, 2 * radius * sin(min(angle_degrees / 2, 90°)))` (chord aperture width!) for `CollisionGeometry::Cone`, and reject/clamp any projectile whose `speed_per_tick > 8 * min_dim` (`16 * (min_dim / 2)`) so the 16-sample swept cap cannot tunnel.
 
 ### 2.3 Swept Collision Evaluation, Pierce & Area Detonation
 
 For each armed projectile moving along segment `[prev_pos, projectile.position]`, evaluate **swept collision** against candidate targets:
 - **`CollisionGeometry::Circle`:** Exact continuous segment-to-circle closest-point capsule check (`c_pos = clamp(dot(target - prev_pos, seg) / dot(seg, seg), 0, 1)`) with `effective_tol = fx_add_sat(live_config.ghost_anomaly_margin, target.radius)`.
-- **`CollisionGeometry::Cone` and `CollisionGeometry::Box`:** Sample translated swept sub-steps `steps = clamp(ceil_q32(dist / max(min_dim / 2, "0.5")), 1, 16)` uniformly along `[prev_pos, projectile.position]` (`t = i / steps` for `i = 0..=steps`), with `min_dim = min(width, length)` for `Box` and `min_dim = radius` for `Cone`.
+- **`CollisionGeometry::Cone` and `CollisionGeometry::Box`:** Sample translated swept sub-steps `steps = clamp(ceil_q32(dist / max(min_dim >> 1, 1)), 1, 16)` (no arbitrary `0.5 m` floor!) uniformly along `[prev_pos, projectile.position]` (`t = i / steps` for `i = 0..=steps`), with `min_dim = min(width, length)` for `Box` and `min_dim = min(radius, 2 * radius * sin(min(angle_degrees / 2, 90°)))` for `Cone`.
 
 Combine matching local targets and Ghost targets, filter out `owner_id`, `is_active == false`, and existing `projectile.hit_entities`, sort candidates in **strictly ascending `EntityId` order** (`DET-02`), and process each candidate:
 
@@ -113,10 +113,10 @@ function tick_zone(zone, entities_asc, ghosts_asc, current_tick):
         zone.ticks_until_next_pulse -= 1
         return if zone.remaining_duration_ticks == 0: RemoveZone else: KeepZone
 
-    // Pulse fires on this tick: independent per-pulse geometric overlap over active locals + non-duplicate Ghosts in ascending EntityId order.
+    // Pulse fires on this tick: independent per-pulse geometric overlap over active locals (+ non-duplicate Ghosts iff local_clipped_only == false) in ascending EntityId order.
     victims = merge_sorted_unique_asc(
         [eid for (eid, e) in entities_asc if e.core.is_active and geometry_overlaps(zone.collision, zone.position, e.core.position, e.core.radius)],
-        [gid for (gid, g) in ghosts_asc if g.is_active and gid not in entities_asc and geometry_overlaps(zone.collision, zone.position, g.position, g.radius)],
+        [] if zone.local_clipped_only else [gid for (gid, g) in ghosts_asc if g.is_active and gid not in entities_asc and geometry_overlaps(zone.collision, zone.position, g.position, g.radius)],
     )
 
     for victim_id in victims:   // Already ascending EntityId (DET-02)
@@ -139,7 +139,7 @@ function tick_zone(zone, entities_asc, ghosts_asc, current_tick):
 - **Arming fuse (`fuse_remaining_ticks`):** While `fuse_remaining_ticks > 0`, the zone counts down at 60Hz (`DET-04`) without pulsing; on reaching `0`, its pulse schedule executes immediately.
 - **Cross-boundary zone ownership & handoff (`T3-03` Resolution):**
   - **Attached zones (`attached_entity: Some(entity_id)`):** Enforce **`MAX_ATTACHED_ZONES_PER_HOST = 8`** deterministically at zone creation time (reject the 9th attached zone on a single host entity so live state is always handoff-transferable; unattached world zones still allow up to `16` per callback). Attached `ZoneActor` records transfer **atomically inside `EntitySnapshot.attached_zones`** (`max_len: 8`) whenever the host entity migrates via [`entity-handoff.md`](../../protocols/entity-handoff.md) (or inside `SplitSnapshot.zones` / `MergeSnapshot.zones`). They are never handed off out-of-band.
-  - **Static zones crossing cell seams or split lines:** A static `ZoneActor` is simulated **exclusively by the Arbiter owning `zone.position`** (`NET-02`). Victims residing across an adjacent seam are evaluated against border Ghosts (including Ghosts added automatically along split borders) and applied atomically via `OpaqueRelay` + idempotency ledger deduplication rather than duplicating the `ZoneActor` onto both cells.
+  - **Static zones crossing cell seams or split lines:** When `local_clipped_only == false`, a static `ZoneActor` is simulated **exclusively by the Arbiter owning `zone.position`** (`NET-02`), evaluating border Ghosts via `OpaqueRelay` + idempotency ledger deduplication rather than duplicating the `ZoneActor`. When `local_clipped_only == true` (wide multi-cell zones), each intersecting Arbiter evaluates **only** locally owned entities (skipping Ghosts) and replicates the `ZoneActor` to both child cells on split if its collision bounds still intersect both child `Rect`s.
 
 ---
 

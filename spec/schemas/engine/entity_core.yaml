@@ -8,6 +8,7 @@ types:
     doc: "Game-blind spatial, kinematic (meters, meters/sec, radians), and lifecycle state owned by the engine (ADR-0003)."
     fields:
       - { name: entity_id, type: EntityId }
+      - { name: archetype_id, type: u32, doc: "Game-blind entity archetype ID populated from SpawnEntityDirective.archetype_id (0 if unused); preserved across handoff, split, and merge." }
       - { name: position, type: Vec2F, doc: "World-space position in meters." }
       - { name: velocity, type: Vec2F, doc: "Authoritative velocity in meters/second." }
       - { name: facing, type: q32_32, doc: "Orientation angle in radians in [-pi, pi] (Q32.32)." }
@@ -90,6 +91,7 @@ types:
       - { name: remaining_duration_ticks, type: u32 }
       - { name: impact_sequence, type: u32, doc: "Monotonic per-zone pulse hit counter for deterministic SHA-256 impact_id derivation." }
       - { name: data_epoch, type: u32 }
+      - { name: local_clipped_only, type: bool, default: false, doc: "When true, evaluates ONLY locally owned active entities (skipping Ghosts) and replicates to intersecting child cells on split." }
       - { name: game_payload, type: bytes, max_len: 2048 }
 
   OpaqueRelay:
@@ -111,6 +113,7 @@ types:
       - { name: partition_key, type: string, max_len: 128 }
       - { name: event_type, type: u16 }
       - { name: tick, type: u64 }
+      - { name: ownership_epoch, type: u32, doc: "Monotonic cell ownership fencing token; Meta/Redpanda consumers reject any record with ownership_epoch < current_cell_ownership_epoch." }
       - { name: payload, type: bytes, max_len: 16384 }
 
   GlobalEventRequest:
@@ -183,6 +186,7 @@ types:
       - { name: downstream_notifications, type: "vec<NotificationFrame>", max_len: 256 }
       - { name: global_event_requests, type: "vec<GlobalEventRequest>", max_len: 8 }
       - { name: spawn_entities, type: "vec<SpawnEntityDirective>", max_len: 16 }
+      - { name: despawn_entities, type: "vec<EntityId>", max_len: 64, doc: "Game-blind entity despawn directives applied in strictly ascending EntityId order." }
       - { name: meta_requests, type: "vec<PluginMetaRequest>", max_len: 8 }
 
   NpcTier:

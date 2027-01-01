@@ -50,7 +50,7 @@ Two active Arbiters `A` and `B` are **neighbors** if their closed bounding boxes
 
 Sent over TCP to an Arbiter when it is first allocated from the [Warm Pool](warm-pool.md), promoted after a split/merge, or expanded during crash recovery:
 
-- Carries `topology_epoch: u32`, `start_tick: u64` (authoritative shard tick used to bootstrap a fresh/replacement Arbiter's clock prior to metronome pacing), `bounds: Rect`, and `neighbors: vec<NeighborRegion>` (`max_len: 64`).
+- Carries `topology_epoch: u32`, `ownership_epoch: u32`, `start_tick: u64` (authoritative shard tick used to bootstrap a fresh/replacement Arbiter's clock prior to metronome pacing), `bounds: Rect`, and `neighbors: vec<NeighborRegion>` (`max_len: 64`).
 - Each `NeighborRegion` contains `arbiter_id`, `rtree_depth` (used for the deterministic tie-breaker in §2.1), `bounds`, `udp_endpoint`, `tcp_endpoint`, and the neighbor's latest reported `dilation_factor`.
 - Neighbors MUST be sorted by shortest Chebyshev/Manhattan boundary distance from `bounds` (tie-breaking by ascending `arbiter_id`, `DET-02`); if adjacency ever exceeds `64` micro-cells, retain the nearest `64` neighbors and refuse topology mutations whose active neighbor set would overflow `64` immediate seam neighbors.
 
@@ -80,14 +80,17 @@ Active Arbiters send periodic `ArbiterHeartbeat` records ([`envelopes.yaml`](../
 | `projectile_count` | `u32` | Telemetry and load visibility (not a hard split trigger unless configured). |
 | `dilation_factor` | `q32_32` | Propagated to adjacent `NeighborRegion.dilation_factor` entries and observability gauges. |
 | `tick_duration_us` | `u32` | Observability only; hardware timings MUST NOT drive topology splits. |
+| `ownership_epoch` | `u32` | Monotonic cell ownership fencing token carried onto emitted `HardEventRecord`s. |
+| `sent_monotonic_ms` | `u64` | Arbiter host-monotonic send timestamp echoed in `HeartbeatAck` to renew leases without late-ACK skew. |
 | `data_epoch` | `u32` | Tracks [Data Epoch](data-epoch.md) rollout convergence across the fleet. |
+| `retained_data_epochs` | `vec<u32>` | Active/pinned epochs (`max_len: 4`) so Controller sees retention pressure before rollout admission. |
 | `bounds` | `Rect` | Sanity-checked against the Controller's authoritative R-Tree entry. |
 
-### 4.1 Heartbeat-Lease Self-Fencing & Crash Detection
+### 4.1 Host-Monotonic Heartbeat-Lease Self-Fencing & Crash Detection
 
-Every Arbiter tracks `lease_expires_tick = last_controller_heartbeat_ack_tick + ARBITER_SELF_FENCE_TICKS` (`ARBITER_SELF_FENCE_TICKS = 180`, 3s), renewed strictly by `ControllerCommand::HeartbeatAck`. When `current_tick >= lease_expires_tick`, the isolated Arbiter MUST transition immediately to `SelfFenced` (halt authoritative simulation, stop emitting deltas/hard events/handoffs, reject ingress).
+Before invoking pure `tick()`, the Arbiter host runner reads `host_monotonic_ms: u64` (recorded in the replay log per `DET-03`/`NO-IO-01`). `HeartbeatAck { acked_sent_monotonic_ms, ownership_epoch, controller_tick }` renews strictly from send time: `lease_expires_monotonic_ms = acked_sent_monotonic_ms + ARBITER_LEASE_DURATION_MS` (`ARBITER_LEASE_DURATION_MS = 10000`, 10s). When `host_monotonic_ms >= lease_expires_monotonic_ms` (before Step 1 of `tick()`), the isolated Arbiter transitions immediately to `SelfFenced` (halt authoritative simulation, stop emitting deltas/hard events/handoffs, reject ingress). On reconnect, it sends `ArbiterControlMessage::RequestReadmission`; Controller replies `ControllerCommand::ReadmitArbiter` (incremented `ownership_epoch`) or `DrainAndShutdown`.
 
-The Controller MUST NOT declare the Arbiter dead or reassign its cell until **`>= CONTROLLER_REASSIGN_LEASE_TICKS` (`240` ticks / 4s, strictly greater than `ARBITER_SELF_FENCE_TICKS` with a 60-tick safety margin)** have elapsed since the last acknowledged heartbeat lease. Once elapsed, it executes the v1 total-loss recovery sequence from [`ADR-0005`](../../decisions/0005-v1-arbiter-crash-model.md) and [`../../protocols/arbiter-crash.md`](../../protocols/arbiter-crash.md), reassigns the vacated `Rect` to surviving neighbor(s) or a [Warm Pool](warm-pool.md) replacement, broadcasts `AssignJurisdiction` / `UpdateNeighbors`, and publishes `ArbiterCrashedEvent` to `controller.mesh.events` ([`ADR-0002`](../../decisions/0002-event-bus-redpanda.md)).
+The Controller MUST NOT declare the Arbiter dead or reassign its cell until **`>= CONTROLLER_REASSIGN_LEASE_MS` (`12000` ms / 12s, strictly greater than `ARBITER_LEASE_DURATION_MS` with a 2000 ms safety margin)** have elapsed since the last heartbeat, and a new Raft leader MUST honor **`CONTROLLER_NEW_LEADER_GRACE_MS = 12000`** before expiring leases it never observed. Once elapsed, it executes the v1 total-loss recovery sequence from [`ADR-0005`](../../decisions/0005-v1-arbiter-crash-model.md) and [`../../protocols/arbiter-crash.md`](../../protocols/arbiter-crash.md), reassigns the vacated `Rect` with an incremented `ownership_epoch`, broadcasts `AssignJurisdiction` / `UpdateNeighbors`, and publishes `ArbiterCrashedEvent` to `controller.mesh.events` ([`ADR-0002`](../../decisions/0002-event-bus-redpanda.md)).
 
 ---
 
@@ -107,6 +110,6 @@ If the R-Tree query matches zero Arbiters due to an out-of-world coordinate, the
 If the Controller cluster loses quorum or becomes temporarily unreachable:
 
 1. Active Arbiters **freeze** their current `bounds` and `neighbors`; no splits, merges, or crash reassignments occur.
-2. If unreachability reaches `ARBITER_SELF_FENCE_TICKS = 180` (`3s`) without a `ControllerCommand::HeartbeatAck`, the isolated Arbiter MUST enter `SelfFenced` (halting authoritative simulation, deltas, hard events, and handoffs, and rejecting ingress) until re-admitted or terminated — eliminating split-brain replacement.
+2. Because `ARBITER_LEASE_DURATION_MS = 10000` (`10s`) exceeds the 2–5s Raft election window, normal elections complete with zero fenced Arbiters. Only if unreachability hits `10000` ms without a `ControllerCommand::HeartbeatAck` does the isolated Arbiter enter `SelfFenced` until re-admitted (`RequestReadmission` -> `ReadmitArbiter`) or terminated (`DrainAndShutdown`).
 3. New `GlobalEventRequest` escalations fail closed with `ActionFailed` until connectivity returns.
 4. Control-plane SLA target: Recovery Time Objective (RTO) **< 10 seconds** (standard leader elections complete in 2–5 seconds).

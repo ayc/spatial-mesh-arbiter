@@ -148,7 +148,7 @@ When `resolve_game_action` evaluates `"0x0100"`:
 
 ## 6. Conformance Scenario Mapping
 
-Using the Mini-Mesh sandbox profile (`max_entities_per_arbiter = 10`, `min_cell_size_meters = 20.0`, `keyframe_interval_ticks = 10`), `boids-benchmark` exercises the following engine scenarios:
+Using the Mini-Mesh sandbox profile (`split_entity_threshold = 10`, `min_cell_size = 20.0`, `keyframe_interval_ticks = 10`), `boids-benchmark` exercises the following engine scenarios:
 
 | Scenario | Name | How `boids-benchmark` Drives It |
 | :--- | :--- | :--- |

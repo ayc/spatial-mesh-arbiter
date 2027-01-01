@@ -18,6 +18,8 @@ The Meta Platform's Session Manager maintains the canonical active-session regis
 | `entity_id` | `EntityId` | Authoritative 64-bit generational simulation ID (`[0 \| 31-bit index \| 32-bit generation]`). |
 | `edge_node_id` | `u32` | Hosting Edge Node (`EdgeNodeRegistration`) or AI Node (`AiNodeRegistration`). |
 | `arbiter_id` | `u32` | Current authoritative Spatial Arbiter owning `entity_id`. |
+| `topology_epoch` | `u32` | R-Tree topology epoch tie-breaker persisted durably alongside `handoff_seq`. |
+| `handoff_seq` | `u64` | Monotonic per-entity ownership transfer counter incremented on every handoff, split promotion, merge promotion, or instance spawn. |
 | `data_epoch` | `u32` | Immutable asset/balance dictionary version active for the session. |
 
 ### 1.1 Single-Allocator Persistent `EntityId` Rule
@@ -35,7 +37,7 @@ Meta Platform is the **sole allocator** of persistent player and NPC `EntityId` 
 1. **Single Concurrent Session:** `max_sessions_per_account = 1`. A concurrent login attempt for an `account_id` with a live non-orphaned `SessionMapping` MUST either reject with `AuthStatus::SessionConflict` or execute explicit prior-session teardown per deployment policy.
 2. **Login Rate Limit:** Authentication attempts are capped at **`10` requests per minute** per account/source (`AuthStatus::RateLimited` on excess).
 3. **Token Lifetimes & Auth Verification (`T2-04` Resolution):** Access tokens are Ed25519-signed short-lived **opaque UTF-8 compact JWS (RFC 7515) bytes** with **`3600` seconds** (`1 hour`) TTL; Edge verifies signatures locally via cached JWKS public keys and checks `session:revoked:{jti}` in Redis. Single-use rotating opaque UTF-8 refresh tokens (`604800` seconds / `7 days` per-token TTL, **`30` days** max chain lifetime) are returned in `AuthResult.{new_access_token, new_refresh_token, expires_in_secs}` and `SHA-256`-hashed in Postgres/Redis; replaying a consumed refresh token immediately revokes the family (`edge-node/wire-protocol.md` §6).
-4. **Arbiter & Controller Session-Owner Updates (`(topology_epoch, handoff_seq)` Fence):** Meta consumes `ArbiterControlMessage::UpdateSessionOwner { entity_id, session_id, new_arbiter_id, topology_epoch, handoff_seq }` from Arbiters on handoff/split/merge promotions **and** over the Controller-to-Meta TCP/Event Bus link (`ADR-0006` §2.1) when Controller commits split/merge/crash recovery, so `SessionMapping.arbiter_id` stays current even if an Arbiter dies immediately post-promotion. Meta MUST ignore stale owner updates whose `(topology_epoch, handoff_seq)` is lexicographically `<` the currently stored pair.
+4. **Arbiter & Controller Session-Owner Updates (Per-Entity `handoff_seq`-First Fence):** Meta consumes `ArbiterControlMessage::UpdateSessionOwner { entity_id, session_id, new_arbiter_id, topology_epoch, handoff_seq }` from Arbiters on handoff/split/merge promotions **and** over the Controller-to-Meta TCP/Event Bus link (`ADR-0006` §2.1) when Controller commits split/merge/crash recovery, so `SessionMapping.arbiter_id` stays current even if an Arbiter dies immediately post-promotion. Meta fences strictly by **`(handoff_seq, topology_epoch, new_arbiter_id)`** (`handoff_seq` FIRST, breaking ties by higher `topology_epoch` then higher `arbiter_id`) so crossing from a higher-epoch cell into a lower-epoch cell advances `handoff_seq` and never looks stale!
 
 ---
 

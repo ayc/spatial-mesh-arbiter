@@ -24,7 +24,7 @@ Every implementation MUST satisfy every invariant listed here. Task cards refere
 
 ## 4. Network & Authority (`NET`)
 
-- **`NET-01` (Single Terminal Owner):** Every non-movement `event_id` receives exactly one terminal outcome (`DownstreamPayload::ActionAck` or `DownstreamPayload::ActionFailed`), emitted exclusively by the Arbiter owning the proposing `entity_id`.
+- **`NET-01` (Single Terminal Owner):** Every non-movement `event_id` receives exactly one terminal outcome (`DownstreamPayload::ActionAck` or `DownstreamPayload::ActionFailed`), emitted exclusively by the Arbiter owning the proposing `entity_id`. Rejecting buffered pre-promotion proposals with `RejectReason::TopologyChanged` during `AbortSplit`/`AbortMerge` or shadow expiry is a retryable routing-fence redirect, NOT a terminal gameplay mutation failure.
 - **`NET-02` (Single Simulator / Fail-Closed Handoffs):** During boundary handoffs (`Prepare -> Ack -> Commit`), the sender remains the sole simulator until `commit_tick` after `Ack`. Uncommitted shadows never simulate and are garbage-collected on expiry or `AbortPendingHandoffs`.
 - **`NET-03` (Authenticated Intra-Mesh RUDP):** Every intra-mesh RUDP packet MUST verify `MeshAuthHeader` (auth epoch, per-sender monotonic nonce, constant-time HMAC-SHA256) prior to queue ingress.
 - **`NET-04` (Canonical Wire Framing):** All cross-process binary payloads MUST conform to [`ADR-0004`](decisions/0004-canonical-binary-wire-encoding.md) and [`ADR-0006`](decisions/0006-transport-and-spec-versioning.md). Malformed frames, out-of-order map keys, or invalid boolean/option tags MUST be rejected deterministically.

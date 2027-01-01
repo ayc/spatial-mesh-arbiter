@@ -27,8 +27,8 @@ The Proxy Actor acts strictly as a **dual-routing gateway**: `Action` intents ro
 
 Each Proxy Actor maintains a local spatial routing cache derived from Controller R-Tree state:
 
-1. **Cached Topology State:** Current `topology_epoch`, owning `arbiter_id` + `udp_endpoint`, local cell `bounds: Rect`, local `dilation_factor: q32_32`, and adjacent `NeighborRegion` entries (`arbiter_id`, `bounds`, `udp_endpoint`, `tcp_endpoint`, `dilation_factor`).
-2. **Pull-on-Advance Discovery & `(topology_epoch, handoff_seq)` Fence:** Edge Nodes do not receive global fan-out broadcasts from the Mesh Controller on every split/merge. Whenever downstream Arbiter telemetry or a `TopologyUpdate` / handoff redirect arrives, the Proxy Actor MUST compare `(update.topology_epoch, update.handoff_seq)` lexicographically against its stored `(topology_epoch, handoff_seq)` and **ignore stale updates strictly `<` the stored pair**; newer updates atomically refresh the cache (and pull any missing neighbor `Rect` deltas from the Arbiter if needed).
+1. **Cached Topology State:** Current `topology_epoch`, `handoff_seq`, owning `arbiter_id` + `udp_endpoint`, local cell `bounds: Rect`, local `dilation_factor: q32_32`, and adjacent `NeighborRegion` entries (`arbiter_id`, `bounds`, `udp_endpoint`, `tcp_endpoint`, `dilation_factor`).
+2. **Pull-on-Advance Discovery & Per-Entity `handoff_seq`-First Fence:** Edge Nodes do not receive global fan-out broadcasts from the Mesh Controller on every split/merge. For per-entity `TopologyUpdate` (`target_entity_id: Some(id)`), the Proxy Actor fences strictly by **monotonic `handoff_seq` FIRST**, breaking equal-`handoff_seq` ties by higher `topology_epoch`, then higher `source_arbiter_id` (so crossing from an epoch-7 cell into an epoch-6 cell advances `handoff_seq` and never looks stale!). For cell-wide updates (`target_entity_id: None`, `handoff_seq = 0`), it applies only to Proxy Actors currently attached to `source_arbiter_id` and fences by `topology_epoch`.
 3. **Single-Owner Upstream Rule:** For any tick, the Proxy Actor sends `ActionProposal` packets to **one** owning Arbiter only. If a proposal arrives at an Arbiter with a stale `topology_epoch`, that Arbiter forwards it to the current owner during the drain window (`../../protocols/split.md`, `../../protocols/merge.md`).
 
 ---
@@ -51,11 +51,11 @@ For every `ClientEnvelope` on `ClientLane::Action` with `intent_id >= EngineInte
 
 ### 3.3 Authenticated Intra-Mesh RUDP
 
-All `ActionProposal` packets sent from Edge to Arbiter MUST be framed per `ADR-0004` and prefixed with the canonical 63-byte `MeshAuthHeader` (`ADR-0006` §2.2):
+All `ActionProposal` packets sent from Edge to Arbiter MUST be framed per `ADR-0004` and prefixed with the canonical 67-byte `MeshAuthHeader` (`ADR-0006` §2.2):
 
 - `RudpChannel::Unreliable` (`0`) for `EngineAction::Movement` (no retransmission; latest-wins coalescing).
 - `RudpChannel::ReliableUnordered` (`1`) for `EngineAction::GameIntent` and `EngineAction::InitiateLogout` (retransmitted until `ack_seq`/`ack_bits` or terminal downstream outcome).
-- `hmac_tag` covers `header[0..31] || payload_bytes` using the active `auth_epoch` key.
+- `hmac_tag` covers `header[0..35] || payload_bytes` using the active `auth_epoch` key.
 
 ### 3.4 Pending Discrete Proposal Timeout
 
@@ -75,7 +75,7 @@ The Proxy Actor consumes `DownstreamPayload` variants from its owning Arbiter an
 | `ActionFailed` | Route by `observer_entity_id`, clear pending `event_id` entry; roll back optimistic client prediction and map `reason_code` to `RejectReason`. | `Reject(EdgeReject)` |
 | `GameNotification` | Forward opaque `NotificationFrame.payload` targeting `entity_id` without inspection (`BOUND-01`). | `MetaResponse` / game notification frame |
 | `DilationTelemetry` | Update cached `dilation_factor` and `entity_count`; forward inside `WorldSnapshot.dilation_factor`. | `WorldSnapshot.dilation_factor` |
-| `TopologyUpdate` | Ignore if `(topology_epoch, handoff_seq)` is lexicographically `<` stored pair. If `target_entity_id == Some(id)`, update/redirect only that entity's Proxy Actor; if `None`, apply cell-wide to all Proxy Actors routed to the sending Arbiter. | Cache update / upstream redirect |
+| `TopologyUpdate` | If `target_entity_id == Some(id)`, fence strictly by `(handoff_seq, topology_epoch, source_arbiter_id)` (`handoff_seq` first!) and redirect only that entity's Proxy Actor; if `None` (`handoff_seq = 0`), scope to Proxy Actors attached to `source_arbiter_id` and fence by `topology_epoch`. | Cache update / upstream redirect |
 | `P2pPeerList` | Route by `observer_entity_id` to update that Proxy Actor's bounded P2P visual hint peer table (`p2p-visual-layer.md`). | Internal P2P peer table |
 
 ### 4.1 Snapshot Ordering & Bounds (`DET-02`, `MEM-01`)

@@ -285,8 +285,14 @@ def test_collision_los_and_separation_mutants() -> None:
         ) == sb["expected"]
     for sp in col["projectile_speed_cap_cases"]:
         assert oracle.validate_projectile_speed(sp["speed_per_tick"], sp["min_dim"]) == sp["expected_valid"]
-    # Mutant: ignoring speed cap would accept speed_per_tick = 33 for min_dim = 2!
+    # Mutant: ignoring speed cap would accept speed_per_tick = 17 for Box min_dim = 2 (cap is 8 * min_dim = 16)!
     assert col["projectile_speed_cap_cases"][1]["expected_valid"] is False
+    # Astra reproduced swept cases: narrow 10-deg cone (r=2m, 4m sweep) & thin 0.125m box (0.5m sweep) MUST hit!
+    assert col["swept_cone_point_cases"][-1]["expected"] is True
+    assert col["swept_box_point_cases"][-1]["expected"] is True
+    # Old 0.5m floor mutant misses 0.125m box at x=0.25m when only 1 substep runs (steps = ceil(0.5/0.5) = 1 -> t=0,1!)
+    assert oracle.rotated_box_overlaps_point(0, 0, oracle.fx_parse_decimal("0.125"), oracle.fx_from_i32(1), 0, oracle.fx_parse_decimal("0.25"), 0) is False
+    assert oracle.rotated_box_overlaps_point(oracle.fx_parse_decimal("0.5"), 0, oracle.fx_parse_decimal("0.125"), oracle.fx_from_i32(1), 0, oracle.fx_parse_decimal("0.25"), 0) is False
     for pt in col["projectile_tick_cases"]:
         assert oracle.simulate_projectile_tick(**pt["input"]) == pt["expected"], pt["name"]
     pt_by_name = {p["name"]: p for p in col["projectile_tick_cases"]}
@@ -372,7 +378,7 @@ def test_ledger_future_skew_and_merge_mutants() -> None:
     # EventDedupeRing multi-tick replay (100 -> 101 -> 105 -> 3699 -> 3700) & QueueFull fail-closed
     ed_rep = data["event_dedupe_ring_replay"]
     ring = oracle.EventDedupeRing(capacity=ed_rep["capacity"], ttl_ticks=ed_rep["ttl_ticks"])
-    assert [ring.try_record(s["current_tick"], s["event_id"]) for s in ed_rep["steps"]] == [
+    assert [ring.try_record(s["current_tick"], s["issued_tick"], s["event_id"], s["entity_id"]) for s in ed_rep["steps"]] == [
         s["expected"] for s in ed_rep["steps"]
     ]
     # Mutant: current_tick-keyed ring bucket misses duplicate replayed at tick 101!
@@ -382,9 +388,38 @@ def test_ledger_future_skew_and_merge_mutants() -> None:
     assert (101, ev0) not in tick_keyed_seen, "tick-keyed mutant misses cross-tick replay"
     ed_cap = data["event_dedupe_ring_capacity_and_ttl"]
     small_ring = oracle.EventDedupeRing(capacity=ed_cap["capacity"], ttl_ticks=ed_cap["ttl_ticks"])
-    assert [small_ring.try_record(s["current_tick"], s["event_id"]) for s in ed_cap["steps"]] == [
+    assert [small_ring.try_record(s["current_tick"], s["issued_tick"], s["event_id"], s["entity_id"]) for s in ed_cap["steps"]] == [
         s["expected"] for s in ed_cap["steps"]
     ]
+
+    # Transferable EventDedupeRing across handoff + issued_tick replay horizon
+    ed_xf = data["event_dedupe_ring_handoff_transfer"]
+    xf_ring = oracle.EventDedupeRing(capacity=16, ttl_ticks=3600)
+    assert xf_ring.import_entries(ed_xf["exported_entries"], current_tick=ed_xf["import_at_tick"]) == ed_xf["expected_import_report"]
+    ev_xf = ed_xf["exported_entries"][0]["event_id"]
+    assert xf_ring.try_record(125, 100, ev_xf, 55) == ed_xf["post_handoff_replay_at_125"] == "Duplicate"
+    assert xf_ring.try_record(3700, 100, ev_xf, 55) == ed_xf["post_ttl_replay_at_3700"] == "Expired"
+
+    # outcome_code: u16 separation (engine RateLimited=3 -> 4 vs ARPG Conflict=3 -> 259!)
+    oc = data["outcome_code_u16_separation"]
+    assert oc["engine_rate_limited_outcome_code"] == 4
+    assert oc["game_conflict_outcome_code"] == 259
+    assert oc["lookup_engine_reject"] != oc["lookup_game_reject"]
+
+    # >15-tick future-skew handoff admission guard (ClockSkewExceeded, zero mutation!)
+    sk = data["handoff_future_skew_rejection"]
+    assert sk["expected_report"]["status"] == "ClockSkewExceeded"
+    sk_l = oracle.IdempotencyLedger(horizon=60, bucket_capacity=4)
+    sk_res = sk_l.import_entity_snapshot_keys(
+        current_tick=sk["current_tick"],
+        entity_id=99,
+        keys=[
+            ("12345678-0000-4000-8000-000000000010", 99, 100, 0),
+            ("12345678-0000-4000-8000-000000000011", 99, sk["rejected_impact_tick"], 0),
+        ],
+    )
+    assert sk_res["status"] == "ClockSkewExceeded"
+    assert sk_l.lookup_cached_outcome(100, 100, "12345678-0000-4000-8000-000000000010", 99) is None
 
     # Deterministic UUIDv5 ID derivation proof (including engine-initiated callback IDs!)
     did = data["deterministic_id_derivation"]
@@ -555,22 +590,36 @@ def test_wire_codec_and_frame_integrity() -> None:
     assert ws_proof["count_513_entities_proof"] == [512, 1]
     assert ws_proof["count_257_despawns_proof"] == [256, 1]
 
-    # Verify pilot_frames.json RUDP ACK-only (seq=0, channel=1, empty) + bounded sliding window rejections!
+    # Verify pilot_frames.json RUDP ACK-only (seq=0, channel=1, empty) + 67B dest_id + channel enforcement + bounded sliding window rejections!
     pf = json.loads((VECTORS_DIR / "wire_frames" / "pilot_frames.json").read_text(encoding="utf-8"))
     key = bytes.fromhex(pf["authenticated_rudp_ghost_update"]["hmac_key_hex"])
     valid_msg_types = set(codec.consts["WireMessageType"].values())
     rcv_win = oracle.RudpReceiveWindow()
-    oracle.verify_rudp_datagram({2: key, 3: key}, bytes.fromhex(pf["authenticated_rudp_ghost_update"]["full_datagram_hex"]), valid_msg_types, rcv_win)
-    ack_hdr, ack_mt, ack_pl = oracle.verify_rudp_datagram({2: key, 3: key}, bytes.fromhex(pf["authenticated_rudp_ack_only"]["full_datagram_hex"]), valid_msg_types, rcv_win)
-    assert ack_mt == 0 and ack_pl == b"" and ack_hdr["seq"] == 0 and ack_hdr["channel"] == 1
+    oracle.verify_rudp_datagram({2: key, 3: key}, bytes.fromhex(pf["authenticated_rudp_ghost_update"]["full_datagram_hex"]), valid_msg_types, rcv_win, local_node_id=22)
+    ack_hdr, ack_mt, ack_pl = oracle.verify_rudp_datagram({2: key, 3: key}, bytes.fromhex(pf["authenticated_rudp_ack_only"]["full_datagram_hex"]), valid_msg_types, rcv_win, local_node_id=22)
+    assert ack_mt == 0 and ack_pl == b"" and ack_hdr["seq"] == 0 and ack_hdr["channel"] == 1 and ack_hdr["dest_id"] == 22
     mal_rudp_names = {m["name"] for m in pf["malformed_rudp_datagrams"]}
-    assert {"rudp_ack_only_wrong_channel", "rudp_ack_only_nonzero_seq", "rudp_ack_only_nonempty_payload"} <= mal_rudp_names
+    assert {
+        "rudp_wrong_destination_replay",
+        "rudp_edge_control_on_unreliable_channel",
+        "rudp_non_ack_only_seq_zero",
+        "rudp_ack_only_wrong_channel",
+        "rudp_ack_only_nonzero_seq",
+        "rudp_ack_only_nonempty_payload",
+    } <= mal_rudp_names
     for rmc in pf["malformed_rudp_datagrams"]:
         try:
-            oracle.verify_rudp_datagram({2: key, 3: key}, bytes.fromhex(rmc["hex"]), valid_msg_types, rcv_win)
+            oracle.verify_rudp_datagram({2: key, 3: key}, bytes.fromhex(rmc["hex"]), valid_msg_types, rcv_win, local_node_id=22)
             raise AssertionError(f"failed to reject {rmc['name']}")
         except oracle.WireDecodeError as exc:
             assert exc.code == rmc["expected_error"], (rmc["name"], exc.code)
+    # Non-ACK_ONLY seq==0 rejected unconditionally even with rcv_window=None!
+    seq0_case = next(m for m in pf["malformed_rudp_datagrams"] if m["name"] == "rudp_non_ack_only_seq_zero")
+    try:
+        oracle.verify_rudp_datagram({2: key, 3: key}, bytes.fromhex(seq0_case["hex"]), valid_msg_types, None, local_node_id=22)
+        raise AssertionError("failed to reject seq=0 without rcv_window")
+    except oracle.WireDecodeError as exc:
+        assert exc.code == "MalformedFrame", exc.code
 
     # Verify arpg_frames.json covers game_schema_version=3, 4/4 ArpgMetaCommand, 9/9 ArpgHardEvent, new seam records & v2 rejection
     af = json.loads((VECTORS_DIR / "wire_frames" / "arpg_frames.json").read_text(encoding="utf-8"))
@@ -638,6 +687,10 @@ def test_handoff_and_split_merge_mutants() -> None:
     assert by_name["commit_lost_receiver_dead_discarded"]["expected"]["session_reconnect_required"] is True
     assert by_name["commit_lost_receiver_alive_recovers_before_expiry"]["expected"]["final_owner"] == "Receiver"
     assert by_name["commit_lost_receiver_alive_recovers_after_expiry"]["expected"]["final_owner"] == "Sender"
+    assert by_name["commit_link_severed_controller_probe_committed"]["expected"]["peer_status"] == "Committed"
+    assert by_name["commit_link_severed_controller_probe_committed"]["expected"]["final_owner"] == "Receiver"
+    assert by_name["commit_link_severed_controller_probe_not_committed"]["expected"]["peer_status"] == "NotCommitted"
+    assert by_name["commit_link_severed_controller_probe_not_committed"]["expected"]["final_owner"] == "Sender"
     for c in ph["cases"]:
         actual = oracle.simulate_handoff_lease(
             c["source_tick"],
@@ -647,6 +700,7 @@ def test_handoff_and_split_merge_mutants() -> None:
             c["receiver_knows_handoff"],
             c["receiver_alive"],
             c["retry_recovery_tick"],
+            c["peer_committed"],
         )
         assert actual == c["expected"], c["name"]
 
@@ -660,14 +714,28 @@ def test_handoff_and_split_merge_mutants() -> None:
     assert sm_case["expected"]["child_simulated_early"] is False
     assert sm_case["expected"]["dual_ownership_ticks"] == 0
     assert sm_case["expected"]["control_reply_to_both"] == "FinalizeSplit"
-    # Mutant: missing seq_in_tick=0 stalls last_applied_tick at 101 even when seq_in_tick=1 arrives!
-    gap_res = oracle.SplitMergeSimulator.run_split(
-        snapshot_tick=100, cutover_tick=103, topology_epoch=5,
-        wal_parts_initial=[{"tick": 101, "seq_in_tick": 0, "is_tick_final": True}],
-        delayed_final_wal_parts=[{"tick": 102, "seq_in_tick": 1, "is_tick_final": True}],
-        wal_delay_ticks=5, controller_decision_delay_ticks=5, controller_decision="commit", buffered_proposal_count=1,
-    )
-    assert gap_res["last_applied_after_final_part"] == 101 and gap_res["split_promoted_emitted_tick"] is None
+    assert sm_case["expected"]["source_frozen_received_at_controller"] is True
+
+    # Mutant: missing SourceFrozen blocks commit even when is_tick_final arrives (Astra P0-2)!
+    msf_case = psm["split_missing_source_frozen_aborts"]
+    assert oracle.SplitMergeSimulator.run_split(**msf_case["input"]) == msf_case["expected"]
+    assert msf_case["expected"]["raft_outcome"] == "Aborted"
+    assert msf_case["expected"]["compensating_epoch"] == 9
+    # Disabling the guard wrongly commits without SourceFrozen proof!
+    unsafe_split = oracle.SplitMergeSimulator.run_split(**dict(msf_case["input"], require_source_frozen=False))
+    assert unsafe_split["raft_outcome"] == "Committed", "mutant require_source_frozen=False should violate barrier"
+
+    # Explicit abort with non-+1 compensating_epoch from monotonic next_topology_epoch
+    ea_case = psm["split_explicit_abort_compensating_epoch"]
+    assert oracle.SplitMergeSimulator.run_split(**ea_case["input"]) == ea_case["expected"]
+    assert ea_case["expected"]["raft_outcome"] == "Aborted" and ea_case["expected"]["compensating_epoch"] == 8
+
+    # Missing WAL seq_in_tick=0 + delay 650 terminates cleanly as Aborted (raft_outcome is NEVER None!)
+    mw_case = psm["split_missing_wal_seq0_delay_650_aborts"]
+    assert oracle.SplitMergeSimulator.run_split(**mw_case["input"]) == mw_case["expected"]
+    assert mw_case["expected"]["last_applied_after_final_part"] == 101
+    assert mw_case["expected"]["split_promoted_emitted_tick"] is None
+    assert mw_case["expected"]["raft_outcome"] == "Aborted"
 
     st_case = psm["split_timeout_compensating_abort"]
     assert oracle.SplitMergeSimulator.run_split(**st_case["input"]) == st_case["expected"]
@@ -692,16 +760,54 @@ def test_handoff_and_split_merge_mutants() -> None:
     assert ml_case["expected"]["merge_ready_emitted"] is True
     assert ml_case["expected"]["reconciled_handoffs"] == {"42": 5}
     assert ml_case["expected"]["ghost_simultaneous_with_authoritative"] is False
+    assert ml_case["expected"]["absorbing_own_entities_simulated_ticks"] > 0
 
-    lf_case = psm["arbiter_heartbeat_lease_self_fence"]
-    assert oracle.SplitMergeSimulator.run_heartbeat_lease_fence(**lf_case["input"]) == lf_case["expected"]
-    assert lf_case["expected"]["safety_margin_ticks"] == 60
-    assert lf_case["expected"]["dual_active_ticks"] == 0
-    # Mutant: self_fence_ticks >= reassign_lease_ticks creates split-brain dual_active_ticks > 0!
-    split_brain = oracle.SplitMergeSimulator.run_heartbeat_lease_fence(
-        last_ack_tick=1000, self_fence_ticks=250, reassign_lease_ticks=240
+    # Mutant: mismatched committed_handoff_seqs[eid] != winner_seq MUST abort as true collision!
+    mismatch_merge = oracle.SplitMergeSimulator.run_merge(**dict(ml_in, committed_handoff_seqs={42: 4}))
+    assert mismatch_merge["true_collision_entity_ids"] == [42] and mismatch_merge["raft_outcome"] == "Aborted"
+
+    # Mutant: duplicate non-clipped static zone_id MUST fail single_owner_zone_pulse (never hardcoded True)!
+    dup_zone_merge = oracle.SplitMergeSimulator.run_merge(**dict(
+        ml_in,
+        static_zones=[
+            {"zone_id": (1 << 63) | (2 << 32) | 2, "attached_entity": None, "local_clipped_only": False},
+            {"zone_id": (1 << 63) | (2 << 32) | 2, "attached_entity": None, "local_clipped_only": False},
+        ],
+    ))
+    assert dup_zone_merge["single_owner_zone_pulse"] is False
+
+    mt_case = psm["merge_missing_wal_timeout_and_buffer_overflow"]
+    mt_in = dict(mt_case["input"], committed_handoff_seqs={int(k): v for k, v in mt_case["input"]["committed_handoff_seqs"].items()})
+    assert oracle.SplitMergeSimulator.run_merge(**mt_in) == mt_case["expected"]
+    assert mt_case["expected"]["raft_outcome"] == "Aborted"
+    assert mt_case["expected"]["buffered_rejected_queue_full"] == 2
+    assert mt_case["expected"]["compensating_epoch"] == 11
+
+    # Two-clock host-monotonic lease proofs & mutants!
+    le_case = psm["arbiter_lease_survives_5s_raft_election"]
+    assert oracle.SplitMergeSimulator.run_heartbeat_lease_fence(**le_case["input"]) == le_case["expected"]
+    assert le_case["expected"]["fenced_steps"] == 0 and le_case["expected"]["dual_active_ticks"] == 0
+
+    lp_case = psm["arbiter_heartbeat_lease_self_fence_under_pause_overload_late_ack"]
+    assert oracle.SplitMergeSimulator.run_heartbeat_lease_fence(**lp_case["input"]) == lp_case["expected"]
+    assert lp_case["expected"]["safety_margin_ms"] == 2000
+    assert lp_case["expected"]["dual_active_ticks"] == 0
+
+    # Mutant 1: legacy tick-based fencing (use_host_monotonic_clock=False) ACTUALLY yields dual_active_ticks > 0!
+    tick_fence_mutant = oracle.SplitMergeSimulator.run_heartbeat_lease_fence(**dict(lp_case["input"], use_host_monotonic_clock=False))
+    assert tick_fence_mutant["dual_active_ticks"] > 0, tick_fence_mutant
+
+    # Mutant 2: renewing from receipt time instead of send time ACTUALLY yields dual_active_ticks > 0!
+    receipt_renew_mutant = oracle.SplitMergeSimulator.run_heartbeat_lease_fence(
+        controller_clock_ms=0,
+        arbiter_clock_ms=0,
+        ack_delivery_delay_ms=2500,
+        lease_duration_ms=10000,
+        reassign_lease_ms=12000,
+        use_host_monotonic_clock=True,
+        renew_from_receipt_time=True,
     )
-    assert split_brain["dual_active_ticks"] > 0
+    assert receipt_renew_mutant["dual_active_ticks"] > 0, receipt_renew_mutant
 
 
 def test_rudp_window_mutants() -> None:
@@ -719,7 +825,7 @@ def test_rudp_window_mutants() -> None:
         "Accepted", "ReplaySeq", "MalformedFrame", "ReplaySeq", "Accepted"
     ]
     assert [x["expected"] for x in rw["reliable_sliding_receive_window"]] == [
-        "Accepted", "Accepted", "ReplaySeq", "Accepted", "ReplaySeq"
+        "Accepted", "Accepted", "ReplaySeq", "Accepted", "Accepted", "ReplaySeq", "ReplaySeq", "Accepted", "ReplaySeq"
     ]
     assert rw["exponential_rto_schedule_ticks"] == [3, 6, 12, 24, 30, 30]
 
@@ -953,23 +1059,34 @@ def test_spec_check_catches_injected_violations() -> None:
     spec_check.validate_split_fence_and_snapshot_caps(snap_idx, snap_errs)
     assert any("SplitSnapshot.ledger_buckets.max_len" in e for e in snap_errs), snap_errs
 
-    # FN-2: split.md cutover_tick - 2 fence drift rejected
+    # FN-2: generic cutover_tick - k fence drift rejected in BOTH split.md (-3) and merge.md (-2)
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
         sp_dir = root / "spec" / "protocols"
         sp_dir.mkdir(parents=True)
-        (sp_dir / "split.md").write_text("fence on `cutover_tick - 2`\n", encoding="utf-8")
+        (sp_dir / "split.md").write_text("fence on `cutover_tick - 3`\n", encoding="utf-8")
+        (sp_dir / "merge.md").write_text("fence on `cutover_tick - 2`\n", encoding="utf-8")
         sf_errs: list[str] = []
         spec_check.validate_split_fence_and_snapshot_caps(idx, sf_errs, root=root)
-        assert any("cutover_tick - 2" in e for e in sf_errs), sf_errs
+        assert any("split.md" in e and "cutover_tick - 3" in e for e in sf_errs), sf_errs
+        assert any("merge.md" in e and "cutover_tick - 2" in e for e in sf_errs), sf_errs
 
-    # FN-3: strict SemVer regex on spec/VERSION
+    # FN-3: strict SemVer, u16 wire_protocol_version, and required u16 game_schema_versions on spec/VERSION
     ver_errs: list[str] = []
     spec_check.validate_version_manifest(
-        {"spec_version": "v0.1-bad", "wire_protocol_version": 5, "schema_grammar_version": 1},
+        {"spec_version": "v0.1-bad", "wire_protocol_version": 65536, "schema_grammar_version": 1},
         ver_errs,
     )
     assert any("not valid SemVer" in e for e in ver_errs), ver_errs
+    assert any("wire_protocol_version" in e and "65535" in e for e in ver_errs), ver_errs
+    assert any("game_schema_versions must be a non-empty mapping" in e for e in ver_errs), ver_errs
+
+    gver_errs: list[str] = []
+    spec_check.validate_version_manifest(
+        {"spec_version": "0.1.0-alpha.6", "wire_protocol_version": 6, "schema_grammar_version": 1, "game_schema_versions": {"arpg": 65536}},
+        gver_errs,
+    )
+    assert any("game_schema_versions.arpg" in e and "65535" in e for e in gver_errs), gver_errs
 
     # FN-4: missing scenarios_a_to_t.json fails + timeout_ms < 1000 fails
     miss_errs: list[str] = []
@@ -984,18 +1101,31 @@ def test_spec_check_catches_injected_violations() -> None:
     )
     assert any(">= 1000" in e for e in low_to_errs), low_to_errs
 
-    # FN-5: RudpLimits / LeaseAndCutoverLimits drift (RUDP window, self-fence >= reassign lease, KiDi table mismatch)
+    # FN-5: RudpLimits / LeaseAndCutoverLimits drift (RUDP window, lease >= reassign lease, prose drift)
     pl_idx = _fn_copy.deepcopy(idx)
     for entry in pl_idx.types["RudpLimits"]["values"]:
         if entry["name"] == "RUDP_RELIABLE_WINDOW":
             entry["value"] = 16
     for entry in pl_idx.types["LeaseAndCutoverLimits"]["values"]:
-        if entry["name"] == "ARBITER_SELF_FENCE_TICKS":
-            entry["value"] = 240
+        if entry["name"] == "ARBITER_LEASE_DURATION_MS":
+            entry["value"] = 12000
     pl_errs: list[str] = []
     spec_check.validate_critical_constants_cross_check(pl_idx, pl_errs)
     assert any("RUDP_RELIABLE_WINDOW" in e for e in pl_errs), pl_errs
-    assert any("ARBITER_SELF_FENCE_TICKS" in e and "strictly <" in e for e in pl_errs), pl_errs
+    assert any("ARBITER_LEASE_DURATION_MS" in e and "strictly <" in e for e in pl_errs), pl_errs
+
+    # FN-5c: Generic prose-vs-YAML constant drift verifier catches SPLIT_CUTOVER_TIMEOUT_TICKS=60 & ARBITER_LEASE_DURATION_MS=15000!
+    with tempfile.TemporaryDirectory() as td:
+        proot = pathlib.Path(td)
+        (proot / "spec" / "protocols").mkdir(parents=True)
+        (proot / "spec" / "protocols" / "fake.md").write_text(
+            "Timeout is `SPLIT_CUTOVER_TIMEOUT_TICKS = 60` and lease is `ARBITER_LEASE_DURATION_MS = 15000`.\n",
+            encoding="utf-8",
+        )
+        pc_errs: list[str] = []
+        spec_check.validate_prose_constants_against_yaml(idx, pc_errs, root=proot)
+        assert any("SPLIT_CUTOVER_TIMEOUT_TICKS" in e and "60" in e for e in pc_errs), pc_errs
+        assert any("ARBITER_LEASE_DURATION_MS" in e and "15000" in e for e in pc_errs), pc_errs
 
     # FN-5b: KiDi table row mismatch & prose max_len mismatch rejected
     with tempfile.TemporaryDirectory() as td:

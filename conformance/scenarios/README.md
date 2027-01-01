@@ -16,8 +16,8 @@ This directory defines the language-agnostic integration conformance suite (Scen
 
 To trigger R-Tree splits, handoffs, merges, logout expiry, Ghost propagation, and Kinematic Dilation within fast conformance timeouts, runs override `BootConfig` / `LiveConfig` / Controller limits as follows:
 
-- `max_entities_per_arbiter`: `10`
-- `min_cell_size_meters`: `"20.0"` (`q32_32`)
+- `split_entity_threshold`: `10`
+- `min_cell_size`: `"20.0"` (`q32_32`)
 - `keyframe_interval_ticks`: `10`
 - `merge_hysteresis_ticks`: `120` (2s override matching `split-merge.md` naming, Scenario H)
 - `logout_fuse_ticks`: `180` (3s override on `LiveConfig.logout_fuse_ticks`, Scenario L)

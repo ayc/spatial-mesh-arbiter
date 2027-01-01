@@ -37,7 +37,7 @@ Meta Platform services consume `hard_state.arbiter.{arbiter_id}` and `controller
 
 1. **Commit-After-Persist:** A consumer MUST NOT commit its Kafka/Redpanda offset before the corresponding durable Postgres transaction commits.
 2. **Shared SQL Idempotency Table (`T2-05` Resolution):** Every consumer service executes `INSERT INTO transactions.idempotency_keys (event_id, consumer_group, processed_at) VALUES ($1, $2, now()) ON CONFLICT (event_id, consumer_group) DO NOTHING` atomically inside its durable Postgres transaction; if zero rows insert, treat as an at-least-once replay and commit offset without re-applying.
-3. **Game Plugin Dispatch (`BOUND-01`):** Engine-owned lifecycle events (such as `ArbiterCrashedEvent`) are handled by Meta Platform (`crash-recovery.md`). Game-owned `HardEventRecord` payloads (`event_type`, `payload: bytes`) are dispatched opaquely to `handle_hard_event(event_type, payload)` (`../game-plugin/interface.md`).
+3. **Game Plugin Dispatch & `ownership_epoch` Fence (`BOUND-01`):** Consumers MUST reject any `HardEventRecord` whose `ownership_epoch < current_cell_ownership_epoch` before persisting durable writes (blocking stale-owner writes unconditionally). Engine-owned lifecycle events (such as `ArbiterCrashedEvent`) are handled by Meta Platform (`crash-recovery.md`). Game-owned `HardEventRecord` payloads (`event_type`, `payload: bytes`) are dispatched opaquely to `handle_hard_event(event_type, payload)` (`../game-plugin/interface.md`).
 
 ---
 
