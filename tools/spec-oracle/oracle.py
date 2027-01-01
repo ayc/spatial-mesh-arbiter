@@ -2948,19 +2948,18 @@ def derive_proc_relay_event_id(
     return str(uuid.UUID(bytes=bytes(digest)))
 
 
-def evaluate_event_bus_fence(
-    *,
+def converge_event_bus_fences(
     fences: list[dict[str, Any]],
-    current_epoch_by_cell: dict[tuple[int, int], int] | None = None,
-    record: dict[str, Any],
-) -> str:
-    """Option A+ fence-first durable OwnershipEpochFence lookup keyed by (stack_id, cell_id, fenced_epoch) — no cross-cell current_epoch comparison.
-    Duplicate rows for the same (stack_id, cell_id, fenced_epoch) converge order-independently via min(max_valid_tick) and canonical new_arbiter_id selection."""
-    del current_epoch_by_cell
-    stack_id = int(record["stack_id"])
-    cell_id = int(record["cell_id"])
-    epoch = int(record["ownership_epoch"])
-    tick = int(record["tick"])
+) -> dict[tuple[int, int, int], tuple[int, int]]:
+    """Unconditionally commutative pairwise complete-row reduction for meta.ownership_epoch_fences.
+
+    Matches the SQL ON CONFLICT upsert in spec/protocols/merge.md and spec/protocols/arbiter-crash.md:
+      - max_valid_tick = min(prev_tick, mvt)
+      - new_arbiter_id:
+          if mvt < prev_tick and naid != 0: naid
+          elif prev_tick < mvt and prev_aid != 0: prev_aid
+          else: max(prev_aid, naid)
+    """
     cutoff_map: dict[tuple[int, int, int], tuple[int, int]] = {}
     for f in fences:
         key = (int(f["stack_id"]), int(f["cell_id"]), int(f["fenced_epoch"]))
@@ -2974,11 +2973,28 @@ def evaluate_event_bus_fence(
             new_tick = min(prev_tick, mvt)
             if mvt < prev_tick and naid != 0:
                 merged_aid = naid
-            elif prev_aid == 0:
-                merged_aid = naid
-            else:
+            elif prev_tick < mvt and prev_aid != 0:
                 merged_aid = prev_aid
+            else:
+                merged_aid = max(prev_aid, naid)
             cutoff_map[key] = (new_tick, merged_aid)
+    return cutoff_map
+
+
+def evaluate_event_bus_fence(
+    *,
+    fences: list[dict[str, Any]],
+    current_epoch_by_cell: dict[tuple[int, int], int] | None = None,
+    record: dict[str, Any],
+) -> str:
+    """Option A+ fence-first durable OwnershipEpochFence lookup keyed by (stack_id, cell_id, fenced_epoch) — no cross-cell current_epoch comparison.
+    Duplicate rows for the same (stack_id, cell_id, fenced_epoch) converge order-independently via converge_event_bus_fences()."""
+    del current_epoch_by_cell
+    stack_id = int(record["stack_id"])
+    cell_id = int(record["cell_id"])
+    epoch = int(record["ownership_epoch"])
+    tick = int(record["tick"])
+    cutoff_map = converge_event_bus_fences(fences)
     converged = cutoff_map.get((stack_id, cell_id, epoch))
     if converged is None:
         return "Accepted"
