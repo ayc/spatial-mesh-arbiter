@@ -2440,17 +2440,15 @@ sim_composition = _load_module("sim_composition", REPO_ROOT / "tools" / "spec-or
 
 
 def test_composition_fuzz_regression() -> None:
+    import itertools
+
     caught = sim_composition.reproduce_5_8_bugs()
-    assert len(caught) == 25, f"expected 25/25 Phase 5.8–5.17 bugs caught, got {len(caught)}: {sorted(caught)}"
-    # Phase 5.17 (Astra P2-2): converge_event_bus_fences MUST be unconditionally commutative across ALL 4 row-pair shapes!
+    assert len(caught) == 27, f"expected 27/27 Phase 5.8–5.18 bugs caught, got {len(caught)}: {sorted(caught)}"
+    # Phase 5.18 (Astra P2-1): converge_event_bus_fences MUST be unconditionally commutative & associative
+    # across pairwise shapes AND all 3! = 6 permutations of 3-row inputs!
     fence_pairs = [
         (
             {"stack_id": 1, "cell_id": 2, "fenced_epoch": 1, "max_valid_tick": 896, "new_arbiter_id": 0},
-            {"stack_id": 1, "cell_id": 2, "fenced_epoch": 1, "max_valid_tick": 239, "new_arbiter_id": 3},
-            (239, 3),
-        ),
-        (
-            {"stack_id": 1, "cell_id": 2, "fenced_epoch": 1, "max_valid_tick": 896, "new_arbiter_id": 5},
             {"stack_id": 1, "cell_id": 2, "fenced_epoch": 1, "max_valid_tick": 239, "new_arbiter_id": 3},
             (239, 3),
         ),
@@ -2480,6 +2478,15 @@ def test_composition_fuzz_regression() -> None:
                 fences=ordered_fences,
                 record={"stack_id": 1, "cell_id": 2, "ownership_epoch": 1, "tick": 239},
             ) == "Accepted", f"Order-dependent fence failure on {ordered_fences}"
+    three_rows = [
+        {"stack_id": 1, "cell_id": 2, "fenced_epoch": 1, "max_valid_tick": 239, "new_arbiter_id": 0},
+        {"stack_id": 1, "cell_id": 2, "fenced_epoch": 1, "max_valid_tick": 240, "new_arbiter_id": 3},
+        {"stack_id": 1, "cell_id": 2, "fenced_epoch": 1, "max_valid_tick": 241, "new_arbiter_id": 5},
+    ]
+    for perm in itertools.permutations(three_rows):
+        assert oracle.converge_event_bus_fences(list(perm))[(1, 2, 1)] == (239, 5), (
+            f"Non-associative 3-row fence reduction on {perm}"
+        )
     sim_composition.run_spec_timing_window_check()
     sim_composition.run_option_a_plus_fuzz(num_traces=100, ticks_per_trace=260)
     sim_composition.run_no_crash_conservation_fuzz(num_traces=100, ticks_per_trace=260)

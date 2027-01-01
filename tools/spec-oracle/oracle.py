@@ -2951,14 +2951,12 @@ def derive_proc_relay_event_id(
 def converge_event_bus_fences(
     fences: list[dict[str, Any]],
 ) -> dict[tuple[int, int, int], tuple[int, int]]:
-    """Unconditionally commutative pairwise complete-row reduction for meta.ownership_epoch_fences.
+    """Unconditionally commutative, associative, and idempotent semilattice reduction for meta.ownership_epoch_fences.
 
-    Matches the SQL ON CONFLICT upsert in spec/protocols/merge.md and spec/protocols/arbiter-crash.md:
+    Matches the SQL ON CONFLICT upsert in spec/protocols/merge.md, spec/protocols/arbiter-crash.md,
+    and spec/engine/mesh-controller/split-merge.md:
       - max_valid_tick = min(prev_tick, mvt)
-      - new_arbiter_id:
-          if mvt < prev_tick and naid != 0: naid
-          elif prev_tick < mvt and prev_aid != 0: prev_aid
-          else: max(prev_aid, naid)
+      - new_arbiter_id = max(prev_aid, naid)
     """
     cutoff_map: dict[tuple[int, int, int], tuple[int, int]] = {}
     for f in fences:
@@ -2970,14 +2968,7 @@ def converge_event_bus_fences(
             cutoff_map[key] = (mvt, naid)
         else:
             prev_tick, prev_aid = prev
-            new_tick = min(prev_tick, mvt)
-            if mvt < prev_tick and naid != 0:
-                merged_aid = naid
-            elif prev_tick < mvt and prev_aid != 0:
-                merged_aid = prev_aid
-            else:
-                merged_aid = max(prev_aid, naid)
-            cutoff_map[key] = (new_tick, merged_aid)
+            cutoff_map[key] = (min(prev_tick, mvt), max(prev_aid, naid))
     return cutoff_map
 
 
