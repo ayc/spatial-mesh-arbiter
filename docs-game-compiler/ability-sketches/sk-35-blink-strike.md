@@ -42,7 +42,7 @@ This is not ordinary movement and not `P-02` displacement. There is no traversed
 intermediate collision history, and no travel window. The caster is never "between" origin and
 destination for collision or overlap purposes.
 
-The target-facing dependency is also canonical, not sketch-local. `docs-core/` already requires a
+The target-facing dependency is also canonical, not sketch-local. [`spec/schemas/engine/entity_core.yaml`](../../spec/schemas/engine/entity_core.yaml) (`EntityCore.facing`) already requires a
 `facing_direction` in kinematic state, so "behind target" is derived from formal engine-facing
 state rather than from a vague animation concept.
 

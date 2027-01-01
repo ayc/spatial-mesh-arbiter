@@ -4455,10 +4455,24 @@ def resolve_arpg_hit_pipeline(
                 comps.append((cdt, bonus))
             else:
                 raise ValueError(f"unknown OffensiveCondition variant '{var}'")
-        comps = [
-            (dt, _mitigate_res(_w_mul_floor(_w_mul_floor(_w_mul_floor(amt, falloff_mult), amp_mult), block_mult), dt))
+        pre_comps = [
+            (dt, _w_mul_floor(_w_mul_floor(_w_mul_floor(amt, falloff_mult), amp_mult), block_mult))
             for dt, amt in comps
         ]
+        # Step 7 (A-14): Barrier absorption BEFORE resistance mitigation (sequential by component index).
+        pre_res_total_int = max(0, min(i64_max, sum(amt for _, amt in pre_comps) >> 32))
+        absorbed = min(victim_barrier_hp, pre_res_total_int)
+        barrier_after = victim_barrier_hp - absorbed
+        rem_absorb_q = absorbed << 32
+        post_barrier_comps: list[tuple[str, int]] = []
+        for dt, amt in pre_comps:
+            if rem_absorb_q > 0:
+                take = min(rem_absorb_q, amt)
+                amt -= take
+                rem_absorb_q -= take
+            post_barrier_comps.append((dt, amt))
+        # Step 8: Resistance mitigation & single post-sum DR
+        comps = [(dt, _mitigate_res(amt, dt)) for dt, amt in post_barrier_comps]
         post_phys = sum(amt for dt, amt in comps if dt in ARPG_PHYSICAL_DAMAGE_TYPES)
         post_elem = sum(amt for dt, amt in comps if dt in ARPG_ELEMENTAL_DAMAGE_TYPES)
         total_post = sum(amt for _, amt in comps)
@@ -4483,20 +4497,24 @@ def resolve_arpg_hit_pipeline(
         incoming = _w_mul_floor(incoming, amp_mult)
         if damage_type != "TrueDamage":
             incoming = _w_mul_floor(incoming, block_mult)
+        # Step 7 (A-14): Barrier absorption BEFORE resistance mitigation (e.g. 100 dmg, 60 barrier, 50% res -> 40 -> 20 HP).
+        pre_res_int = max(0, min(i64_max, incoming >> 32))
+        absorbed = min(victim_barrier_hp, pre_res_int)
+        barrier_after = victim_barrier_hp - absorbed
+        incoming = max(0, incoming - (absorbed << 32))
+        # Step 8: Resistance mitigation & DR
+        if damage_type != "TrueDamage":
             incoming = _mitigate_res(incoming, damage_type)
             incoming = _w_mul_floor(incoming, dr_mult)
         post_phys = incoming if damage_type in ARPG_PHYSICAL_DAMAGE_TYPES else 0
         post_elem = incoming if damage_type in ARPG_ELEMENTAL_DAMAGE_TYPES else 0
         total_post = incoming
 
-    # Step 8: Flat damage_threshold soak (floor 0)
+    # Step 9: Flat damage_threshold soak (floor 0)
     incoming = max(0, incoming - max(0, damage_threshold))
-    # Step 9: Barrier absorption & actual HP loss (full i64-safe arithmetic)
+    # Step 10: HP delta, actual HP loss (full i64-safe arithmetic) & knockback
     incoming_int = max(0, min(i64_max, incoming >> 32))
-    absorbed = min(victim_barrier_hp, incoming_int)
-    barrier_after = victim_barrier_hp - absorbed
-    hp_loss = min(victim_hp, incoming_int - absorbed)
-    # Step 10: HP delta & knockback (sourced from CombatContext.knockback_force)
+    hp_loss = min(victim_hp, incoming_int)
     hp_after = victim_hp - hp_loss
     knockback_applied = knockback_force
 
@@ -9160,6 +9178,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         ("monster_death_emits_u32_monster_type_and_location", {"base_damage": fx_from_i32(500), "damage_type": "TrueDamage", "victim_hp": 100, "victim_max_hp": 1000, "victim_monster_type_id": 65536, "victim_pos": {"x": fx_from_i32(15), "y": fx_from_i32(-8)}, "participants": [{"entity_id": i, "damage_dealt": 1000 - i, "healing_done": 0} for i in range(10, 26)] + [{"entity_id": 99, "damage_dealt": 0, "healing_done": 2000}]}),
         ("barrier_full_absorption_suppresses_step11_procs_and_leech", {"base_damage": fx_from_i32(120), "damage_type": "Slashing", "victim_hp": 1000, "victim_barrier_hp": 200, "lifesteal_pct": fx_parse_decimal("0.1"), "thorns_available": True}),
         ("barrier_partial_overflow_fires_step11_procs_on_actual_hp_loss", {"base_damage": fx_from_i32(120), "damage_type": "Slashing", "victim_hp": 1000, "victim_barrier_hp": 50, "lifesteal_pct": fx_parse_decimal("0.1"), "thorns_available": True, "on_hit_proc": True}),
+        ("barrier_before_resistance_100dmg_60barrier_50res", {"base_damage": fx_from_i32(100), "damage_type": "Fire", "base_res": fx_from_i32(50), "victim_hp": 1000, "victim_barrier_hp": 60}),
         ("invulnerable_ignores_damage_allows_healing", {"base_damage": fx_from_i32(100), "damage_type": "Slashing", "is_invulnerable": True, "victim_hp": 500, "victim_max_hp": 1000}),
         ("invulnerable_healing_still_applies", {"base_damage": fx_from_i32(100), "damage_type": "Healing", "is_invulnerable": True, "victim_hp": 500, "victim_max_hp": 1000}),
         ("true_damage_bypasses_evasion_block_res_dr", {"base_damage": fx_from_i32(80), "damage_type": "TrueDamage", "tick_seed": 100, "crit_roll_seed": 1, "attacker_id": 1, "victim_id": 2, "evasion_rating": fx_from_i32(150), "block_chance": fx_parse_decimal("0.75"), "base_res": fx_from_i32(85), "damage_reduction_pct": fx_parse_decimal("0.5"), "victim_hp": 1000}),

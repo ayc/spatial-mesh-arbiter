@@ -916,6 +916,8 @@ Lowering rule:
 `world_impact` enum: `ignore`, `bounce`, `stop`, `detonate`.
 `expiry` enum: `despawn`, `detonate`.
 
+**Engine lowering (`spec/engine/spatial-arbiter/projectiles.md` §2.2, `ADR-0008`):** The engine removes a `ProjectileActor` when `ttl_ticks == 0` **without** engine-triggered AoE detonation. Game-layer `expiry: detonate` lowers via either (a) plugin-owned TTL tracking + `ActionOutcome.despawn_projectiles` + spatial AoE query, or (b) a matching `fuse_remaining_ticks` / `ZoneActor` fuse countdown (`1 -> 0` triggers detonation).
+
 #### 6.7.3 ProjectileReturnBlock
 
 Declares an outbound projectile that transitions into a tracked return leg.
@@ -1069,7 +1071,7 @@ Lowering rule:
   public ability identity, enabling N-way destination choice among all other live anchors in that
   network.
 - Portal usage, per-user cooldown checks, cross-Arbiter registry replication, and destination
-  handoff follow the engine-owned `P-59` contract in `docs-core/`.
+  handoff follow the game-layer `P-59` mapping in [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §3 (`ZoneActor` trigger + `ActionOutcome.entity_mutations` updating `EntityCore.position` / `instance_id`).
 
 #### 6.7.7 SpawnAutonomyBlock
 
@@ -1374,6 +1376,8 @@ revocation event and MUST NOT spawn the player at the anchor. This surface chang
 selection; HP, resource, status reset, and cooldown reset policy on return remain the ordinary Meta
 spawn configuration.
 
+> **Game-layer boundary (`ADR-0008` §2.3, `BOUND-01`):** `RespawnOverride` / `RespawnAnchor` semantics live strictly inside game-layer opaque `game_ext`, `HardEventRecord`, and `GameMetaCommand` payloads (see [`spec/templates/arpg/meta/character-and-progression.md`](../spec/templates/arpg/meta/character-and-progression.md) §2.3); engine schemas carry zero respawn-anchor types and `hard_events.yaml` v7 layout is unchanged.
+
 #### 6.7.15 Compilation Path: Ability → Entity Archetype
 
 Projectile fields defined in `spawn_actor.projectile` do NOT compile into the ability's `AbilityIRBlock`. Instead, the compiler merges them into the **entity archetype** referenced by `archetype_id`. The data flow is:
@@ -1641,8 +1645,7 @@ Lowering rule:
 - `segment` lowers to one fixed `P-57` corridor with `max_segments = 1`. The runtime computes the
   segment heading from `heading_from -> heading_to`, optionally rotates it by ninety degrees when
   `orientation = perpendicular_to_heading`, then centers the resulting corridor on `position`.
-- All injected geometry participates in the same core `max_dynamic_geometry_per_arbiter`,
-  `max_dynamic_geometry_area`, and boundary-replication rules from `docs-core/`.
+- All injected geometry participates in the bounded dynamic obstacle limits (`MAX_DYNAMIC_OBSTACLES_PER_ARBITER = 64`), `instance_id` isolation, and border-replication rules (`MeshInternalEvent::DynamicObstacleDelta`) in [`spec/engine/spatial-arbiter/kinematics-collision.md`](../spec/engine/spatial-arbiter/kinematics-collision.md) §3 and [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §2.2 #4.
 
 ### 6.12.5 `polyline_zone`
 
@@ -2260,14 +2263,7 @@ Validation rules:
 1. `members` MUST contain at least 1 entity.
 2. `duration_ticks > 0`.
 
-Lowering rule: `fork_instance` emits one `P-56` instance-fork directive on the CURRENT Arbiter,
-followed by migration of the authored member set into that new instance. If some members are
-currently authoritative on other Arbiters, the engine admits them through the `docs-core`
-controller-coordinated pre-instance transfer and inserts them directly into the host instance. The
-live instance still remains single-Arbiter once created. Member queries and observer payloads then
-resolve against the instance R-tree per `docs-core/01-4-dynamic-topology-contract.md`. The engine
-stores each member's current parent-world exit position automatically and routes standard handoff on
-instance exit if a stored return point is no longer owned by the host Arbiter.
+Lowering rule: `fork_instance` lowers to stateless `instance_id: u32` isolation per [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §2.2 #3 and §4 (updating `EntityCore.instance_id` inside `ActionOutcome.entity_mutations`; secondary `instance_r_tree`, atomic multi-entity admission rollback, and Split pinning from retired `docs-core/01-4-dynamic-topology-contract.md` at `engine_docs@e122820` are permanently deleted). Spatial queries, soft separation, projectiles, zones, `GlobalEvent` selection, and interest management filter strictly by matching `instance_id`, and entities use ordinary handoff/split/merge migration. The game layer stores each member's parent-world exit position inside `game_ext` and routes standard handoff on exit.
 
 ### 6.27 `revive_corpse`
 
@@ -2433,7 +2429,7 @@ Validation rules:
 6. `downed_ability_set` MUST NOT be empty.
 
 `downed_state` defines a non-terminal intermediate life phase. While an entity is in that phase,
-the engine routes damage to the phase HP pool defined by `docs-core/01-2-entity-lifecycle-contract.md`,
+the game-layer multi-phase vitals state in `game_ext` (`P-25` per [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §3; superseding historical `docs-core/01-2-entity-lifecycle-contract.md` at `engine_docs@e122820`),
 exposes `downed_ability_set` on the next tick, and applies the authored movement/capability
 overrides through the phase config. Ally rally and self-rally return through `restore_phase`;
 terminal corpse resurrection remains `revive_corpse`. If `self_rally_on_kill = true`, any
@@ -3096,7 +3092,7 @@ coordinate; payloads of kind `entity_ref` use the referenced entity/actor's curr
 position. Voluntary movement is always constrained. `apply_to_forced_movement = false` allows
 ordinary `P-02` displacement to bypass the clamp, and `apply_to_teleports = false` allows
 `P-01`-style snaps to bypass it. When `on_violation = damage`, the runtime emits the excess-distance
-combat event through the ordinary deferred `P-04` damage path from `docs-core/`.
+combat event through the game-layer `ActionOutcome` damage path ([`spec/engine/game-plugin/interface.md`](../spec/engine/game-plugin/interface.md), [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §3).
 
 ### 9.17 ResourceStatLink
 
@@ -3153,9 +3149,10 @@ Validation rules:
 6. `duration_scaling = status_resistance` means the compiler/runtime MUST apply the target's `DefensiveStats.status_effect_resistance` modifier when admitting the status. Generated `apply_cc` statuses default to this unless the effect explicitly selects `fixed`.
 7. `cc_immunity_categories` is the canonical authoring surface for Unstoppable / Super Armor style effects. While such a status is active, incoming statuses whose `cc_category` is in that list MUST be rejected before admission. `self_cc_immunity_during_cast` lowers to a temporary positive status using this same field.
 8. `snapshot_recorder_state` MAY only reference runtime states of kind `snapshot_buffer`. While the
-   status is active, it requests the engine's canonical P-05 history-buffer behavior. Recording
-   timing, rewind semantics, and handoff preservation follow `docs-core/01-1-spatial-primitive-catalog.md`
-   §3.5 instead of introducing a compiler-local variant.
+   status is active, it maintains a game-layer bounded `P-05` history ring inside `game_ext`
+   (`tick_entity`, [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §3;
+   superseding historical `docs-core/01-1-spatial-primitive-catalog.md` §3.5 at `engine_docs@e122820`)
+   instead of introducing a compiler-local variant.
 9. `consumption_window.consume_on = cast_ability` is evaluated after the candidate cast passes base
    validation but before its resolution begins. `damage_received` and `on_hit` are evaluated in
    PostDamage.

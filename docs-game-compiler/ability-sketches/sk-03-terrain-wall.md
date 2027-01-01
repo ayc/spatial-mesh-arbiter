@@ -59,7 +59,7 @@ Terrain Wall follows the canonical injected-geometry replication rules.
 
 1. If the wall overlaps or approaches an Arbiter boundary, the injected corridor is mirrored into
    the neighboring authority/query structures through the same core dynamic-geometry replication
-   rules from `docs-core/`.
+   rules from [`spec/engine/spatial-arbiter/kinematics-collision.md`](../../spec/engine/spatial-arbiter/kinematics-collision.md) §3 and [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §2.2 #4.
 2. Movement/pathing and projectile collision on either side of the seam therefore see the same
    blocker without inventing a second wall actor.
 3. Projectiles crossing a boundary continue to test against the replicated corridor on their current

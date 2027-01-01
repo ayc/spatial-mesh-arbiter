@@ -1,15 +1,17 @@
 # High-Blast-Radius Assessment: Game Compiler Primitives vs. Core Engine
 
-**Objective:** Identify the highest-blast-radius architectural gaps between the canonical ability primitive taxonomy in `docs-game-compiler/ability-primitives/` and the current technical specifications in `docs-core/`.
+> **Historical Assessment (`engine_docs@e122820`):** This document was written against retired `docs-core/`. For the authoritative engine seam, baked-in additions (`P-32`, `P-52`, `P-56`, `P-08`), and permanently deleted distributed clauses, see [`spec/decisions/0008-compiler-seam-and-primitive-contract.md`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (`ADR-0008`).
+
+**Objective:** Identify the highest-blast-radius architectural gaps between the canonical ability primitive taxonomy in `docs-game-compiler/ability-primitives/` and the historical technical specifications in `docs-core/` (`engine_docs@e122820`).
 **Goal:** Highlight the core-engine subsystems most likely to require new contracts or major expansion before the game compiler's "Virtual Instruction Set" can be supported end-to-end.
 
-**Scope note:** This is a selective architecture assessment, not an exhaustive primitive-by-primitive audit. It focuses on the engine-facing subsystems with the largest design impact. For a fuller contract-planning view, pair this document with `docs-core/PRIMITIVE_IMPACT_ASSESSMENT.md`.
+**Scope note:** This is a selective architecture assessment, not an exhaustive primitive-by-primitive audit. It focuses on the engine-facing subsystems with the largest design impact. For a fuller historical contract-planning view, pair this document with historical `docs-core/PRIMITIVE_IMPACT_ASSESSMENT.md` (`engine_docs@e122820`).
 
 ---
 
 ## Executive Summary
 
-The core spatial engine (`docs-core/`) is currently designed as a highly optimized, distributed systems kernel. It handles fixed-point spatial partitioning (R-Trees), rigid 60Hz tick loops, and baseline network routing (idempotency, RUDP epochs, ghost synchronization).
+The historical core spatial engine (`docs-core/`, `engine_docs@e122820`) was designed as a highly optimized, distributed systems kernel. It handled fixed-point spatial partitioning (R-Trees), rigid 60Hz tick loops, and baseline network routing (idempotency, RUDP epochs, ghost synchronization).
 
 However, a subset of the Game Compiler primitives assume the engine natively supports complex, systemic relational logic (hierarchies, dynamic topologies, distributed bindings, and observer-aware filtering). Bridging this gap requires expanding the `Spatial Runtime Kernel` and `Spatial Messaging Plane` to support stateful relationships without violating strict deterministic contracts.
 
@@ -72,6 +74,6 @@ However, a subset of the Game Compiler primitives assume the engine natively sup
 
 The 65 compiler primitives successfully prove that the game design can be reduced to a finite instruction set. This selective assessment shows that the highest-blast-radius parts of that instruction set push significant complexity down into the engine's distributed architecture.
 
-The `docs-core` framework should prioritize the design of the **Distributed Binding Registry**, the **Kinematic Transform Graph**, and **Hierarchical Spatial Instances** before the Game Compiler can safely emit the most demanding capability chains.
+Historically, this assessment recommended prioritizing the **Distributed Binding Registry**, the **Kinematic Transform Graph**, and **Hierarchical Spatial Instances** in `docs-core/` (`engine_docs@e122820`). For the accepted v2 resolution (baked-in `P-32`/`P-52`/`P-56`/`P-08` and permanently deleted distributed clauses), see [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md).
 
 This document should not be read as claiming that every primitive requires a new engine subsystem. Many primitives remain adapter-level or can be addressed through narrower contract additions rather than kernel expansion.

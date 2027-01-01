@@ -23,7 +23,7 @@ Every NPC archetype is assigned a static `NpcTier` (`../../schemas/engine/entity
 
 Each AI Node Runtime registers in the Meta Session Manager (`../meta-platform/session-manager.md`) using `AiNodeRegistration` (`../../schemas/engine/envelopes.yaml`):
 
-- `ai_node_id: u32` — Unique node identifier in the Edge/AI node namespace.
+- `ai_node_id: u32` — Unique node identifier in the dedicated `'ai_node_id'` lease namespace of `meta.id_leases` (distinct from `'edge_node_id'`, per [`session-manager.md`](../meta-platform/session-manager.md) §3).
 - `grpc_endpoint: string` (`max_len: 256`) — Internal mTLS gRPC endpoint.
 - `max_commanders: u32` — Bounded concurrent external commander capacity (`MEM-01`).
 

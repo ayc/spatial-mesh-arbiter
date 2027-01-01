@@ -86,5 +86,5 @@ Compiler validates:
   branch is still a normal debuff unless some other immunity rejects it.
 - The facing check is instantaneous at effect resolution; late turning before impact can change the
   outcome.
-- This sketch does not require a `docs-core/` expansion. The compiler already treats facing guards
+- This sketch does not require an engine expansion beyond [`spec/`](../../spec/) and [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md). The compiler already treats facing guards
   as a supported conditional-effect input.

@@ -10,7 +10,7 @@
 
 **Sketches:** SK-86 (Decoy — real entity hidden, decoy visible to enemies), SK-36 (Shadow Step — invisible during dash)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/engine/game-plugin/interface.md` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §2.2 #2 (`filter_ext_for_observer -> option<bytes>`)
 
 **Dependencies:** None.
 
@@ -24,11 +24,11 @@
 
 **Sketches:** SK-58 (Cocoon — swallowed entity), SK-61 (Spirit Split — stored owner body while split members are active), SK-91 (Team-Agnostic Stasis — frozen entity)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `game-adapter` + `EntityCore.is_active = false` ([`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §3, §4; Arbiter pinning and durable crash recovery from historical `engine_docs@e122820` are permanently deleted per [`ADR-0005`](../../spec/decisions/0005-v1-arbiter-crash-model.md))
 
 **Dependencies:** P-33 (Entity Dormancy) — suspension is dormancy plus rendering removal.
 
-**Key constraints:** A suspended entity is not in the R-Tree, not in downstream payloads, not targetable, and not evaluated. It exists only as a state blob in memory. On un-suspension, the entity is re-inserted into the R-Tree at its preserved position. Status effect timers may pause during suspension (stasis) or continue (design choice). The suspension is bounded in duration.
+**Key constraints:** Setting `EntityCore.is_active = false` skips kinematics, collision, `ZoneActor`/projectile sweeps, `GlobalEvent` selection, and AI callbacks (`tick_local_npc`), while the Arbiter **continues invoking `tick_entity`** in Step 6b ([`interface.md`](../../spec/engine/game-plugin/interface.md) §2) so the game layer can advance finite suspension TTL watchdogs and trigger auto-unsuspension (`is_active = true`). Rendering suppression uses `filter_ext_for_observer -> None` (`P-52`). Status effect timers may pause during suspension (stasis) or continue (design choice) inside `tick_entity`. The suspension is bounded in duration. Under v1 total-loss crash semantics (`ADR-0005`), suspended shells are NOT pinned or durably recovered on Arbiter crash.
 
 ---
 

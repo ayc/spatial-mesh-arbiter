@@ -1488,6 +1488,9 @@ def test_arpg_combat_math_mutants() -> None:
     assert by_hit["barrier_partial_overflow_fires_step11_procs_on_actual_hp_loss"]["expected"]["hp_loss"] == 70
     assert by_hit["barrier_partial_overflow_fires_step11_procs_on_actual_hp_loss"]["expected"]["leech_hp"] == 7
     assert by_hit["barrier_partial_overflow_fires_step11_procs_on_actual_hp_loss"]["expected"]["fired_procs"] == ["Thorns", "OnHit"]
+    # A-14: Barrier absorption applies BEFORE resistance (100 dmg, 60 barrier, 50% res -> 40 post-barrier -> 20 HP damage).
+    bbr = by_hit["barrier_before_resistance_100dmg_60barrier_50res"]["expected"]
+    assert bbr["absorbed"] == 60 and bbr["barrier_after"] == 0 and bbr["hp_loss"] == 20 and bbr["hp_after"] == 980
     assert by_hit["true_damage_bypasses_evasion_block_res_dr"]["expected"]["dodged"] is False
     assert by_hit["true_damage_bypasses_evasion_block_res_dr"]["expected"]["blocked"] is False
     assert by_hit["true_damage_bypasses_evasion_block_res_dr"]["expected"]["hp_loss"] == 80

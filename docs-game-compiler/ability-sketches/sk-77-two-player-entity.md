@@ -135,5 +135,5 @@ Compiler validates:
   current state; otherwise ordinary validation or channel-break rules reject the conflicting action.
 - If Role A disconnects, movement stops unless another explicit game rule reassigns that role. If
   Role B disconnects, the body still moves and Role A keeps their own role-scoped abilities.
-- This sketch no longer requires new `docs-core` session-model work. `many_to_one`,
-  `control_scope`, and role-scoped `loadout_profile_id` are already the canonical surface.
+- Under [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §3–§4, `many_to_one`,
+  `control_scope`, and role-scoped `loadout_profile_id` lower inside game state and `GameIntent` (kernel coordinator clauses from historical `docs-core/` at `engine_docs@e122820` are permanently deleted).

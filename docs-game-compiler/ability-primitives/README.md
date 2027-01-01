@@ -32,7 +32,7 @@ Primitives are numbered **P-01** through **P-66** and grouped into 11 categories
 2. **Chains are ordered.** The compiler emits primitives in resolution order: targeting first, then state checks, then combat resolution, then hooks.
 3. **Primitives are orthogonal.** Each primitive does exactly one thing. If two primitives overlap in function, one should be removed or the boundary clarified.
 4. **Dependencies are explicit.** Some primitives require others (e.g., P-14 Continuous Proximity Monitor depends on P-09 Shape Overlap Query). Dependencies are listed per-primitive.
-5. **Engine layer is declared.** Each primitive states whether it lives in `docs-core/` (engine contract), `game-adapter` (game-specific adapter hook), or `compiler-only` (resolved entirely at compile time).
+5. **Engine layer is declared.** Each primitive states whether it lives in `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (engine contract, replacing retired `docs-core/` at `engine_docs@e122820`), `game-adapter` (game-specific adapter hook / compiled VM), or `compiler-only` (resolved entirely at compile time).
 
 ## Sketch-to-Primitive Composition Table
 

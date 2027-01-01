@@ -121,7 +121,7 @@ For segment `P(t) = a + t * d` (`d = b - a`, `0 <= t <= 1`) and half-open obstac
   - `cmp < 0`: non-empty interior overlap → **intersects (`true`)**.
   - `cmp == 0`: single-point touch → intersects iff **`not enter_excl and not exit_excl`** (inclusive `min` corner touch returns `true`; any touch involving an exclusive `max.x` or `max.y` boundary returns `false`).
   - `cmp > 0`: disjoint → **`false`**.
-- **LOS scope:** Other entities do **not** block LOS in the engine; LOS checks test static geometry only via `query_segment_aabb`. This eliminates any need for a separate LOS acceleration structure.
+- **LOS scope:** Other entities do **not** block LOS in the engine; LOS checks test `static_grid` unioned with active `dynamic_obstacles` matching `instance_id` via `query_segment_aabb(a, b, instance_id)` (`ADR-0008` `P-08`/`P-56`). This eliminates any need for a separate entity-LOS acceleration structure.
 
 ### 3.2 Intentional Hard Wall Rejection
 

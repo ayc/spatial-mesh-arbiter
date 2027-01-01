@@ -16,9 +16,9 @@ ADRs are explanatory, not normative.
 
 If an ADR conflicts with the layered specs:
 
-1. `docs-core/` wins
+1. `spec/` (+ [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md)) wins (replacing retired `docs-core/` at `engine_docs@e122820`)
 2. then `docs-game-compiler/`
-3. then `docs/`
+3. then `spec/templates/` (replacing retired `docs/` at `engine_docs@e122820`)
 
 ADRs explain why a choice was made. They do not override the implementation contracts.
 

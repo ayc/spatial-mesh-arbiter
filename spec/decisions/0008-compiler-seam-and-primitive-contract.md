@@ -10,7 +10,7 @@
 
 ## 1. Context
 
-Unifying `spec-v2` with the preserved `docs-game-compiler/` specification (125 ability sketches, primitives `P-01`–`P-66`, and `adr/compiler/ADR-0001`–`0007`) requires one authoritative seam between the game-blind Spatial Mesh Arbiter engine and a compiled Lua-IR Game Image VM. Legacy `docs-core/` assumed incompatible primitives (floating/1000-scale ints, string IDs, wall-clock timeouts inside simulation, `StageOutcome`/`DeferredEvent`, and post-cutover write compensation) that conflict with `spec-v2`'s locked determinism, wire encoding, and crash-safety invariants.
+Unifying `spec-v2` with the preserved `docs-game-compiler/` specification (125 ability sketches, primitives `P-01`–`P-66`, and `adr/compiler/ADR-0001`–`0007`) requires one authoritative seam between the game-blind Spatial Mesh Arbiter engine and a **language-agnostic compiled Game Image / Ability DSL VM** (supporting Lua-subset authoring or offline Markdown-prose → bounded YAML/Protobuf ability DSL, portable across Rust and Blood implementations, and live-delivered without engine restarts via [`data-epoch-rollout.md`](../protocols/data-epoch-rollout.md)). Legacy `docs-core/` assumed incompatible primitives (floating/1000-scale ints, string IDs, wall-clock timeouts inside simulation, `StageOutcome`/`DeferredEvent`, and post-cutover write compensation) that conflict with `spec-v2`'s locked determinism, wire encoding, and crash-safety invariants.
 
 ---
 
@@ -19,7 +19,7 @@ Unifying `spec-v2` with the preserved `docs-game-compiler/` specification (125 a
 ### 2.1 Locked Engine Seam & Option A2 Batched/Post-Hit Hooks
 
 1. **Authoritative Contract:** `spec-v2`'s `GamePlugin` interface ([`game-plugin/interface.md`](../engine/game-plugin/interface.md)), `ActionOutcome`, `q32_32` fixed-point math ([`ADR-0001`](0001-deterministic-fixed-point-math.md)), `u64` `EntityId`, pure non-wall-clock `tick()`, durability (`HardEventRecord`), idempotency (`EventIdempotencyLedger`, `EventDedupeRing`), Meta hooks, [`data-epoch-rollout.md`](../protocols/data-epoch-rollout.md), and Blue/Green stack replacement ([`deployment-and-orchestration.md`](../ops/deployment-and-orchestration.md)) are the sole canonical engine seam, superseding `docs-core/04-*`.
-2. **Lua-IR Game Image VM Integration:** A compiled Lua-IR Game Image VM implements `GamePlugin` and rolls out live across Arbiters via `data_epoch` (never mutating engine binaries mid-epoch).
+2. **Compiled Game Image / Ability DSL VM Integration:** Any conforming language-agnostic compiled Game Image / Ability DSL VM (whether lowered from the Lua subset in `docs-game-compiler/01-1-lua-subset-profile.md` or from offline Markdown-prose specs into bounded YAML/Protobuf ability DSL, executed identically by Rust, Blood, or other runtimes) implements `GamePlugin` and rolls out live across Arbiters via `data_epoch` ([`data-epoch-rollout.md`](../protocols/data-epoch-rollout.md)) — never mutating engine binaries mid-epoch or requiring an engine restart.
 3. **Option A2 Hooks (12-Stage Native VM Execution):**
    - **Step 5 (`resolve_tick_actions`):** Receives all pre-fenced, deduplicated, bucket-checked discrete intents in strictly ascending `(entity_id, client_seq)` order (tie-break `(client_tick, event_id)`) so the VM executes cross-entity pre-kinematic stage barriers (e.g., Stage 2 intercepts before Stage 3 targeting) and returns bounded `ActionOutcome` values. Single-intent `resolve_game_action` remains a valid specialization.
    - **Step 8b (`resolve_post_hit_reactions`):** Runs deterministically after all Step 8 projectile/zone sweeps and `on_projectile_hit` outcomes are applied, letting the VM execute cross-entity post-combat triggers/reactions (Stages 9–12) before Step 9 global events and handoffs, still under `MAX_TICK_HARD_EVENTS = 4096`.
@@ -33,7 +33,7 @@ Unifying `spec-v2` with the preserved `docs-game-compiler/` specification (125 a
 
 ### 2.3 Game-Layer Boundary (`BOUND-01`)
 
-`RespawnOverride` / `RespawnAnchor` (`SK-89`) and carried-target rosters (`adr/compiler/ADR-0001`) remain strictly game-layer inside opaque `game_ext`, `HardEventRecord`, `GameMetaCommand`, and `despawn_projectiles`. Engine schemas carry zero game-specific respawn or container types.
+`RespawnOverride` / `RespawnAnchor` (`SK-89`, see [`docs-game-compiler/02-schema-and-validation.md`](../../docs-game-compiler/02-schema-and-validation.md) §6.7.14 and [`character-and-progression.md`](../templates/arpg/meta/character-and-progression.md) §2.3) and carried-target rosters (`adr/compiler/ADR-0001`) remain strictly game-layer inside opaque `game_ext`, `HardEventRecord`, `GameMetaCommand`, and `despawn_projectiles`. Engine schemas carry zero game-specific respawn or container types.
 
 ---
 
@@ -49,7 +49,7 @@ Unifying `spec-v2` with the preserved `docs-game-compiler/` specification (125 a
 | `P-09`–`P-12` (Shape overlap, raycast, N-nearest, facing dot) | Engine `WorldView` (`query_entities_in_geometry`, `has_line_of_sight`, `instance_id`-filtered) + pure `q32_32` helpers in `GamePlugin`. |
 | `P-13` (Tag/allegiance filtering) | Game-layer filtering over `game_ext` / `EntityCore.group_tag` and `GhostUpdate.game_ext_summary`. |
 | `P-14` (Continuous proximity monitor) | Engine `ZoneActor` pulse cadence (`pulse_interval_ticks`) + `on_projectile_hit`. |
-| `P-15`–`P-25` (Combat math, stats, barriers, redirection, deferred ledger, floors, bypass, multi-phase vitals) | Game-layer inside compiled Lua-IR VM (`game_ext`, `resolve_tick_actions`, `resolve_post_hit_reactions`, `on_projectile_hit`). |
+| `P-15`–`P-25` (Combat math, stats, barriers, redirection, deferred ledger, floors, bypass, multi-phase vitals) | Game-layer inside compiled Game Image / Ability DSL VM (`game_ext`, `resolve_tick_actions`, `resolve_post_hit_reactions`, `on_projectile_hit`). |
 | `P-26`–`P-28` (Capability bitmask, targetability, hostility inversion) | Game-layer inside `game_ext` + `filter_ext_for_observer` / `summarize_ext_for_ghost`. |
 | `P-29`–`P-30` (Control authority swap, input multiplexing) | Game-layer routing inside `game_ext` + `GameIntent` (kernel override/coordinator clauses **deleted**, §4). |
 | `P-31` (Identity/loadout swap) | Game-layer mutation of `game_ext` (`ActionOutcome.entity_mutations`). |
@@ -62,13 +62,13 @@ Unifying `spec-v2` with the preserved `docs-game-compiler/` specification (125 a
 | `P-46` (Global event scheduler) | Engine `GlobalEventRequest` / `GlobalEventEnvelope` with `instance_id` ([`global-events.md`](../engine/mesh-controller/global-events.md)). |
 | `P-47`–`P-51` (Corpse registry, stagger bar, resource-burn, multi-charge pool, desperation cost) | Game-layer inside `game_ext` / `SpawnEntityDirective` (`instance_id`, bit-63 transient actors). |
 | `P-52` (Asymmetric team-rendering / true stealth) | **Baked-in engine addition (§2.2 #2):** `filter_ext_for_observer -> option<bytes>`. |
-| `P-53` (Entity suspension) | Game-layer state in `game_ext` + `EntityCore.is_active = false` (pinning/durable recovery **deleted**, §4). |
+| `P-53` (Entity suspension) | Game-layer state in `game_ext` + `EntityCore.is_active = false` (skips kinematics/collision/zones/projectiles/GlobalEvent/AI while invoking `tick_entity` for finite TTL watchdog auto-unsuspension; pinning/durable recovery **deleted**, §4). |
 | `P-54`–`P-55` (Group choice aggregator, concentration intercept) | Game-layer inside Option A2 `resolve_tick_actions` / `resolve_post_hit_reactions`. |
 | `P-56` (Spatial instance forking) | **Baked-in engine addition (§2.2 #3):** stateless `instance_id: u32` isolation across engine state and wire types. |
 | `P-57` (Polyline collision generator) | Game-layer decomposition into bounded `ZoneActor` / `SpawnObstacleDirective` segments. |
 | `P-58` (Container/vehicle logic) | Game-layer carried-target IDs in `game_ext` + `ZoneActor.attached_entity` (atomic grouped handoff **deleted**, §4). |
 | `P-59` (N-way portal network) | Game-layer `ZoneActor` trigger + `ActionOutcome.entity_mutations` updating `EntityCore.position` / `instance_id`. |
-| `P-60`–`P-66` (Event cloning, projectile hijack, categorized CC immunity, movement-damage scalar, combo matrix, vulnerability window, status filter mutation) | Game-layer inside compiled Lua-IR VM via Option A2 hooks (`resolve_tick_actions`, `resolve_post_hit_reactions`, `on_projectile_hit`, `tick_entity`). |
+| `P-60`–`P-66` (Event cloning, projectile hijack, categorized CC immunity, movement-damage scalar, combo matrix, vulnerability window, status filter mutation) | Game-layer inside compiled Game Image / Ability DSL VM via Option A2 hooks (`resolve_tick_actions`, `resolve_post_hit_reactions`, `on_projectile_hit`, `tick_entity`). |
 
 **Compiler ADRs (`adr/compiler/`):**
 - `ADR-0001` (Bounded projectile carry roster): carried IDs live in game-layer payload; manual detonation uses engine `ActionOutcome.despawn_projectiles`.

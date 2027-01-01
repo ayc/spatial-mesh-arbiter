@@ -31,6 +31,7 @@ Every Arbiter-local autonomous entity stores its static `NpcTier` in `EntityCore
 Per-client NPC replication classifies visible NPCs into three distance rings with anti-flap hysteresis (`>= 250 ms` inward promote, `>= 500 ms` outward demote):
 
 - **Near (`0–35 m`)**, **Mid (`35–80 m`)**, **Far (`80–visible_radius`, default `120 m`)**; beyond `visible_radius` not replicated unless scripted.
+- **Composition with general interest rings ([`interest-management.md`](interest-management.md) §2):** These NPC cadence rings sub-schedule replication frequency *within* the observer's `interest-management.md` visibility envelope (Inner `combat_radius = 45 m`, Outer `visible_radius = 120 m`, matching `instance_id`). Entities outside `visible_radius` are excluded by both; inside `visible_radius`, `interest-management.md` governs visibility/quantization/`WorldSnapshot` caps while `npc-runtime.md` governs NPC cadence priority.
 - **Hard per-client budget & deterministic `T0 -> T1 -> T2 -> T3` truncation rule (`MEM-01`):** Per-client NPC replication is capped at `32 KiB/s` and `max 64` NPC delta records per batch. When more than `64` NPC deltas are eligible on a tick, select in strict priority order: (1) lifecycle despawn/spawn events, (2) all `T0CombatCritical` entities maintaining the **`8 Hz` minimum near-field guarantee** (`T0` tier), then (3) `T1LaneCreep`, (4) `T2Ambient`, and (5) `T3SocialStatic` (sorted within each tier by ascending distance then ascending `EntityId`, `DET-02`), dropping trailing `T2`/`T3` deltas first.
 
 ### 2.2 Deterministic Staggering

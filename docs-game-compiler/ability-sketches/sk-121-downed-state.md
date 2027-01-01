@@ -36,7 +36,7 @@ P-39 (On-Death Hook) → P-25 (Multi-Phase Vitals) → P-31 (Identity/Loadout Sw
 
 ## Engine Primitives Required
 
-Downed State is now a canonical `P-25` intermediate life phase, not a pending docs-core change.
+Downed State is a canonical game-layer `P-25` intermediate life phase ([`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §3).
 
 ### Downed Is A Non-Terminal Intermediate Phase
 
@@ -60,8 +60,7 @@ Stage 10 behavior is:
 5. only when the downed phase reaches terminal death does the entity leave the intermediate phase
    and enter the normal death, corpse, and respawn path
 
-This is ordinary lifecycle behavior already formalized in
-`docs-core/01-2-entity-lifecycle-contract.md`, not a sketch-specific exception.
+This is game-layer multi-phase lifecycle state inside `game_ext` (`P-25` per [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §3; superseding historical `docs-core/01-2-entity-lifecycle-contract.md` at `engine_docs@e122820`), not a sketch-specific exception.
 
 ### Downed Ability Set And Capability Profile
 

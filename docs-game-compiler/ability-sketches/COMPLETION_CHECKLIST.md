@@ -56,7 +56,7 @@ This file remains as the closure criteria reference plus the historical completi
 Apply this sequence to each sketch:
 
 1. Read the sketch and verify the primitive chain against `../ability-primitives/README.md`.
-2. Resolve `Cross-Boundary Concerns` using authoritative engine contracts in `docs-core/`.
+2. Resolve `Cross-Boundary Concerns` using authoritative engine contracts in [`spec/`](../../spec/) and [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (replacing retired `docs-core/` at `engine_docs@e122820`).
 3. Resolve `Compiler Requirements` into:
    - designer-facing fields
    - emitted semantic IR / runtime artifacts

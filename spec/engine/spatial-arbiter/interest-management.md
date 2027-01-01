@@ -25,7 +25,7 @@ Ring radii are hot-reloadable `q32_32` parameters in [`spec/schemas/engine/confi
 | **Outer (Visible) Ring** | `combat_radius < distance <= visible_radius` | `"120.0"` m | Owned entities + border Ghosts | Keyframe cadence only (`current_tick % live_config.keyframe_interval_ticks == 0`, default `10` ticks = 6Hz). |
 | **Beyond Visible** | `distance > visible_radius` | `> "120.0"` m | Excluded | Emit `DownstreamPayload::EntityDespawn` if the subject was present in the observer's previous visible set. |
 
-Distance uses `fx_hypot_floor(subject.position.x - observer.position.x, subject.position.y - observer.position.y)` (`ADR-0001`).
+Distance uses `fx_hypot_floor(subject.position.x - observer.position.x, subject.position.y - observer.position.y)` (`ADR-0001`). For Arbiter-local autonomous NPCs, [`npc-runtime.md`](npc-runtime.md) §2.1 Near/Mid/Far cadence rings sub-schedule update frequency *within* this `visible_radius` visibility and quantization envelope.
 
 ### 2.1 Deduplication, `instance_id` Isolation & Ownership Precedence
 

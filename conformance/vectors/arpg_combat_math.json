@@ -1037,8 +1037,8 @@
         ]
       },
       "expected": {
-        "incoming_q32": 2147483648000,
-        "incoming_int": 500,
+        "incoming_q32": 1717986918400,
+        "incoming_int": 400,
         "absorbed": 100,
         "hp_loss": 400,
         "hp_after": 4999999600,
@@ -1749,8 +1749,8 @@
         "thorns_available": true
       },
       "expected": {
-        "incoming_q32": 515396075520,
-        "incoming_int": 120,
+        "incoming_q32": 0,
+        "incoming_int": 0,
         "absorbed": 120,
         "hp_loss": 0,
         "hp_after": 1000,
@@ -1794,8 +1794,8 @@
         "on_hit_proc": true
       },
       "expected": {
-        "incoming_q32": 515396075520,
-        "incoming_int": 120,
+        "incoming_q32": 300647710720,
+        "incoming_int": 70,
         "absorbed": 50,
         "hp_loss": 70,
         "hp_after": 930,
@@ -1841,6 +1841,49 @@
         "victim_procs_this_tick_after": 1,
         "victim_procs_last_tick_after": 1,
         "attacker_procs_this_tick_after": 1,
+        "attacker_procs_last_tick_after": 1,
+        "status_applied": false,
+        "status_duration_ticks": 0,
+        "killed": false,
+        "is_dead_after": false,
+        "emitted_hard_events": []
+      }
+    },
+    {
+      "name": "barrier_before_resistance_100dmg_60barrier_50res",
+      "params": {
+        "base_damage": 429496729600,
+        "damage_type": "Fire",
+        "base_res": 214748364800,
+        "victim_hp": 1000,
+        "victim_barrier_hp": 60
+      },
+      "expected": {
+        "incoming_q32": 85899345920,
+        "incoming_int": 20,
+        "absorbed": 60,
+        "hp_loss": 20,
+        "hp_after": 980,
+        "barrier_after": 0,
+        "leech_hp": 0,
+        "lifesteal_hp": 0,
+        "spell_vamp_hp": 0,
+        "healed": 0,
+        "knockback_applied": 0,
+        "immune": false,
+        "dodged": false,
+        "blocked": false,
+        "is_critical_strike": false,
+        "fired_procs": [],
+        "follow_up_procs": [],
+        "outgoing_relays": [],
+        "procs_fired": 0,
+        "reactive_proc_enqueued": false,
+        "procs_this_tick_after": 0,
+        "procs_last_tick_after": 1,
+        "victim_procs_this_tick_after": 0,
+        "victim_procs_last_tick_after": 1,
+        "attacker_procs_this_tick_after": 0,
         "attacker_procs_last_tick_after": 1,
         "status_applied": false,
         "status_duration_ticks": 0,

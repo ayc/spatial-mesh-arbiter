@@ -10,7 +10,7 @@
 
 **Sketches:** SK-111 (Soulbind — single-target ability duplication), SK-66 (Symbiote — shared damage)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** P-34 (Persistent Linkage) — the mirror relationship is a binding between two entities.
 
@@ -24,7 +24,7 @@
 
 **Sketches:** SK-82 (Projectile Deflect)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -38,7 +38,7 @@
 
 **Sketches:** SK-118 (Partial CC Immunity — push immune during cast), SK-51 (Unstoppable — all categories immune)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** P-41 (Diminishing Returns Tracker) — DR categories should align with immunity categories.
 

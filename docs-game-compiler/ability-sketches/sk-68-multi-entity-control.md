@@ -140,5 +140,4 @@ Compiler validates:
   actually target; they do not automatically affect the whole group.
 - The grouped spawn flow may be orchestrated together by the game-mode layer, but the runtime state
   remains "three entities plus one topology," not one composite actor.
-- This sketch no longer requires new `docs-core` session-model work. `ControlTopologyDef` and the
-  existing `P-30` coordinator model are already sufficient.
+- Under [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §3–§4, `P-30` routing runs in game state and `GameIntent` (kernel coordinator clauses from historical `docs-core/` at `engine_docs@e122820` are permanently deleted).

@@ -33,7 +33,7 @@ Every UDP datagram on **Edge ↔ Arbiter** and **Arbiter ↔ Arbiter** links MUS
 
 | Offset | Field | Type | Bytes | Semantics |
 | :--- | :--- | :--- | :--- | :--- |
-| `0` | `wire_version` | `u16` LE | 2 | Must match supported `wire_protocol_version` (`11`; rejects v10 and older). |
+| `0` | `wire_version` | `u16` LE | 2 | Must match supported `wire_protocol_version` (superseded from `11` to `12` by [`ADR-0008`](0008-compiler-seam-and-primitive-contract.md); [`spec/VERSION`](../VERSION) and [`WIRE_LAYOUT_DIGESTS.json`](../schemas/WIRE_LAYOUT_DIGESTS.json) are authoritative; rejects older versions). |
 | `2` | `channel` | `u8` | 1 | `0` = `Unreliable` (Ghosts, movement); `1` = `ReliableUnordered` (proposals, impacts, handoffs). Other values rejected. |
 | `3` | `auth_epoch` | `u32` LE | 4 | Key-rotation epoch; accepts `current_auth_epoch` and `current_auth_epoch - 1` during the 2-epoch grace window (`RotateAuthKey`), rejecting all older or unknown epochs. |
 | `7` | `sender_kind` | `u8` | 1 | `NodeKind` discriminator (`0` = `Arbiter`, `1` = `Edge`, `2` = `Controller`, `3` = `AiNode`, `4` = `Meta`). Prevents cross-role `sender_id` collision (e.g., Edge `5` vs Arbiter `5`). |

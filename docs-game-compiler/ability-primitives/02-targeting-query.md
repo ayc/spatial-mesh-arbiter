@@ -10,7 +10,7 @@
 
 **Sketches:** SK-01 (Toss impact AoE), SK-16 (Holy Ground), SK-29 (Blizzard), SK-32 (Minefield trigger), SK-49 (Cone Strike), SK-64 (Mosh Pit), SK-85 (Ring Geometry)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -24,7 +24,7 @@
 
 **Sketches:** SK-63 (Steerable Beam), SK-80 (Wall Bounce — reflection vector)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -38,7 +38,7 @@
 
 **Sketches:** SK-09 (Chain Lightning), SK-11 (On-Kill Cascade), SK-115 (Corpse Economy — nearest N corpses)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** P-13 (Tag/Allegiance Filtering) — results are filtered by team/tag before distance sorting.
 
@@ -52,7 +52,7 @@
 
 **Sketches:** SK-13 (Counter Strike — backstab detection), SK-103 (Facing-Dependent Effect)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -66,7 +66,7 @@
 
 **Sketches:** SK-100 (Ally Untargetable), SK-106 (Berserk — hostility inversion alters filtering), SK-13 (Tag-based target selection)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -80,7 +80,7 @@
 
 **Sketches:** SK-08 (Aura enter/leave), SK-30 (Trail of Fire), SK-33 (Shifting Sands), SK-75 (Self-Sustaining Zone), SK-120 (Combo Field — finisher enters field)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** P-09 (Shape Overlap Query) — the proximity check uses the same shape definitions.
 

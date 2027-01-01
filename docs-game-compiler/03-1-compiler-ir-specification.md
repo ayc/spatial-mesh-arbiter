@@ -5,7 +5,7 @@ Keywords **MUST**, **MUST NOT**, **SHOULD**, and **MAY** are normative.
 **Status:** DRAFT
 **Purpose:** Define the Intermediate Representation (IR) that the Game Compiler emits when lowering designer-authored Lua ability definitions into engine-executable primitive chains plus bounded runtime-state operations. This IR is the compilation target — the contract between the compiler and the engine runtime.
 
-**Relationship to docs-core/:** This specification proposes the canonical pipeline stages that the engine MUST support for ability resolution. It serves as the compiler team's concrete answer to `docs-core/PRIMITIVE_IMPACT_ASSESSMENT.md` Amendment B (Adapter Hook Taxonomy). The engine team should validate and adopt these stages into `04-1-game-adapter-contract.md`.
+**Relationship to `spec/` & `ADR-0008`:** This specification defines the canonical 12-stage ability resolution pipeline executed inside a compiled Game Image / Ability DSL VM via Option A2 hooks (`resolve_tick_actions`, `resolve_post_hit_reactions`, `on_projectile_hit`, `tick_entity`) in [`spec/engine/game-plugin/interface.md`](../spec/engine/game-plugin/interface.md) and [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (superseding historical `docs-core/PRIMITIVE_IMPACT_ASSESSMENT.md` and `docs-core/04-1-game-adapter-contract.md` at `engine_docs@e122820`).
 
 ---
 
@@ -288,8 +288,8 @@ The engine evaluates one authoritative tick as an ordered sequence of **12 pipel
 intent validation. Routing state is per-entity SoftState. Static `control_topology` metadata from
 entity definitions installs and re-installs here at spawn, reconnect, and handoff boundaries.
 Compiled `control_override` effects that resolve later in the tick enqueue pending Stage 1 routing
-mutations; those pending mutations commit atomically at the NEXT tick's Stage 1 boundary, using the
-same P-29/P-30 relay behavior defined by `docs-core/01-3-entity-relationship-contract.md`.
+mutations; those pending mutations commit atomically at the NEXT tick's Stage 1 boundary inside the
+game-layer VM (`P-29`/`P-30` per [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §3–§4; kernel `ControlOverride` / `InputMultiplexConfig` / primary-Arbiter coordinator clauses from historical `docs-core/01-3-entity-relationship-contract.md` at `engine_docs@e122820` are permanently deleted).
 
 #### Stage 2: IntentValidation
 
@@ -617,8 +617,8 @@ The engine/runtime MUST enforce the following rules:
 4. **Absolute-position semantics follow the core spatial contract.** `bookmark(position)` and
    `snapshot_buffer.position` store absolute world coordinates. If a later `P-01` relocation uses a
    stored coordinate that now belongs to a different Arbiter, owner resolution uses the CURRENT
-   topology and the move follows the normal cross-boundary teleport/handoff rule from
-   `docs-core/01-1-spatial-primitive-catalog.md`.
+   topology and the move follows the normal cross-boundary teleport/handoff rule
+   ([`spec/protocols/entity-handoff.md`](../spec/protocols/entity-handoff.md), [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §3; historical `docs-core/01-1-spatial-primitive-catalog.md` at `engine_docs@e122820`).
 5. **Entity-reference bookmarks resolve late.** `bookmark(entity_ref)` stores an authoritative
    entity/actor ID. When a later read asks for `StoredEntityPosition`, the runtime resolves that
    entity's current local-or-Ghost position at execution time rather than preserving a stale
@@ -628,10 +628,10 @@ The engine/runtime MUST enforce the following rules:
    primitives, but they execute in the same ordered instruction stream and obey the same
    intra-stage ordering rules. A `WriteState` that captures a pre-teleport origin MUST execute
    earlier in the same stage than the `P-01`/`P-02` relocation it feeds.
-7. **Snapshot recorder states reuse core `P-05` semantics.** A status carrying
-   `snapshot_recorder_state` requests the engine's canonical `P-05 Historical State Buffer`
-   behavior. Recording timing, rewind semantics, and handoff preservation are exactly those defined
-   in `docs-core/01-1-spatial-primitive-catalog.md` §3.5.
+7. **Snapshot recorder states reuse game-layer `P-05` semantics.** A status carrying
+   `snapshot_recorder_state` maintains a bounded `P-05` history ring inside `game_ext`
+   (`tick_entity`, [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §3;
+   superseding historical `docs-core/01-1-spatial-primitive-catalog.md` §3.5 at `engine_docs@e122820`).
 8. **Consumption windows are deterministic status metadata.** `consume_on = cast_ability` is
    checked in Stage 2 after activation-mode selection. `damage_received` and `on_hit` windows are
    checked in Stage 9. Matching windows apply their compiled `AbilityOverride` data to the active
@@ -740,7 +740,7 @@ ten sketch-specific mechanics.
 7. **Loadout projection does not change Arbiter ownership.** `swap_identity`, `borrow_ability_slot`,
    `control_override`, and `control_topology` can change who supplies inputs and which abilities are
    exposed, but they MUST NOT move authority to another Arbiter. Single spatial authority remains
-   the engine invariant from `docs-core/01-spatial-runtime-kernel.md`.
+   the single-authority engine invariant ([`spec/invariants.md`](../spec/invariants.md) `NET-02`; superseding historical `docs-core/01-spatial-runtime-kernel.md` at `engine_docs@e122820`).
 
 ### 4.5 Channel, Cast-State, and Concentration Lifecycle
 
@@ -1099,15 +1099,16 @@ single-host instance forks.
    player_choice`, the Arbiter hosting the source anchor already knows the live replicated network
    membership from the `P-59` registry and presents only valid destinations. The chosen destination
    then resolves through ordinary `P-01` teleport + destination handoff rules.
-5. **`fork_instance` now supports one-time remote admission while staying single-host after
-   creation.** The CURRENT Arbiter remains the host for the live instance. If some authored members
-   are remote, the engine uses the `docs-core` pre-instance transfer protocol to admit them to that
-   host before the instance begins. Once the instance is live, all members are local to the host
-   and the instance itself still does NOT become cross-Arbiter state.
+5. **`fork_instance` uses stateless `instance_id: u32` isolation (`ADR-0008` §2.2 #3, §4).**
+   Members transition into the pocket arena by updating `EntityCore.instance_id` inside
+   `ActionOutcome.entity_mutations`; secondary `instance_r_tree`, atomic multi-entity admission
+   rollback, and Split pinning from historical `docs-core/` (`engine_docs@e122820`) are permanently
+   deleted. Spatial queries, collisions, zones, projectiles, `GlobalEvent` selection, and interest
+   management filter strictly by matching `instance_id`, and entities use ordinary handoff/split/merge migration.
 
 ### 4.14 Controller-Escalated Global Events
 
-The remaining `CG-17` surface that is already consistent with `docs-core/` lowers through one
+The remaining `CG-17` surface that is consistent with [`spec/`](../spec/) and [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) lowers through one
 shared contract for `P-46` scheduled fan-out.
 
 1. **`global_event` is schedule metadata, not a second ability body.** The authored ability still
@@ -1133,7 +1134,7 @@ shared contract for `P-46` scheduled fan-out.
 
 ### 4.15 Spawned Actor Autonomy, Proximity Interaction, Coverage Networks, Live Limits, and Split-Form Groups
 
-The remaining `CG-09` surface that is already consistent with `docs-core/` lowers through one
+The remaining `CG-09` surface that is consistent with [`spec/`](../spec/) and [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) lowers through one
 shared contract for ability-local spawned-actor behavior metadata.
 
 1. **`spawn_actor` now has eight ability-local behavior blocks.** `placement`, `autonomy`,
@@ -1280,8 +1281,8 @@ shared contract for ability-local spawned-actor behavior metadata.
     `OneToMany + AdapterRouted` multiplex group whose current active member is the `primary_entity`
     and whose other surviving members are `secondary_entities`. At any tick, exactly one member
     receives direct movement/ability proposals. If the active member lives on another Arbiter after
-    a handoff or a rotation, coordinator ownership follows the new `primary_entity` exactly as
-    `docs-core/01-3-entity-relationship-contract.md` §4.4 already requires.
+    a handoff or a rotation, game-layer routing tracks the new `primary_entity` via `game_ext`
+    and `OpaqueRelay` ([`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §3–§4; kernel coordinator clauses from historical `docs-core/01-3-entity-relationship-contract.md` §4.4 at `engine_docs@e122820` are permanently deleted).
 18. **Inactive members are bounded followers, not freeform AI scripts.** `inactive_mode =
     follow_active` samples the current active member's authoritative-or-Ghost pose each tick and
     applies one deterministic follow/leash loop using the authored distance/radius values. This
@@ -1670,9 +1671,9 @@ AbilityIRBlock {
 | `ability-primitives/` | Defines the 66 engine primitives this IR targets. Primitive instructions/directives use that catalog, while compiler-owned runtime-state ops remain an IR-layer construct. |
 | `03-compiler-pipeline.md` | Describes the compilation phases that produce IR Blocks. This document defines the IR output format. |
 | `04-game-image-format.md` | IR Blocks are stored in the game image's Ability IR Table section (§3, type 0x10). |
-| `docs-core/04-1-game-adapter-contract.md` | The 12 pipeline stages defined here are the proposed expansion of the adapter hook taxonomy (Amendment B). |
-| `docs-core/PRIMITIVE_IMPACT_ASSESSMENT.md` | This document is the concrete deliverable for Amendment B. |
+| [`spec/engine/game-plugin/interface.md`](../spec/engine/game-plugin/interface.md) | Canonical `GamePlugin` interface + Option A2 hooks executing these 12 pipeline stages inside the compiled Game Image / Ability DSL VM (replaces historical `docs-core/04-1-game-adapter-contract.md`, `engine_docs@e122820`). |
+| [`spec/decisions/0008-compiler-seam-and-primitive-contract.md`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) | Locked compiler seam & `P-01`–`P-66` mapping (`ADR-0008`; replaces historical `docs-core/PRIMITIVE_IMPACT_ASSESSMENT.md`, `engine_docs@e122820`). |
 
 ---
 
-*This specification is the compiler team's proposal for the engine's ability resolution pipeline. The 12 canonical pipeline stages should be reviewed and adopted into `docs-core/04-1-game-adapter-contract.md` as the normative hook taxonomy.*
+*The 12 canonical pipeline stages execute inside the compiled Game Image / Ability DSL VM through the Option A2 hooks locked in [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) and [`spec/engine/game-plugin/interface.md`](../spec/engine/game-plugin/interface.md).*

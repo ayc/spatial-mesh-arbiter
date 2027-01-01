@@ -3,8 +3,8 @@
 This document lists desired standard-library concepts for the game compiler
 ecosystem.
 
-Goal: give designers reusable, safe building blocks while preserving `docs-core/`
-runtime contracts.
+Goal: give designers reusable, safe building blocks while preserving [`spec/`](../spec/) and [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md)
+runtime contracts (replacing retired `docs-core/`, historical git ref `engine_docs@e122820`).
 
 Keywords **MUST**, **MUST NOT**, **SHOULD**, and **MAY** are normative where used.
 
@@ -13,7 +13,7 @@ Keywords **MUST**, **MUST NOT**, **SHOULD**, and **MAY** are normative where use
 1. Modules SHOULD be declarative and composable.
 2. Authoritative-path modules MUST be deterministic and bounded.
 3. Every API concept MUST declare allowed execution contexts (`edge`, `arbiter`, `meta`).
-4. Module behavior MUST compile through adapter and messaging contracts in `docs-core/`.
+4. Module behavior MUST compile through `GamePlugin` and messaging contracts in [`spec/engine/game-plugin/interface.md`](../spec/engine/game-plugin/interface.md) and [`ADR-0006`](../spec/decisions/0006-transport-and-spec-versioning.md).
 
 ## 2. Core Runtime-Safe Concepts
 

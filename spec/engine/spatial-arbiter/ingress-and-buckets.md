@@ -94,7 +94,7 @@ Every `ActionProposal` carries both `topology_epoch: u32` and `data_epoch: u32`.
 | Condition | Action for Non-Movement (`GameIntent` / `InitiateLogout`) | Action for `Movement` |
 | :--- | :--- | :--- |
 | `proposal.data_epoch == current_data_epoch` | Proceed to deduplication and execution. | Proceed to coalesced movement validation ([`tick-loop.md`](tick-loop.md) §3). |
-| `proposal.data_epoch < current_data_epoch` | Reject immediately with `ActionFailed` (`RejectReason::DataEpochMismatch`, code `4`). | Drop silently (no terminal ack). |
+| `proposal.data_epoch < current_data_epoch` | Reject immediately with `ActionFailed` (`RejectReason::DataEpochMismatch`, code `4`), unless an explicit Data Epoch compatibility policy is active for the old epoch (default: disabled / fail closed; [`data-epoch-rollout.md`](../../protocols/data-epoch-rollout.md) §4.3). | Drop silently (no terminal ack). |
 | `proposal.data_epoch > current_data_epoch` | Attempt non-blocking swap from staged epoch queue (§4.1). If not yet ready, buffer in `next_tick_stale_buffer` until ready or timeout (§4.2). | Attempt non-blocking swap. If not yet ready, buffer in `next_tick_stale_buffer` if capacity remains and age < `MAX_EVENT_AGE_TICKS`; else drop silently. |
 
 ### 4.1 Opportunistic Epoch Activation
