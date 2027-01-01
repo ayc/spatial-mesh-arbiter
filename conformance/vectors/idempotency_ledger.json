@@ -447,7 +447,8 @@
       {
         "event_id": "99999999-0000-4000-8000-000000000077",
         "entity_id": 55,
-        "recorded_tick": 100
+        "recorded_tick": 100,
+        "issued_tick": 100
       }
     ],
     "import_at_tick": 120,
@@ -481,5 +482,77 @@
       "max_overflow_impact_tick": null,
       "global_latch": false
     }
+  },
+  "event_dedupe_entry_issued_tick_ttl_proof": {
+    "entry": {
+      "event_id": "99999999-0000-4000-8000-000000000901",
+      "entity_id": 77,
+      "recorded_tick": 100,
+      "issued_tick": 115
+    },
+    "wire_bytes": 40,
+    "wire_hex": "999999990000400080000000000009014d0000000000000064000000000000007300000000000000",
+    "import_at_tick": 120,
+    "expected_import_report": {
+      "imported": 1,
+      "duplicates": 0,
+      "expired": 0,
+      "queue_full": 0,
+      "global_ring_latched": false
+    },
+    "replay_at_3700_expected": "Duplicate",
+    "replay_at_3715_expected": "Expired"
+  },
+  "event_dedupe_per_entity_latch_isolation": {
+    "entity_501_exported_count": 64,
+    "entity_501_latch_expiry": 3700,
+    "entity_502_latch_expiry_on_a": null,
+    "arbiter_b_import_501": {
+      "imported": 64,
+      "duplicates": 0,
+      "expired": 0,
+      "queue_full": 0,
+      "global_ring_latched": false,
+      "entity_event_dedupe_latch_expires_at_tick": 3700
+    },
+    "arbiter_b_import_502": {
+      "imported": 1,
+      "duplicates": 0,
+      "expired": 0,
+      "queue_full": 0,
+      "global_ring_latched": false
+    },
+    "arbiter_b_501_new_cmd": "QueueFull",
+    "arbiter_b_502_new_cmd": "Inserted",
+    "entity_502_latch_expiry_b_to_c": null,
+    "arbiter_c_import_502": {
+      "imported": 2,
+      "duplicates": 0,
+      "expired": 0,
+      "queue_full": 0,
+      "global_ring_latched": false
+    },
+    "arbiter_c_502_new_cmd": "Inserted"
+  },
+  "deferred_terminal_outcome_lifecycle": {
+    "resolve_tick": 102,
+    "premature_acks_before_resolve": 0,
+    "winner_acks": 1,
+    "loser_rejects": 1,
+    "winner_outcome_code": 0,
+    "loser_outcome_code": 259,
+    "retry_winner_result": "CoalescedPending",
+    "retry_loser_result": "ReplayedReject:0x0103"
+  },
+  "zone_hit_id_unified_vectors": {
+    "domain_tag": "SMA-ZONE-HIT-V1",
+    "non_logical_zone_id": 9223372041149743113,
+    "logical_event_id": "12121212-3434-4567-89ab-cdef01234567",
+    "pulse_index": 3,
+    "victim_id": 42,
+    "non_logical_impact_id": "2ef7e685-546f-5807-8d71-dd9ed21d521a",
+    "logical_ord0_arb1_zone7_impact_id": "ed69cac1-8fd7-58fb-8d5f-c83ea3ed9b15",
+    "logical_ord0_arb2_zone99_impact_id": "ed69cac1-8fd7-58fb-8d5f-c83ea3ed9b15",
+    "logical_ord1_arb1_zone7_impact_id": "742422cb-1730-5dd9-bb42-89b63ed308ac"
   }
 }

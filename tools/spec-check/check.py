@@ -30,6 +30,7 @@ Enforces:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import pathlib
 import re
@@ -2401,7 +2402,183 @@ ALLOWED_SCENARIO_PROFILES = {"core-math", "wire", "arbiter", "mesh", "arpg", "in
 ALLOWED_SCENARIO_GAMES = {"boids-benchmark", "arpg"}
 
 
+CANONICAL_PLUGIN_CALLBACKS = (
+    "validate_game_intent",
+    "resolve_game_action",
+    "resolve_internal_relay",
+    "on_projectile_hit",
+    "on_global_event",
+    "tick_entity",
+    "tick_local_npc",
+    "filter_ext_for_observer",
+    "summarize_ext_for_ghost",
+    "entity_retained_data_epochs",
+    "on_entity_spawned",
+    "build_initial_entity",
+    "handle_hard_event",
+    "apply_meta_command",
+)
+
+
+def compute_wire_layout_digest(schema_files: list[pathlib.Path]) -> str:
+    """Compute canonical SHA-256 layout digest over YAML types (preserving field/variant order and IDs)."""
+    types_map: dict[str, Any] = {}
+    for sf in sorted(schema_files):
+        doc = yaml.safe_load(sf.read_text(encoding="utf-8")) or {}
+        for tname, tdef in (doc.get("types") or {}).items():
+            kind = tdef.get("kind")
+            if kind == "newtype":
+                types_map[tname] = {"kind": "newtype", "inner": str(tdef["inner"])}
+            elif kind == "const_group":
+                types_map[tname] = {
+                    "kind": "const_group",
+                    "type": str(tdef["type"]),
+                    "values": [[e["name"], e["value"]] for e in (tdef.get("values") or [])],
+                }
+            elif kind == "record":
+                types_map[tname] = {
+                    "kind": "record",
+                    "fields": [
+                        [f["name"], str(f["type"]), f.get("max_len")]
+                        for f in (tdef.get("fields") or [])
+                    ],
+                }
+            elif kind == "enum":
+                types_map[tname] = {
+                    "kind": "enum",
+                    "tag_type": str(tdef["tag_type"]),
+                    "variants": [
+                        [
+                            v["id"],
+                            v["name"],
+                            [
+                                [f["name"], str(f["type"]), f.get("max_len")]
+                                for f in (v.get("fields") or [])
+                            ],
+                        ]
+                        for v in (tdef.get("variants") or [])
+                    ],
+                }
+    canonical = [[k, types_map[k]] for k in sorted(types_map.keys())]
+    encoded = json.dumps(canonical, sort_keys=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def validate_wire_layout_digests(
+    errors: list[str],
+    *,
+    root: pathlib.Path = REPO_ROOT,
+    schemas_dir: pathlib.Path | None = None,
+    version_file: pathlib.Path | None = None,
+    digests_file: pathlib.Path | None = None,
+) -> None:
+    """Enforce live YAML layout digests match frozen WIRE_LAYOUT_DIGESTS.json entries for current versions."""
+    sdir = schemas_dir if schemas_dir is not None else (root / "spec" / "schemas")
+    vfile = version_file if version_file is not None else (root / "spec" / "VERSION")
+    dfile = digests_file if digests_file is not None else (sdir / "WIRE_LAYOUT_DIGESTS.json")
+    if not vfile.exists():
+        errors.append("spec/VERSION: missing for wire layout digest verification.")
+        return
+    if not dfile.exists():
+        errors.append(f"{dfile.name}: missing frozen wire layout digest manifest.")
+        return
+    try:
+        vdata = yaml.safe_load(vfile.read_text(encoding="utf-8")) or {}
+        ddata = json.loads(dfile.read_text(encoding="utf-8"))
+    except (ValueError, yaml.YAMLError) as exc:
+        errors.append(f"WIRE_LAYOUT_DIGESTS.json: failed to parse manifest: {exc}")
+        return
+    wpv = str(vdata.get("wire_protocol_version"))
+    eng_dir = sdir / "engine"
+    if eng_dir.exists():
+        live_eng = compute_wire_layout_digest(sorted(eng_dir.glob("*.yaml")))
+        frozen_eng = (ddata.get("engine") or {}).get(wpv)
+        if frozen_eng is None:
+            errors.append(
+                f"WIRE_LAYOUT_DIGESTS.json: missing frozen engine digest for wire_protocol_version={wpv}."
+            )
+        elif live_eng != frozen_eng:
+            errors.append(
+                f"WIRE_LAYOUT_DIGESTS.json: engine schema layout digest mismatch for wire_protocol_version={wpv} "
+                f"(live {live_eng} != frozen {frozen_eng}); bump wire_protocol_version and update WIRE_LAYOUT_DIGESTS.json."
+            )
+    gsv = vdata.get("game_schema_versions") or {}
+    games_digests = ddata.get("games") or {}
+    for gname, gver in sorted(gsv.items()):
+        gdir = sdir / "templates" / str(gname)
+        if not gdir.exists():
+            continue
+        live_game = compute_wire_layout_digest(sorted(gdir.glob("*.yaml")))
+        frozen_game = (games_digests.get(str(gname)) or {}).get(str(gver))
+        if frozen_game is None:
+            errors.append(
+                f"WIRE_LAYOUT_DIGESTS.json: missing frozen '{gname}' digest for game_schema_version={gver}."
+            )
+        elif live_game != frozen_game:
+            errors.append(
+                f"WIRE_LAYOUT_DIGESTS.json: '{gname}' schema layout digest mismatch for game_schema_version={gver} "
+                f"(live {live_game} != frozen {frozen_game}); bump game_schema_versions.{gname} and update WIRE_LAYOUT_DIGESTS.json."
+            )
+
+
+def validate_plugin_interface_callbacks(
+    errors: list[str], root: pathlib.Path = REPO_ROOT
+) -> None:
+    """Enforce interface.md §2 callback table contains all 14 canonical callbacks and no stale 11-callback wording."""
+    iface = root / "spec" / "engine" / "game-plugin" / "interface.md"
+    if not iface.exists():
+        errors.append("spec/engine/game-plugin/interface.md: missing plugin interface spec.")
+        return
+    text = iface.read_text(encoding="utf-8")
+    in_sec2 = False
+    found: list[str] = []
+    cb_row_re = re.compile(r"^\|\s*`([a-z_][a-z0-9_]*)\(")
+    for line in text.splitlines():
+        if line.startswith("## 2. Canonical Callback Table"):
+            in_sec2 = True
+            continue
+        if in_sec2 and line.startswith("## ") and not line.startswith("## 2."):
+            break
+        if in_sec2:
+            m = cb_row_re.match(line)
+            if m:
+                found.append(m.group(1))
+    expected_set = set(CANONICAL_PLUGIN_CALLBACKS)
+    found_set = set(found)
+    if len(found) != len(CANONICAL_PLUGIN_CALLBACKS) or found_set != expected_set:
+        missing = sorted(expected_set - found_set)
+        extra = sorted(found_set - expected_set)
+        errors.append(
+            f"spec/engine/game-plugin/interface.md: callback table has {len(found)} entries "
+            f"(expected {len(CANONICAL_PLUGIN_CALLBACKS)}; missing={missing}, extra={extra})."
+        )
+    stale_cb_re = re.compile(r"\b11[- ]callbacks?\b|\bcallback\s+#11\b", re.IGNORECASE)
+    for rel_md in (
+        "spec/decisions/0003-engine-game-boundary.md",
+        "spec/templates/boids-benchmark/spec.md",
+        "spec/schemas/engine/envelopes.yaml",
+    ):
+        p = root / rel_md
+        if p.exists():
+            for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                if stale_cb_re.search(line):
+                    errors.append(
+                        f"{rel_md}:{lineno}: stale 11-callback reference found (canonical plugin seam has 14 callbacks)."
+                    )
+
+
 def validate_scenarios_text(rel_str: str, text: str, index: SchemaIndex, errors: list[str]) -> None:
+    def _const_val(group: str, name: str, fallback: int) -> int:
+        tdef = index.types.get(group)
+        if isinstance(tdef, dict) and tdef.get("kind") == "const_group":
+            for entry in tdef.get("values") or []:
+                if entry.get("name") == name and _is_strict_int(entry.get("value")):
+                    return entry["value"]
+        return fallback
+
+    reassign_lease_ms = _const_val("LeaseAndCutoverLimits", "CONTROLLER_REASSIGN_LEASE_MS", 12000)
+    shadow_ttl_ms = (_const_val("LeaseAndCutoverLimits", "PREPARE_SHADOW_TTL_TICKS", 420) * 1000) // 60
+
     try:
         data = json.loads(text)
     except ValueError as exc:
@@ -2427,6 +2604,14 @@ def validate_scenarios_text(rel_str: str, text: str, index: SchemaIndex, errors:
         tms = s.get("timeout_ms")
         if not _is_strict_int(tms) or tms < 1000:
             errors.append(f"{rel_str}: Scenario {sid} must have integer 'timeout_ms' >= 1000.")
+        elif sid == "I" and tms < reassign_lease_ms:
+            errors.append(
+                f"{rel_str}: Scenario I timeout_ms ({tms}) MUST be >= CONTROLLER_REASSIGN_LEASE_MS ({reassign_lease_ms})."
+            )
+        elif sid == "R" and tms < shadow_ttl_ms:
+            errors.append(
+                f"{rel_str}: Scenario R timeout_ms ({tms}) MUST be >= PREPARE_SHADOW_TTL_TICKS * 1000 // 60 ({shadow_ttl_ms})."
+            )
         assertions = s.get("assertions")
         if not isinstance(assertions, list) or not assertions or any(not isinstance(a, str) or not a.strip() for a in assertions):
             errors.append(f"{rel_str}: Scenario {sid} must declare at least one non-empty assertion.")
@@ -2510,6 +2695,8 @@ def main() -> int:
     all_gaps, norm_gaps = check_markdown(index, errors)
     check_gaps(all_gaps, norm_gaps, errors)
     check_extra_artifacts(index, errors, expected_arpg_schema_version=expected_arpg_schema_version)
+    validate_wire_layout_digests(errors)
+    validate_plugin_interface_callbacks(errors)
 
     if errors:
         print(f"spec-check FAILED ({len(errors)} error(s)):", file=sys.stderr)

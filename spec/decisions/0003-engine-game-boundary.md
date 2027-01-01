@@ -20,7 +20,7 @@ This ADR locks the normative boundary between the **Spatial Mesh Engine** (`spec
 1. **Engine owns space, time, transport, and neutral lifecycle.** Topology, 60Hz tick scheduling, deterministic Q32.32 kinematics, KiDi, Ghosts, projectile kinematics/handoffs, session lifecycle, and bounded queues/ledgers are 100% game-blind.
 2. **Game template owns meaning.** Vitals, stats, combat math, abilities, status effects, items, loot, quests, guilds, and NPC/AI semantics live strictly in game templates.
 3. **One stack, one game binary.** Each deployment compiles/links a single game template against the engine. Multi-tenant runtime game switching inside an Arbiter is out of scope.
-4. **Language-neutral 11-callback `game-plugin` seam:**
+4. **Language-neutral 14-callback `game-plugin` seam:**
    - Normative specs in `spec/engine/game-plugin/` define the Engine ↔ Game boundary strictly as **plain functions over schema-defined records and opaque byte slices (`bytes`)** (including `apply_meta_command` for durable Meta-to-Arbiter commands).
    - Rationale: Reference implementations include **Blood** (which lacks Rust-style associated types and `dyn` trait objects) as well as C, Zig, Go, and Rust.
    - Monomorphized Rust generics (e.g., `SpatialActor<G: Game>`) are an implementation optimization documented in `reference/rust/PROFILE.md`, **NOT** a normative spec requirement.
@@ -92,7 +92,7 @@ Every legacy boundary leak between `docs/1-architecture/` and `docs/2-contracts-
 | Operation | Owner & Lane | Wire Representation | Notes |
 | :--- | :--- | :--- | :--- |
 | `RequestLogout` | **Engine** (`CONTROL` or engine `SESSION` lane, `"0x0002"` / `engine.logout`) | Engine session-lifecycle request | Triggers engine session teardown / logout fuse notification to the template. |
-| Remaining Meta variants (`SendChatMessage`, `MoveInventoryItem`, `EquipItem`, guilds, parties, friends, loot votes, moderation, LFG, recovery inbox) | **ARPG Template** (`META` lane + `GameMetaCommand`) | `game_meta_payload: bytes` (`META`) and `MeshInternalEvent::GameMetaCommand` -> callback #11 `apply_meta_command` | Engine Edge Node authenticates/injects trusted `character_id` and forwards opaque bytes to Meta Platform; durable state mutations back to live entities dispatch via `GameMetaCommand` without exposing domain schemas to the engine. |
+| Remaining Meta variants (`SendChatMessage`, `MoveInventoryItem`, `EquipItem`, guilds, parties, friends, loot votes, moderation, LFG, recovery inbox) | **ARPG Template** (`META` lane + `GameMetaCommand`) | `game_meta_payload: bytes` (`META`) and `MeshInternalEvent::GameMetaCommand` -> callback #14 `apply_meta_command` | Engine Edge Node authenticates/injects trusted `character_id` and forwards opaque bytes to Meta Platform; durable state mutations back to live entities dispatch via `GameMetaCommand` without exposing domain schemas to the engine. |
 
 ---
 

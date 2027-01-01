@@ -522,7 +522,7 @@ class IdempotencyLedger:
 
 
 class EventDedupeRing:
-    """Bounded transferable dedupe ring keyed by event_id with skew guard, max(recorded, issued) TTL, and fail-closed overflow latch."""
+    """Bounded transferable dedupe ring keyed by event_id with skew guard, max(recorded, issued) TTL, per-entity & global fail-closed latches."""
 
     def __init__(
         self,
@@ -531,12 +531,14 @@ class EventDedupeRing:
     ) -> None:
         self.capacity = capacity
         self.ttl_ticks = ttl_ticks
-        self.entries: OrderedDict[str, tuple[int, int, int]] = OrderedDict()  # event_id -> (entity_id, recorded_tick, expires_at_tick)
+        # event_id -> (entity_id, recorded_tick, issued_tick, expires_at_tick)
+        self.entries: OrderedDict[str, tuple[int, int, int, int]] = OrderedDict()
         self.ring_saturation_latch_expires_at_tick: int | None = None
+        self.entity_event_dedupe_latches: dict[int, int] = {}
 
     def evict_expired(self, current_tick: int) -> int:
         evicted = 0
-        expired_ids = [eid for eid, (_, _, exp) in self.entries.items() if current_tick >= exp]
+        expired_ids = [eid for eid, (_, _, _, exp) in self.entries.items() if current_tick >= exp]
         for eid in expired_ids:
             del self.entries[eid]
             evicted += 1
@@ -545,6 +547,9 @@ class EventDedupeRing:
             and current_tick >= self.ring_saturation_latch_expires_at_tick
         ):
             self.ring_saturation_latch_expires_at_tick = None
+        expired_ents = [ent_id for ent_id, exp in self.entity_event_dedupe_latches.items() if current_tick >= exp]
+        for ent_id in expired_ents:
+            del self.entity_event_dedupe_latches[ent_id]
         return evicted
 
     def try_record(self, current_tick: int, issued_tick: int, event_id: str, entity_id: int) -> str:
@@ -555,6 +560,9 @@ class EventDedupeRing:
         self.evict_expired(current_tick)
         if event_id in self.entries:
             return "Duplicate"
+        ent_latch = self.entity_event_dedupe_latches.get(entity_id)
+        if ent_latch is not None and current_tick < ent_latch:
+            return "QueueFull"
         if (
             self.ring_saturation_latch_expires_at_tick is not None
             and current_tick < self.ring_saturation_latch_expires_at_tick
@@ -563,13 +571,13 @@ class EventDedupeRing:
         if len(self.entries) >= self.capacity:
             return "QueueFull"
         expires_at = max(current_tick, issued_tick) + self.ttl_ticks
-        self.entries[event_id] = (entity_id, current_tick, expires_at)
+        self.entries[event_id] = (entity_id, current_tick, issued_tick, expires_at)
         return "Inserted"
 
     def export_for_entity(self, entity_id: int) -> list[dict[str, Any]]:
         out = [
-            {"event_id": eid, "entity_id": ent_id, "recorded_tick": rtick}
-            for eid, (ent_id, rtick, _) in self.entries.items()
+            {"event_id": eid, "entity_id": ent_id, "recorded_tick": rtick, "issued_tick": itick}
+            for eid, (ent_id, rtick, itick, _) in self.entries.items()
             if ent_id == entity_id
         ]
         out.sort(key=lambda e: (e["recorded_tick"], e["event_id"]))
@@ -579,23 +587,79 @@ class EventDedupeRing:
         self, entity_id: int, max_entries: int = 64
     ) -> tuple[list[dict[str, Any]], int | None]:
         items = [
-            (rtick, eid, ent_id, exp)
-            for eid, (ent_id, rtick, exp) in self.entries.items()
+            (rtick, eid, ent_id, itick, exp)
+            for eid, (ent_id, rtick, itick, exp) in self.entries.items()
             if ent_id == entity_id
         ]
         items.sort(key=lambda t: (t[0], t[1]))
-        latch_exp = self.ring_saturation_latch_expires_at_tick
+        latch_exp = self.entity_event_dedupe_latches.get(entity_id)
+        if self.ring_saturation_latch_expires_at_tick is not None:
+            latch_exp = max(latch_exp or 0, self.ring_saturation_latch_expires_at_tick)
         if len(items) > max_entries:
             omitted = items[:-max_entries]
             kept = items[-max_entries:]
-            max_omitted = max(t[3] for t in omitted)
+            max_omitted = max(t[4] for t in omitted)
             latch_exp = max(latch_exp or 0, max_omitted)
         else:
             kept = items
         return (
-            [{"event_id": eid, "entity_id": ent_id, "recorded_tick": rtick} for rtick, eid, ent_id, _ in kept],
+            [
+                {"event_id": eid, "entity_id": ent_id, "recorded_tick": rtick, "issued_tick": itick}
+                for rtick, eid, ent_id, itick, _ in kept
+            ],
             latch_exp,
         )
+
+    def import_entity_entries(
+        self,
+        entity_id: int,
+        entries: list[dict[str, Any]],
+        current_tick: int,
+        entity_latch_expires_at_tick: int | None = None,
+    ) -> dict[str, Any]:
+        """Per-entity handoff import: NEVER latches the receiver's global EventDedupeRing."""
+        self.evict_expired(current_tick)
+        ent_latch = self.entity_event_dedupe_latches.get(entity_id)
+        if entity_latch_expires_at_tick is not None and entity_latch_expires_at_tick > current_tick:
+            ent_latch = max(ent_latch or 0, entity_latch_expires_at_tick)
+        imported = duplicates = expired = queue_full = 0
+        max_omitted_expiry: int | None = None
+        ordered = sorted(entries, key=lambda e: (e["recorded_tick"], e["event_id"]))
+        for entry in ordered:
+            eid = entry["event_id"]
+            ent_id = entry["entity_id"]
+            rtick = entry["recorded_tick"]
+            itick = entry.get("issued_tick", rtick)
+            exp = max(rtick, itick) + self.ttl_ticks
+            if current_tick >= exp:
+                expired += 1
+                continue
+            if eid in self.entries:
+                duplicates += 1
+                continue
+            if len(self.entries) >= self.capacity:
+                queue_full += 1
+                max_omitted_expiry = max(max_omitted_expiry or 0, exp)
+                continue
+            self.entries[eid] = (ent_id, rtick, itick, exp)
+            imported += 1
+        if max_omitted_expiry is not None:
+            ent_latch = max(ent_latch or 0, max_omitted_expiry)
+        if ent_latch is not None and ent_latch > current_tick:
+            self.entity_event_dedupe_latches[entity_id] = ent_latch
+        if imported > 0:
+            reordered = sorted(self.entries.items(), key=lambda kv: (kv[1][3], kv[1][1], kv[0]))
+            self.entries = OrderedDict(reordered)
+        out: dict[str, Any] = {
+            "imported": imported,
+            "duplicates": duplicates,
+            "expired": expired,
+            "queue_full": queue_full,
+            "global_ring_latched": self.ring_saturation_latch_expires_at_tick is not None,
+        }
+        if ent_latch is not None and ent_latch > current_tick:
+            out["entity_event_dedupe_latch_expires_at_tick"] = ent_latch
+        return out
 
     def import_entries(
         self,
@@ -627,7 +691,7 @@ class EventDedupeRing:
                 queue_full += 1
                 max_omitted_expiry = max(max_omitted_expiry or 0, exp)
                 continue
-            self.entries[eid] = (ent_id, rtick, exp)
+            self.entries[eid] = (ent_id, rtick, itick, exp)
             imported += 1
         if max_omitted_expiry is not None:
             self.ring_saturation_latch_expires_at_tick = max(
@@ -635,7 +699,7 @@ class EventDedupeRing:
             )
         # Restore ascending (expires_at_tick, recorded_tick, event_id) order.
         if imported > 0:
-            reordered = sorted(self.entries.items(), key=lambda kv: (kv[1][2], kv[1][1], kv[0]))
+            reordered = sorted(self.entries.items(), key=lambda kv: (kv[1][3], kv[1][1], kv[0]))
             self.entries = OrderedDict(reordered)
         out: dict[str, Any] = {
             "imported": imported,
@@ -682,6 +746,25 @@ def derive_event_id(
 
 def derive_impact_id(actor_id: int, impact_sequence: int, current_tick: int) -> str:
     raw = b"SMA-IMPACT-V1" + struct.pack("<QIQ", actor_id, impact_sequence, current_tick)
+    digest = bytearray(hashlib.sha256(raw).digest()[:16])
+    digest[6] = (digest[6] & 0x0F) | 0x50
+    digest[8] = (digest[8] & 0x3F) | 0x80
+    return str(uuid.UUID(bytes=bytes(digest)))
+
+
+def derive_zone_hit_id(
+    zone_id: int,
+    pulse_index: int,
+    victim_id: int,
+    logical_event_id: str | None = None,
+    logical_zone_ordinal: int = 0,
+) -> str:
+    """Unified ZoneActor hit impact_id (projectiles.md §1.1, §3.2 & interface.md §2.1)."""
+    if logical_event_id is not None:
+        head = b"\x01" + uuid.UUID(logical_event_id).bytes + struct.pack("<H", logical_zone_ordinal)
+    else:
+        head = b"\x00" + struct.pack("<Q", zone_id)
+    raw = b"SMA-ZONE-HIT-V1" + head + struct.pack("<IQ", pulse_index, victim_id)
     digest = bytearray(hashlib.sha256(raw).digest()[:16])
     digest[6] = (digest[6] & 0x0F) | 0x50
     digest[8] = (digest[8] & 0x3F) | 0x80
@@ -1899,8 +1982,9 @@ def simulate_handoff_lease(
     receiver_alive: bool = True,
     retry_recovery_tick: int | None = None,
     peer_committed: bool | None = None,
+    controller_probe_tick: int | None = None,
 ) -> dict[str, Any]:
-    """Model entity-handoff.md §3 / projectile-handoff.md §3 with guaranteed terminal link-loss adjudication."""
+    """Model entity-handoff.md §3 / projectile-handoff.md §3 with explicit probe schedule & guaranteed terminal adjudication."""
     prepare_expiry_tick = commit_tick + PREPARE_SHADOW_TTL_TICKS
     if ack_arrival_tick is None:
         return {
@@ -1944,6 +2028,30 @@ def simulate_handoff_lease(
                 "final_owner": "Receiver",
                 "session_reconnect_required": False,
             }
+        return {
+            "prepare_expiry_tick": prepare_expiry_tick,
+            "sender_action": "RolledBackOnRejectViaControllerProbe",
+            "peer_status": "NotCommitted",
+            "commit_ack_accepted": False,
+            "final_owner": "Sender",
+            "session_reconnect_required": False,
+        }
+    if not receiver_alive:
+        return {
+            "prepare_expiry_tick": prepare_expiry_tick,
+            "sender_action": "DiscardedOnReceiverCrash",
+            "peer_status": "ReceiverDead",
+            "commit_ack_accepted": None,
+            "final_owner": "Discarded",
+            "session_reconnect_required": True,
+        }
+    # If Controller probe arrives strictly BEFORE delayed recovery, negative adjudication fences the shadow first!
+    if (
+        commit_arrival_tick is None
+        and retry_recovery_tick is not None
+        and controller_probe_tick is not None
+        and controller_probe_tick < retry_recovery_tick
+    ):
         return {
             "prepare_expiry_tick": prepare_expiry_tick,
             "sender_action": "RolledBackOnRejectViaControllerProbe",
@@ -2040,26 +2148,213 @@ def simulate_handoff_probe_commit_race(
     }
 
 
+def simulate_handoff_merge_successor_query(
+    *,
+    handoff_id: str,
+    handoff_seq: int,
+    entity_id: int,
+    initial_peer_arbiter_id: int,
+    merged_successors: list[dict[str, Any]],  # [{"retired": B, "absorbing": C, "merged_at_tick": T}, ...]
+    live_arbiters: list[int],
+    recycled_arbiters: list[int],
+    query_tick: int,
+    target_live_ownership: dict[int, dict[int, int]],  # arbiter_id -> {entity_id: handoff_seq}
+    target_completed_handoffs: dict[int, dict[str, dict[str, Any]]],  # arbiter_id -> {handoff_id: entry}
+    cache_ttl_ticks: int = COMPLETED_HANDOFF_CACHE_TTL_TICKS,
+) -> dict[str, Any]:
+    """Composition test: A commits to B -> B merges into C (and optionally D) -> B recycled -> Controller follows transitive merged_successor."""
+    succ_map: dict[int, tuple[int, int]] = {
+        int(e["retired"]): (int(e["absorbing"]), int(e["merged_at_tick"]))
+        for e in merged_successors
+    }
+    cur = initial_peer_arbiter_id
+    visited: set[int] = set()
+    hop_chain: list[int] = [cur]
+    while cur in succ_map and cur not in visited:
+        nxt, merged_at = succ_map[cur]
+        if (query_tick - merged_at) > cache_ttl_ticks:
+            break
+        visited.add(cur)
+        cur = nxt
+        hop_chain.append(cur)
+
+    probed_recycled = cur in recycled_arbiters
+    if probed_recycled or cur not in live_arbiters:
+        return {
+            "resolved_peer_arbiter_id": None,
+            "hop_chain": hop_chain,
+            "probed_recycled_arbiter": False,
+            "peer_status": "ReceiverDead",
+            "final_owner": "Discarded",
+            "dual_ownership": False,
+        }
+
+    # Check BOTH live authoritative ownership (matching handoff_seq) AND completed_handoffs (accepted == True)
+    owns_live = target_live_ownership.get(cur, {}).get(entity_id) == handoff_seq
+    cached = target_completed_handoffs.get(cur, {}).get(handoff_id)
+    cached_ok = (cached is not None) and bool(cached.get("accepted")) and (
+        query_tick - int(cached["completed_tick"]) <= cache_ttl_ticks
+    )
+    if owns_live or cached_ok:
+        return {
+            "resolved_peer_arbiter_id": cur,
+            "hop_chain": hop_chain,
+            "probed_recycled_arbiter": False,
+            "peer_status": "Committed",
+            "final_owner": f"Arbiter_{cur}",
+            "confirmed_via": "live_ownership" if owns_live else "completed_handoffs",
+            "dual_ownership": False,
+        }
+    return {
+        "resolved_peer_arbiter_id": cur,
+        "hop_chain": hop_chain,
+        "probed_recycled_arbiter": False,
+        "peer_status": "NotCommitted",
+        "final_owner": "Sender",
+        "confirmed_via": None,
+        "dual_ownership": False,
+    }
+
+
+def simulate_merge_source_frozen_rejects_third_party(
+    *,
+    entity_id: int,
+    handoff_id: str,
+    handoff_seq: int,
+    freeze_tick: int,
+    inbound_prepare_tick: int | None,
+    inbound_commit_tick: int | None,
+) -> dict[str, Any]:
+    """Composition test: retiring B in CutoverFrozen aborts inbound shadows and rejects 3rd-party Prepare/Commit cleanly."""
+    retiring_frozen = True
+    shadow_active = True
+    inbound_aborted_on_freeze = False
+    prepare_reply: dict[str, Any] | None = None
+    commit_ack_accepted: bool | None = None
+    retiring_owns = False
+    third_party_owns = True  # Sender retains ownership until CommitAck(accepted=True)
+
+    # At freeze_tick (before emitting MergeSourceFrozen), retiring B aborts all uncommitted inbound shadows.
+    if retiring_frozen and shadow_active:
+        shadow_active = False
+        inbound_aborted_on_freeze = True
+    if inbound_prepare_tick is not None and inbound_prepare_tick >= freeze_tick:
+        prepare_reply = {"accepted": False, "reject_reason": "TopologyMismatch"}
+    if inbound_commit_tick is not None and inbound_commit_tick >= freeze_tick:
+        commit_ack_accepted = False
+    return {
+        "entity_id": entity_id,
+        "handoff_id": handoff_id,
+        "handoff_seq": handoff_seq,
+        "inbound_aborted_on_freeze": inbound_aborted_on_freeze,
+        "prepare_reply": prepare_reply,
+        "commit_ack_accepted": commit_ack_accepted,
+        "lost_entity": (not retiring_owns) and (not third_party_owns),
+        "dual_ownership": retiring_owns and third_party_owns,
+        "final_owner": "ThirdPartySender",
+    }
+
+
+def simulate_completed_handoffs_cache_full(
+    *,
+    max_entries: int,
+    ttl_ticks: int,
+    existing_completed_ticks: list[int],
+    prepare_tick: int,
+) -> dict[str, Any]:
+    """Strict TTL eviction: unexpired full cache rejects new Prepare with CacheFull (never evicting unexpired entries)."""
+    unexpired = [t for t in existing_completed_ticks if (prepare_tick - t) <= ttl_ticks]
+    evicted = len(existing_completed_ticks) - len(unexpired)
+    if len(unexpired) >= max_entries:
+        return {
+            "evicted_expired_count": evicted,
+            "remaining_unexpired_count": len(unexpired),
+            "prepare_accepted": False,
+            "reject_reason": "CacheFull",
+        }
+    return {
+        "evicted_expired_count": evicted,
+        "remaining_unexpired_count": len(unexpired),
+        "prepare_accepted": True,
+        "reject_reason": "None",
+    }
+
+
+def simulate_deferred_claim_outcomes(
+    *,
+    start_tick: int,
+    claim_window_ticks: int,
+    winner_event_id: str,
+    winner_entity_id: int,
+    loser_event_id: str,
+    loser_entity_id: int,
+    retry_winner_at_tick: int,
+    retry_loser_at_tick: int,
+    loser_reason_code: int = 0x0103,
+) -> dict[str, Any]:
+    """Model ActionOutcome.deferred_pending -> proposal_accepts / proposal_rejections -> exact 1 terminal response + cached replay."""
+    resolve_tick = start_tick + claim_window_ticks
+    deferred_in_progress: set[str] = {winner_event_id, loser_event_id}
+    ledger: dict[tuple[str, int], int] = {}
+    emitted: list[dict[str, Any]] = []
+    premature_acks_before_resolve = 0
+    retry_winner_result = None
+    retry_loser_result = None
+
+    for t in range(start_tick, max(resolve_tick, retry_winner_at_tick, retry_loser_at_tick) + 1):
+        if t == retry_winner_at_tick:
+            if winner_event_id in deferred_in_progress:
+                retry_winner_result = "CoalescedPending"
+            elif (winner_event_id, winner_entity_id) in ledger:
+                retry_winner_result = f"ReplayedAck:{ledger[(winner_event_id, winner_entity_id)]}"
+        if t == retry_loser_at_tick:
+            if loser_event_id in deferred_in_progress:
+                retry_loser_result = "CoalescedPending"
+            elif (loser_event_id, loser_entity_id) in ledger:
+                retry_loser_result = f"ReplayedReject:0x{ledger[(loser_event_id, loser_entity_id)]:04x}"
+        if t == resolve_tick:
+            deferred_in_progress.discard(winner_event_id)
+            deferred_in_progress.discard(loser_event_id)
+            ledger[(winner_event_id, winner_entity_id)] = 0
+            ledger[(loser_event_id, loser_entity_id)] = loser_reason_code
+            emitted.append({"tick": t, "kind": "ActionAck", "event_id": winner_event_id, "target_entity": winner_entity_id, "outcome_code": 0})
+            emitted.append({"tick": t, "kind": "ActionFailed", "event_id": loser_event_id, "target_entity": loser_entity_id, "outcome_code": loser_reason_code})
+        if t < resolve_tick:
+            premature_acks_before_resolve += sum(1 for m in emitted if m["kind"] == "ActionAck")
+
+    return {
+        "resolve_tick": resolve_tick,
+        "premature_acks_before_resolve": premature_acks_before_resolve,
+        "winner_acks": sum(1 for m in emitted if m["event_id"] == winner_event_id and m["kind"] == "ActionAck"),
+        "loser_rejects": sum(1 for m in emitted if m["event_id"] == loser_event_id and m["kind"] == "ActionFailed"),
+        "winner_outcome_code": ledger[(winner_event_id, winner_entity_id)],
+        "loser_outcome_code": ledger[(loser_event_id, loser_entity_id)],
+        "retry_winner_result": retry_winner_result,
+        "retry_loser_result": retry_loser_result,
+    }
+
+
 def evaluate_event_bus_fence(
     *,
     fences: list[dict[str, Any]],
-    current_epoch_by_cell: dict[int, int],
+    current_epoch_by_cell: dict[tuple[int, int], int],
     record: dict[str, Any],
 ) -> str:
-    """Consumer-side OwnershipEpochFence check preserving valid lagged backlog while rejecting zombie writes."""
+    """Consumer-side durable OwnershipEpochFence check keyed by (stack_id, cell_id, fenced_epoch)."""
+    stack_id = int(record["stack_id"])
     cell_id = int(record["cell_id"])
     epoch = int(record["ownership_epoch"])
     tick = int(record["tick"])
-    cur_epoch = current_epoch_by_cell[cell_id]
+    cur_epoch = current_epoch_by_cell[(stack_id, cell_id)]
     if epoch > cur_epoch:
         return "DeferredFutureEpoch"
     if epoch == cur_epoch:
         return "Accepted"
     cutoff_map = {
-        (int(f["cell_id"]), int(f["fenced_epoch"])): int(f["max_valid_tick"])
+        (int(f["stack_id"]), int(f["cell_id"]), int(f["fenced_epoch"])): int(f["max_valid_tick"])
         for f in fences
     }
-    max_valid = cutoff_map.get((cell_id, epoch))
+    max_valid = cutoff_map.get((stack_id, cell_id, epoch))
     if max_valid is not None and tick <= max_valid:
         return "Accepted"
     return "RejectedFenced"
@@ -2140,7 +2435,9 @@ class SplitMergeSimulator:
         split_promoted_emitted_tick: int | None = None
         source_frozen_emitted_tick: int | None = None
         source_frozen_received_at_ctrl = False
+        source_frozen_proof_evaluated = False
         source_frozen_proof_matched = False
+        received_sf_proof: dict[str, Any] | None = None
         parent_self_unfroze = False
         child_simulated_early = False
         raft_outcome: str | None = None
@@ -2175,22 +2472,25 @@ class SplitMergeSimulator:
             if parent_state == "CutoverFrozen" and t == src_commit_tick and buffered_proposal_count > 0:
                 # Forwarding path executes pre-token-bucket (0 tokens debited).
                 parent_tokens_charged_count += 0
-            # 2. SourceFrozen message arrives at Controller asynchronously with proof tuple validation
-            if source_frozen_emitted_tick is not None and sf_ack_tick is not None and t >= sf_ack_tick:
+            # 2. Store SourceFrozen proof on arrival (do NOT prematurely reject while final_wal_seq is still None!)
+            if source_frozen_emitted_tick is not None and sf_ack_tick is not None and t >= sf_ack_tick and not source_frozen_received_at_ctrl:
                 source_frozen_received_at_ctrl = True
-                if source_frozen_proof is None:
-                    source_frozen_proof_matched = True
-                else:
-                    source_frozen_proof_matched = (
-                        source_frozen_proof.get("topology_epoch") == topology_epoch
-                        and source_frozen_proof.get("cutover_tick") == cutover_tick
-                        and source_frozen_proof.get("final_wal_tick") == cutover_tick - 1
-                        and final_wal_seq is not None
-                        and source_frozen_proof.get("final_wal_seq") == final_wal_seq
-                    )
+                received_sf_proof = source_frozen_proof
             # 3. Delayed final WAL arrives at child asynchronously
             if t == wal_ready_tick and delayed_final_wal_parts:
                 _ingest(delayed_final_wal_parts)
+            # Evaluate SourceFrozen proof ONLY once BOTH SourceFrozen AND final WAL (cutover_tick - 1) have arrived!
+            if source_frozen_received_at_ctrl and final_wal_seq is not None and not source_frozen_proof_evaluated:
+                source_frozen_proof_evaluated = True
+                if received_sf_proof is None:
+                    source_frozen_proof_matched = True
+                else:
+                    source_frozen_proof_matched = (
+                        received_sf_proof.get("topology_epoch") == topology_epoch
+                        and received_sf_proof.get("cutover_tick") == cutover_tick
+                        and received_sf_proof.get("final_wal_tick") == cutover_tick - 1
+                        and received_sf_proof.get("final_wal_seq") == final_wal_seq
+                    )
             # 4. Child emits SplitPromoted ONLY once Commit arrived AND contiguous final WAL applied
             if child_state == "WaitingFinalWal" and t >= dst_commit_tick and last_applied_tick == cutover_tick - 1:
                 child_state = "AwaitingCommitDecision"
@@ -2199,14 +2499,14 @@ class SplitMergeSimulator:
             if raft_outcome is None:
                 elapsed_wait = t - cutover_tick
                 proof_ok = (not require_source_frozen) or (
-                    source_frozen_received_at_ctrl and source_frozen_proof_matched
+                    source_frozen_received_at_ctrl and source_frozen_proof_evaluated and source_frozen_proof_matched
                 )
                 if controller_decision == "abort" and t >= ctrl_decide_tick:
                     raft_outcome = "Aborted"
                     raft_decided_tick = t
                     compensating_epoch = comp_epoch
                     final_owner = "ParentArbiter"
-                elif source_frozen_received_at_ctrl and not source_frozen_proof_matched and require_source_frozen:
+                elif source_frozen_proof_evaluated and not source_frozen_proof_matched and require_source_frozen:
                     raft_outcome = "Aborted"
                     raft_decided_tick = t
                     compensating_epoch = comp_epoch
@@ -2311,6 +2611,9 @@ class SplitMergeSimulator:
         cutover_timeout_ticks: int = SPLIT_CUTOVER_TIMEOUT_TICKS,
         require_source_frozen: bool = True,
         next_topology_epoch: int | None = None,
+        ledger_future_skew_ticks: int = 0,
+        completed_handoffs_union_count: int = 0,
+        completed_handoffs_max_entries: int = COMPLETED_HANDOFF_CACHE_MAX_ENTRIES,
     ) -> dict[str, Any]:
         # Map entity_id -> record for collision vs exact committed_handoff_seqs reconciliation
         abs_by_id = {e["entity_id"]: e for e in absorbing_entities}
@@ -2342,7 +2645,9 @@ class SplitMergeSimulator:
                 "true_collision_entity_ids": true_collisions,
                 "reconciled_handoffs": reconciled_handoffs,
                 "merge_ready_emitted": False,
+                "merge_promoted_emitted": False,
                 "abort_emitted": True,
+                "pre_commit_abort_reason": None,
                 "source_frozen_received_at_controller": False,
                 "source_frozen_proof_matched": False,
                 "absorbing_own_entities_simulated_ticks": 0,
@@ -2410,8 +2715,11 @@ class SplitMergeSimulator:
         handoffs_paused_observed = False
         source_frozen_emitted_tick: int | None = None
         source_frozen_received_at_ctrl = False
+        source_frozen_proof_evaluated = False
         source_frozen_proof_matched = False
+        received_sf_proof: dict[str, Any] | None = None
         merge_promoted_emitted_tick: int | None = None
+        pre_commit_abort_reason: str | None = None
         absorbing_own_entities_simulated_ticks = 0
         dual_ownership_ticks = 0
         raft_outcome: str | None = None
@@ -2438,34 +2746,53 @@ class SplitMergeSimulator:
                 retiring_state = "CutoverFrozen"
                 source_frozen_emitted_tick = t
                 handoffs_paused_observed = True
-            if source_frozen_emitted_tick is not None and sf_ack_tick is not None and t >= sf_ack_tick:
+            if source_frozen_emitted_tick is not None and sf_ack_tick is not None and t >= sf_ack_tick and not source_frozen_received_at_ctrl:
                 source_frozen_received_at_ctrl = True
-                if source_frozen_proof is None:
+                received_sf_proof = source_frozen_proof
+            if t == wal_ready_tick and delayed_parts:
+                _ingest(delayed_parts)
+            # Evaluate SourceFrozen proof ONLY once BOTH SourceFrozen AND final WAL (cutover_tick - 1) have arrived!
+            if source_frozen_received_at_ctrl and final_wal_seq is not None and not source_frozen_proof_evaluated:
+                source_frozen_proof_evaluated = True
+                if received_sf_proof is None:
                     source_frozen_proof_matched = True
                 else:
                     source_frozen_proof_matched = (
-                        source_frozen_proof.get("topology_epoch") == topology_epoch
-                        and source_frozen_proof.get("cutover_tick") == cutover_tick
-                        and source_frozen_proof.get("final_wal_tick") == cutover_tick - 1
-                        and final_wal_seq is not None
-                        and source_frozen_proof.get("final_wal_seq") == final_wal_seq
+                        received_sf_proof.get("topology_epoch") == topology_epoch
+                        and received_sf_proof.get("cutover_tick") == cutover_tick
+                        and received_sf_proof.get("final_wal_tick") == cutover_tick - 1
+                        and received_sf_proof.get("final_wal_seq") == final_wal_seq
                     )
-            if t == wal_ready_tick and delayed_parts:
-                _ingest(delayed_parts)
             if absorbing_staged_state == "WaitingFinalWal" and t >= dst_commit_tick and last_applied_tick == cutover_tick - 1:
-                absorbing_staged_state = "AwaitingCommitDecision"
-                merge_promoted_emitted_tick = t
-                handoffs_paused_observed = True
+                # Pre-commit validation BEFORE emitting MergePromoted / Raft commit!
+                if ledger_future_skew_ticks > MAX_FUTURE_SKEW_TICKS:
+                    pre_commit_abort_reason = "ClockSkewExceeded"
+                    absorbing_staged_state = "Discarded"
+                    buffered_rejected_topology_changed = buffered_accepted
+                    raft_outcome = "Aborted"
+                    raft_decided_tick = t
+                    compensating_epoch = comp_epoch
+                elif completed_handoffs_union_count > completed_handoffs_max_entries:
+                    pre_commit_abort_reason = "CacheFull"
+                    absorbing_staged_state = "Discarded"
+                    buffered_rejected_topology_changed = buffered_accepted
+                    raft_outcome = "Aborted"
+                    raft_decided_tick = t
+                    compensating_epoch = comp_epoch
+                else:
+                    absorbing_staged_state = "AwaitingCommitDecision"
+                    merge_promoted_emitted_tick = t
+                    handoffs_paused_observed = True
             if raft_outcome is None:
                 elapsed_wait = t - cutover_tick
                 proof_ok = (not require_source_frozen) or (
-                    source_frozen_received_at_ctrl and source_frozen_proof_matched
+                    source_frozen_received_at_ctrl and source_frozen_proof_evaluated and source_frozen_proof_matched
                 )
                 if controller_decision == "abort" and t >= ctrl_decide_tick:
                     raft_outcome = "Aborted"
                     raft_decided_tick = t
                     compensating_epoch = comp_epoch
-                elif source_frozen_received_at_ctrl and not source_frozen_proof_matched and require_source_frozen:
+                elif source_frozen_proof_evaluated and not source_frozen_proof_matched and require_source_frozen:
                     raft_outcome = "Aborted"
                     raft_decided_tick = t
                     compensating_epoch = comp_epoch
@@ -2510,7 +2837,9 @@ class SplitMergeSimulator:
                 "true_collision_entity_ids": [],
                 "reconciled_handoffs": reconciled_handoffs,
                 "merge_ready_emitted": True,
+                "merge_promoted_emitted": merge_promoted_emitted_tick is not None,
                 "abort_emitted": True,
+                "pre_commit_abort_reason": pre_commit_abort_reason,
                 "source_frozen_received_at_controller": source_frozen_received_at_ctrl,
                 "source_frozen_proof_matched": source_frozen_proof_matched,
                 "absorbing_own_entities_simulated_ticks": absorbing_own_entities_simulated_ticks,
@@ -2542,13 +2871,13 @@ class SplitMergeSimulator:
             else:
                 merged_entities[eid] = rec
         ghost_overlap = bool(ghosts & set(merged_entities.keys()))
-        # Genuine zone deduplication by BOTH zone_id AND logical_event_id (lowest zone_id retained for wide zones!).
+        # Genuine zone deduplication by BOTH zone_id AND (logical_event_id, logical_zone_ordinal)!
         dedup_attached: dict[int, dict[str, Any]] = {}
         for z in sorted(attached_zones, key=lambda item: item["zone_id"]):
             if z["attached_entity"] in merged_entities and z["zone_id"] not in dedup_attached:
                 dedup_attached[z["zone_id"]] = z
         dedup_static: dict[int, dict[str, Any]] = {}
-        seen_logical_event_ids: dict[str, int] = {}
+        seen_logical_keys: dict[tuple[str, int], int] = {}
         duplicate_static_non_clipped = False
         for z in sorted(static_zones, key=lambda item: item["zone_id"]):
             if z["attached_entity"] is not None:
@@ -2560,15 +2889,20 @@ class SplitMergeSimulator:
                 continue
             logical_eid = z.get("logical_event_id")
             if logical_eid is not None:
-                if logical_eid in seen_logical_event_ids:
-                    # Replicated wide local_clipped_only zone from same GlobalEventEnvelope collapses to canonical lowest zone_id!
+                logical_key = (logical_eid, int(z.get("logical_zone_ordinal", 0)))
+                if logical_key in seen_logical_keys:
+                    # Replicated wide local_clipped_only zone from same (logical_event_id, logical_zone_ordinal) collapses to canonical lowest zone_id!
                     continue
-                seen_logical_event_ids[logical_eid] = zid
+                seen_logical_keys[logical_key] = zid
             dedup_static[zid] = z
         attached_ids = sorted(dedup_attached.keys())
         static_ids = sorted(dedup_static.keys())
-        # Verify no duplicate logical_event_id survives and no non-clipped duplicate zone_id was supplied.
-        surviving_logical = [z.get("logical_event_id") for z in dedup_static.values() if z.get("logical_event_id") is not None]
+        # Verify no duplicate (logical_event_id, logical_zone_ordinal) survives and no non-clipped duplicate zone_id was supplied.
+        surviving_logical = [
+            (z.get("logical_event_id"), int(z.get("logical_zone_ordinal", 0)))
+            for z in dedup_static.values()
+            if z.get("logical_event_id") is not None
+        ]
         single_owner_zone_pulse = (
             (not duplicate_static_non_clipped)
             and (len(static_ids) == len(set(static_ids)))
@@ -2579,7 +2913,9 @@ class SplitMergeSimulator:
             "true_collision_entity_ids": [],
             "reconciled_handoffs": reconciled_handoffs,
             "merge_ready_emitted": True,
+            "merge_promoted_emitted": merge_promoted_emitted_tick is not None,
             "abort_emitted": False,
+            "pre_commit_abort_reason": None,
             "source_frozen_received_at_controller": source_frozen_received_at_ctrl,
             "source_frozen_proof_matched": source_frozen_proof_matched,
             "absorbing_own_entities_simulated_ticks": absorbing_own_entities_simulated_ticks,
@@ -2620,19 +2956,28 @@ class SplitMergeSimulator:
         clock_freezes_on_pause: bool = False,
         sticky_fence: bool = True,
         readmit_at_ms: int | None = None,
+        readmit_request_sent_ms: int | None = None,
+        readmit_ownership_epoch: int | None = None,
+        readmit_grant_seq: int | None = None,
+        initial_ownership_epoch: int = 1,
+        initial_grant_seq: int = 1,
         pre_flush_check: bool = True,
         post_entry_pause_at_ms: int | None = None,
         post_entry_pause_ms: int = 0,
         observe_duration_ms: int | None = None,
         step_ms: int = 10,
     ) -> dict[str, Any]:
-        """Independent two-clock heartbeat-lease simulator (suspend-aware clock, sticky LeaseFenced, Step 9 pre-flush check)."""
-        # Bootstrap: AssignJurisdiction initializes last_acked_sent_monotonic_ms = current_host_monotonic_ms.
+        """Independent two-clock heartbeat-lease simulator (Step-0 before Step-2, freshness-checked grants, sticky LeaseFenced, Step 9 pre-flush check)."""
+        # Bootstrap: AssignJurisdiction initializes last_acked_sent_monotonic_ms = acked_sent_monotonic_ms (send time, never receipt time).
         arb_ms = arbiter_clock_ms
         ctrl_start_ms = controller_clock_ms
         last_acked_sent_ms = arb_ms
         lease_expires_host_ms = last_acked_sent_ms + lease_duration_ms
         lease_fenced = False
+        local_ownership_epoch = initial_ownership_epoch
+        last_grant_seq = initial_grant_seq
+        readmit_grant_accepted: bool | None = None
+        readmit_reject_reason: str | None = None
         dropped_outbound_flushes = 0
         stale_outputs_after_reassign = 0
         sim_tick = 0
@@ -2690,6 +3035,24 @@ class SplitMergeSimulator:
                     pending_acks.append((t_ms + ack_delivery_delay_ms, arb_ms))
                 next_hb_t += heartbeat_cadence_ms
 
+            grace_ok = True if election_duration_ms == 0 else (t_ms >= election_end_t + new_leader_grace_ms)
+            ctrl_reassigned = (t_ms >= election_end_t) and grace_ok and ((ctrl_ms - ctrl_last_hb_ms) >= reassign_lease_ms)
+            if ctrl_reassigned and controller_reassigned_at_ms is None:
+                controller_reassigned_at_ms = t_ms
+
+            # Step 9 pre-flush lease check on resume immediately after a mid-tick post-entry pause
+            if post_entry_pause_at_ms is not None and t_ms == post_entry_pause_at_ms + post_entry_pause_ms:
+                if pre_flush_check and use_host_monotonic_clock and arb_ms >= lease_expires_host_ms:
+                    dropped_outbound_flushes += 1
+                    lease_fenced = True
+                elif ctrl_reassigned and not lease_fenced:
+                    stale_outputs_after_reassign += 1
+
+            # Step 0 lease fence check STRICTLY BEFORE Step 2 HeartbeatAck processing
+            # (guarantees an ACK arriving at exact 10,000 ms latches sticky LeaseFenced!).
+            if use_host_monotonic_clock and arb_ms >= lease_expires_host_ms:
+                lease_fenced = True
+
             # Step 2 (Controller TCP channel) ALWAYS drains when not paused (even while LeaseFenced!)
             if not paused and not post_entry_paused:
                 if pending_acks:
@@ -2709,29 +3072,41 @@ class SplitMergeSimulator:
                             still_waiting.append((arr_t, sent_arb_ms))
                     pending_acks = still_waiting
                 if readmit_at_ms is not None and t_ms == readmit_at_ms:
-                    lease_fenced = False
-                    last_acked_sent_ms = arb_ms
-                    lease_expires_host_ms = last_acked_sent_ms + lease_duration_ms
+                    req_sent_arb_ms = (
+                        (arbiter_clock_ms + readmit_request_sent_ms)
+                        if readmit_request_sent_ms is not None
+                        else arb_ms
+                    )
+                    grant_epoch = (
+                        readmit_ownership_epoch
+                        if readmit_ownership_epoch is not None
+                        else (local_ownership_epoch + 1)
+                    )
+                    grant_seq = (
+                        readmit_grant_seq
+                        if readmit_grant_seq is not None
+                        else (last_grant_seq + 1)
+                    )
+                    if (arb_ms - req_sent_arb_ms) >= lease_duration_ms:
+                        readmit_grant_accepted = False
+                        readmit_reject_reason = "ExpiredGrant"
+                    elif grant_epoch <= local_ownership_epoch:
+                        readmit_grant_accepted = False
+                        readmit_reject_reason = "StaleOwnershipEpoch"
+                    elif grant_seq <= last_grant_seq:
+                        readmit_grant_accepted = False
+                        readmit_reject_reason = "StaleGrantSeq"
+                    else:
+                        readmit_grant_accepted = True
+                        readmit_reject_reason = None
+                        lease_fenced = False
+                        local_ownership_epoch = grant_epoch
+                        last_grant_seq = grant_seq
+                        # Bootstrap strictly from send time (never receipt time)!
+                        last_acked_sent_ms = req_sent_arb_ms
+                        lease_expires_host_ms = last_acked_sent_ms + lease_duration_ms
 
-            grace_ok = True if election_duration_ms == 0 else (t_ms >= election_end_t + new_leader_grace_ms)
-            ctrl_reassigned = (t_ms >= election_end_t) and grace_ok and ((ctrl_ms - ctrl_last_hb_ms) >= reassign_lease_ms)
-            if ctrl_reassigned and controller_reassigned_at_ms is None:
-                controller_reassigned_at_ms = t_ms
-
-            # Step 9 pre-flush lease check on resume immediately after a mid-tick post-entry pause
-            # (simulates Step 0 having passed prior to pause, then checking lease again before outbound flush!)
-            if post_entry_pause_at_ms is not None and t_ms == post_entry_pause_at_ms + post_entry_pause_ms:
-                if pre_flush_check and use_host_monotonic_clock and arb_ms >= lease_expires_host_ms:
-                    dropped_outbound_flushes += 1
-                    lease_fenced = True
-                elif ctrl_reassigned and not lease_fenced:
-                    stale_outputs_after_reassign += 1
-
-            # Check entry lease (Step 0)
             if use_host_monotonic_clock:
-                expired = arb_ms >= lease_expires_host_ms
-                if expired:
-                    lease_fenced = True
                 arb_active = not lease_fenced
             else:
                 arb_active = (sim_tick - last_ack_sim_tick) < lease_duration_ticks
@@ -2771,6 +3146,10 @@ class SplitMergeSimulator:
             "dropped_outbound_flushes": dropped_outbound_flushes,
             "stale_outputs_after_reassign": stale_outputs_after_reassign,
             "final_lease_fenced": lease_fenced,
+            "readmit_grant_accepted": readmit_grant_accepted,
+            "readmit_reject_reason": readmit_reject_reason,
+            "final_ownership_epoch": local_ownership_epoch,
+            "final_grant_seq": last_grant_seq,
         }
 
 
@@ -4181,6 +4560,75 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     assert def_cap_res["imported"] == 3 and def_cap_res["overflows"] == 2 and def_cap_res["saturated"] is True
     assert len(def_cap_ledger.deferred_buckets[104].entries) == 3
 
+    # Pass 5.8a: EventDedupeEntry issued_tick exact 40-byte wire roundtrip + max(recorded, issued) TTL proof
+    _ed_codec = SchemaCodec()
+    ed_issued_entry = {
+        "event_id": "99999999-0000-4000-8000-000000000901",
+        "entity_id": 77,
+        "recorded_tick": 100,
+        "issued_tick": 115,
+    }
+    ed_issued_wire = _ed_codec.encode_type("EventDedupeEntry", ed_issued_entry)
+    assert len(ed_issued_wire) == 40
+    ed_issued_decoded = _ed_codec.decode_strict("EventDedupeEntry", ed_issued_wire)
+    assert ed_issued_decoded == ed_issued_entry
+    ed_ttl_ring = EventDedupeRing(capacity=16, ttl_ticks=EVENT_DEDUPE_TTL_TICKS)
+    ed_ttl_imp = ed_ttl_ring.import_entity_entries(77, [ed_issued_decoded], current_tick=120)
+    assert ed_ttl_imp["imported"] == 1
+    ed_ttl_replay_3700 = ed_ttl_ring.try_record(3700, 115, ed_issued_entry["event_id"], 77)
+    ed_ttl_replay_3715 = ed_ttl_ring.try_record(3715, 115, ed_issued_entry["event_id"], 77)
+    assert ed_ttl_replay_3700 == "Duplicate" and ed_ttl_replay_3715 == "Expired"
+
+    # Pass 5.8a: 65-command entity handoff latches ONLY that entity; unrelated entities succeed & transfer cleanly to C!
+    ed_a = EventDedupeRing(capacity=128, ttl_ticks=EVENT_DEDUPE_TTL_TICKS)
+    for i in range(65):
+        assert ed_a.try_record(100 + (i // 10), 100 + (i // 10), f"99999999-0000-4000-8000-000000001{i:03d}", 501) == "Inserted"
+    assert ed_a.try_record(110, 110, "99999999-0000-4000-8000-000000002001", 502) == "Inserted"
+    exp_501, latch_501 = ed_a.export_for_entity_bounded(501, max_entries=64)
+    exp_502, latch_502 = ed_a.export_for_entity_bounded(502, max_entries=64)
+    assert len(exp_501) == 64 and latch_501 == 3700
+    assert len(exp_502) == 1 and latch_502 is None
+    ed_b = EventDedupeRing(capacity=128, ttl_ticks=EVENT_DEDUPE_TTL_TICKS)
+    imp_b_501 = ed_b.import_entity_entries(501, exp_501, current_tick=120, entity_latch_expires_at_tick=latch_501)
+    imp_b_502 = ed_b.import_entity_entries(502, exp_502, current_tick=120, entity_latch_expires_at_tick=latch_502)
+    b_501_new = ed_b.try_record(130, 130, "99999999-0000-4000-8000-000000003001", 501)
+    b_502_new = ed_b.try_record(130, 130, "99999999-0000-4000-8000-000000003002", 502)
+    assert b_501_new == "QueueFull" and b_502_new == "Inserted"
+    assert imp_b_501["global_ring_latched"] is False and ed_b.ring_saturation_latch_expires_at_tick is None
+    exp_502_b_to_c, latch_502_b_to_c = ed_b.export_for_entity_bounded(502, max_entries=64)
+    assert latch_502_b_to_c is None
+    ed_c = EventDedupeRing(capacity=128, ttl_ticks=EVENT_DEDUPE_TTL_TICKS)
+    imp_c_502 = ed_c.import_entity_entries(502, exp_502_b_to_c, current_tick=140, entity_latch_expires_at_tick=latch_502_b_to_c)
+    c_502_new = ed_c.try_record(145, 145, "99999999-0000-4000-8000-000000003003", 502)
+    assert c_502_new == "Inserted" and imp_c_502["global_ring_latched"] is False
+
+    # Pass 5.8a: Deferred terminal outcome contract (ActionOutcome.deferred_pending + proposal_accepts/rejections)
+    deferred_outcome_case = simulate_deferred_claim_outcomes(
+        start_tick=100,
+        claim_window_ticks=CLAIM_WINDOW_TICKS,
+        winner_event_id="aaaaaaaa-0000-4000-8000-000000000001",
+        winner_entity_id=10,
+        loser_event_id="aaaaaaaa-0000-4000-8000-000000000002",
+        loser_entity_id=20,
+        retry_winner_at_tick=101,
+        retry_loser_at_tick=110,
+        loser_reason_code=0x0103,
+    )
+    assert deferred_outcome_case["premature_acks_before_resolve"] == 0
+    assert deferred_outcome_case["winner_acks"] == 1
+    assert deferred_outcome_case["loser_rejects"] == 1
+    assert deferred_outcome_case["retry_winner_result"] == "CoalescedPending"
+    assert deferred_outcome_case["retry_loser_result"] == "ReplayedReject:0x0103"
+
+    # Pass 5.8a: Unified ZoneActor SMA-ZONE-HIT-V1 golden vector
+    zh_logical_eid = "12121212-3434-4567-89ab-cdef01234567"
+    zh_non_logical = derive_zone_hit_id(zone_id=(1 << 63) | (1 << 32) | 9, pulse_index=3, victim_id=42)
+    zh_ord0_a = derive_zone_hit_id(zone_id=(1 << 63) | (1 << 32) | 7, pulse_index=3, victim_id=42, logical_event_id=zh_logical_eid, logical_zone_ordinal=0)
+    zh_ord0_b = derive_zone_hit_id(zone_id=(1 << 63) | (2 << 32) | 99, pulse_index=3, victim_id=42, logical_event_id=zh_logical_eid, logical_zone_ordinal=0)
+    zh_ord1_a = derive_zone_hit_id(zone_id=(1 << 63) | (1 << 32) | 7, pulse_index=3, victim_id=42, logical_event_id=zh_logical_eid, logical_zone_ordinal=1)
+    assert zh_ord0_a == zh_ord0_b and zh_ord0_a != zh_ord1_a and zh_non_logical != zh_ord0_a
+    assert uuid.UUID(zh_ord0_a).version == 5 and uuid.UUID(zh_non_logical).version == 5
+
     emit(
         "idempotency_ledger.json",
         {
@@ -4304,6 +4752,39 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
                 "max_future_skew_ticks": MAX_FUTURE_SKEW_TICKS,
                 "rejected_impact_tick": 116,
                 "expected_report": skew_rep,
+            },
+            "event_dedupe_entry_issued_tick_ttl_proof": {
+                "entry": ed_issued_entry,
+                "wire_bytes": len(ed_issued_wire),
+                "wire_hex": ed_issued_wire.hex(),
+                "import_at_tick": 120,
+                "expected_import_report": ed_ttl_imp,
+                "replay_at_3700_expected": ed_ttl_replay_3700,
+                "replay_at_3715_expected": ed_ttl_replay_3715,
+            },
+            "event_dedupe_per_entity_latch_isolation": {
+                "entity_501_exported_count": len(exp_501),
+                "entity_501_latch_expiry": latch_501,
+                "entity_502_latch_expiry_on_a": latch_502,
+                "arbiter_b_import_501": imp_b_501,
+                "arbiter_b_import_502": imp_b_502,
+                "arbiter_b_501_new_cmd": b_501_new,
+                "arbiter_b_502_new_cmd": b_502_new,
+                "entity_502_latch_expiry_b_to_c": latch_502_b_to_c,
+                "arbiter_c_import_502": imp_c_502,
+                "arbiter_c_502_new_cmd": c_502_new,
+            },
+            "deferred_terminal_outcome_lifecycle": deferred_outcome_case,
+            "zone_hit_id_unified_vectors": {
+                "domain_tag": "SMA-ZONE-HIT-V1",
+                "non_logical_zone_id": (1 << 63) | (1 << 32) | 9,
+                "logical_event_id": zh_logical_eid,
+                "pulse_index": 3,
+                "victim_id": 42,
+                "non_logical_impact_id": zh_non_logical,
+                "logical_ord0_arb1_zone7_impact_id": zh_ord0_a,
+                "logical_ord0_arb2_zone99_impact_id": zh_ord0_b,
+                "logical_ord1_arb1_zone7_impact_id": zh_ord1_a,
             },
         },
     )
@@ -5047,6 +5528,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "fuse_remaining_ticks": 0,
         "ttl_ticks": 90,
         "origin_arbiter_id": 1,
+        "handoff_seq": 0,
         "impact_sequence": 0,
         "data_epoch": 2,
         "game_payload": "0200cafe",
@@ -5062,9 +5544,11 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "fuse_remaining_ticks": 0,
         "remaining_duration_ticks": 180,
         "impact_sequence": 2,
+        "pulse_index": 1,
         "data_epoch": 2,
         "local_clipped_only": False,
         "logical_event_id": None,
+        "logical_zone_ordinal": 0,
         "game_payload": "0200beef",
     }
     sample_proj_snap_prepare = {
@@ -5083,6 +5567,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "event_id": "99999999-0000-4000-8000-000000000077",
         "entity_id": 10,
         "recorded_tick": 600,
+        "issued_tick": 600,
     }
     sample_completed_handoff_entry = {
         "handoff_id": "55555555-6666-4777-8888-999999999999",
@@ -5172,6 +5657,13 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     }
     outcome_val = {
         "rejection": None,
+        "deferred_pending": False,
+        "proposal_accepts": [
+            {
+                "event_id": "11111111-2222-4333-8444-555555555557",
+                "target_entity": 10,
+            }
+        ],
         "proposal_rejections": [
             {
                 "event_id": "11111111-2222-4333-8444-555555555556",
@@ -5211,6 +5703,8 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     }
     outcome_rejected_val = {
         "rejection": {"reason_code": 0x010B, "detail": "pulse_on_cooldown"},
+        "deferred_pending": False,
+        "proposal_accepts": [],
         "proposal_rejections": [],
         "entity_mutations": [],
         "spawn_projectiles": [],
@@ -5353,7 +5847,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "bounds": sample_right_bounds,
     }
     all_controller_cmds = [
-        {"variant": "AssignJurisdiction", "cell_id": 1, "topology_epoch": 4, "ownership_epoch": 1, "start_tick": 600, "bounds": sample_left_bounds, "neighbors": [sample_neighbor]},
+        {"variant": "AssignJurisdiction", "cell_id": 1, "topology_epoch": 4, "ownership_epoch": 1, "grant_seq": 1, "acked_sent_monotonic_ms": 10000, "start_tick": 600, "bounds": sample_left_bounds, "neighbors": [sample_neighbor]},
         {"variant": "UpdateNeighbors", "topology_epoch": 5, "cutover_tick": 610, "neighbors": [sample_neighbor]},
         {"variant": "BeginSplit", "split_id": "10000000-0000-4000-8000-000000000001", "topology_epoch": 5, "child_arbiter_id": 2, "child_tcp_endpoint": "10.0.0.2:7001", "parent_bounds": sample_left_bounds, "child_bounds": sample_right_bounds},
         {"variant": "BeginMerge", "merge_id": "10000000-0000-4000-8000-000000000002", "topology_epoch": 6, "absorbing_arbiter_id": 1, "absorbing_tcp_endpoint": "10.0.0.1:7001", "merged_bounds": sample_bounds},
@@ -5365,7 +5859,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         {"variant": "DrainAndShutdown", "reason": 0},
         {"variant": "AbortPendingHandoffs", "crashed_arbiter_id": 7},
         {"variant": "CommitSplit", "split_id": "10000000-0000-4000-8000-000000000001", "topology_epoch": 5, "cutover_tick": 612},
-        {"variant": "FinalizeSplit", "split_id": "10000000-0000-4000-8000-000000000001", "cell_id": 2, "topology_epoch": 5, "resume_tick": 612, "ownership_epoch": 2},
+        {"variant": "FinalizeSplit", "split_id": "10000000-0000-4000-8000-000000000001", "parent_cell_id": 1, "parent_ownership_epoch": 1, "child_cell_id": 2, "child_ownership_epoch": 1, "topology_epoch": 5, "resume_tick": 612},
         {"variant": "CommitMerge", "merge_id": "10000000-0000-4000-8000-000000000002", "topology_epoch": 6, "cutover_tick": 630},
         {"variant": "FinalizeMerge", "merge_id": "10000000-0000-4000-8000-000000000002", "cell_id": 1, "topology_epoch": 6, "resume_tick": 630, "ownership_epoch": 3},
         {"variant": "EdgeNodeDead", "event_id": "10000000-0000-4000-8000-000000000015", "issued_tick": 600, "edge_node_id": 3, "affected_entities": [10, 20]},
@@ -5374,12 +5868,12 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         {"variant": "HandoffStatusResponse", "handoff_id": "44444444-5555-4666-8777-888888888888", "handoff_seq": 1, "peer_arbiter_id": 2, "status": "ReceiverDead"},
         {"variant": "DataEpochManifestResponse", "epoch": 2, "manifest": {"new_epoch": 2, "asset_uri": "https://cdn.example.invalid/epochs/v2.bin", "sha256": "cc" * 32}},
         {"variant": "HeartbeatAck", "acked_sent_monotonic_ms": 10133, "ownership_epoch": 1, "controller_tick": 609},
-        {"variant": "ReadmitArbiter", "cell_id": 1, "ownership_epoch": 2, "topology_epoch": 5, "resume_tick": 620, "bounds": sample_right_bounds, "neighbors": [sample_neighbor]},
+        {"variant": "ReadmitArbiter", "cell_id": 1, "ownership_epoch": 2, "grant_seq": 2, "acked_sent_monotonic_ms": 20500, "topology_epoch": 5, "resume_tick": 620, "bounds": sample_right_bounds, "neighbors": [sample_neighbor]},
         {"variant": "CheckHandoffCommitted", "handoff_id": "44444444-5555-4666-8777-888888888888", "handoff_seq": 1},
     ]
     # Cover ALL 15 ArbiterControlMessage variants & ALL 2 EdgeControlMessage variants!
     all_arbiter_ctrl_msgs = [
-        {"variant": "RegisterArbiter", "arbiter_id": 2, "udp_endpoint": "10.0.0.2:7000", "tcp_endpoint": "10.0.0.2:7001", "data_epoch": 2},
+        {"variant": "RegisterArbiter", "arbiter_id": 2, "udp_endpoint": "10.0.0.2:7000", "tcp_endpoint": "10.0.0.2:7001", "data_epoch": 2, "sent_monotonic_ms": 10000},
         {"variant": "Heartbeat", "heartbeat": sample_arbiter_hb},
         {"variant": "SplitReady", "split_id": "10000000-0000-4000-8000-000000000001", "arbiter_id": 2, "last_applied_tick": 609},
         {"variant": "MergeReady", "merge_id": "10000000-0000-4000-8000-000000000002", "arbiter_id": 1, "last_applied_tick": 629},
@@ -5392,7 +5886,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         {"variant": "DataEpochLoadFailed", "epoch": 3, "reason": 2},
         {"variant": "SplitSourceFrozen", "split_id": "10000000-0000-4000-8000-000000000001", "topology_epoch": 5, "cutover_tick": 612, "final_wal_tick": 611, "final_wal_seq": 0},
         {"variant": "MergeSourceFrozen", "merge_id": "10000000-0000-4000-8000-000000000002", "topology_epoch": 6, "cutover_tick": 630, "final_wal_tick": 629, "final_wal_seq": 0},
-        {"variant": "RequestReadmission", "arbiter_id": 2, "ownership_epoch": 1, "last_tick": 615},
+        {"variant": "RequestReadmission", "arbiter_id": 2, "ownership_epoch": 1, "last_tick": 615, "sent_monotonic_ms": 20500},
         {"variant": "HandoffCommittedReply", "handoff_id": "44444444-5555-4666-8777-888888888888", "committed": True},
     ]
     all_edge_ctrl_msgs = [
@@ -5420,6 +5914,8 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "ledger_buckets": [ledger_bucket_val],
         "entity_saturation_latches": [sample_sat_latch],
         "event_dedupe_entries": [sample_event_dedupe_entry],
+        "ring_saturation_latch_expires_at_tick": None,
+        "entity_event_dedupe_latches": [sample_sat_latch],
         "completed_handoffs": [sample_completed_handoff_entry],
     }
     split_wal_val = {
@@ -5440,6 +5936,8 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "saturated_ledger_ticks": [],
         "entity_saturation_latches": [sample_sat_latch],
         "event_dedupe_entries": [sample_event_dedupe_entry],
+        "ring_saturation_latch_expires_at_tick": None,
+        "entity_event_dedupe_latches": [sample_sat_latch],
         "completed_handoffs": [sample_completed_handoff_entry],
     }
     merge_snapshot_val = {
@@ -5457,6 +5955,8 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "ledger_buckets": [ledger_bucket_val],
         "entity_saturation_latches": [],
         "event_dedupe_entries": [sample_event_dedupe_entry],
+        "ring_saturation_latch_expires_at_tick": None,
+        "entity_event_dedupe_latches": [],
         "completed_handoffs": [sample_completed_handoff_entry],
     }
     merge_wal_val = {
@@ -5477,6 +5977,8 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "saturated_ledger_ticks": [624],
         "entity_saturation_latches": [],
         "event_dedupe_entries": [],
+        "ring_saturation_latch_expires_at_tick": None,
+        "entity_event_dedupe_latches": [],
         "completed_handoffs": [],
     }
     opaque_relay_val = {
@@ -5621,13 +6123,15 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         encode_roundtrip("EntitySaturationLatch", sample_sat_latch),
         encode_roundtrip("EventDedupeEntry", sample_event_dedupe_entry),
         encode_roundtrip("CompletedHandoffEntry", sample_completed_handoff_entry),
-        encode_roundtrip("HardEventRecord", {"event_id": "10000000-0000-4000-8000-000000000099", "topic": "hard_state.arbiter.1", "partition_key": "10", "event_type": 1, "tick": 608, "cell_id": 1, "ownership_epoch": 1, "payload": "0300cafe"}),
+        encode_roundtrip("HardEventRecord", {"event_id": "10000000-0000-4000-8000-000000000099", "topic": "hard_state.arbiter.1", "partition_key": "10", "event_type": 1, "tick": 608, "stack_id": 1, "cell_id": 1, "ownership_epoch": 1, "payload": "0300cafe"}),
         encode_roundtrip("PluginMetaRequest", {"correlation_id": "99999999-aaaa-4bbb-8ccc-dddddddddddd", "command_type": 1, "payload": "0300beef"}),
-        encode_roundtrip("SpawnEntityResult", {"event_id": "77777777-8888-4999-8aaa-bbbbbbbbbb01", "entity_id": 10, "accepted": True, "reject_reason": 0}),
-        encode_roundtrip("OwnershipEpochFence", {"event_id": "10000000-0000-4000-8000-000000000098", "cell_id": 1, "fenced_epoch": 7, "new_epoch": 8, "max_valid_tick": 1600}),
+        encode_roundtrip("SpawnRejectReason", "CellFull"),
+        encode_roundtrip("SpawnEntityResult", {"event_id": "77777777-8888-4999-8aaa-bbbbbbbbbb01", "entity_id": 10, "accepted": True, "reject_reason": "None"}),
+        encode_roundtrip("OwnershipEpochFence", {"event_id": "10000000-0000-4000-8000-000000000098", "stack_id": 1, "cell_id": 1, "fenced_epoch": 7, "new_epoch": 8, "new_arbiter_id": 2, "max_valid_tick": 1600}),
         encode_roundtrip("NodeKind", "Edge"),
         encode_roundtrip("MeshAuthHeader", {"wire_version": WIRE_VERSION, "channel": "ReliableUnordered", "auth_epoch": 3, "sender_kind": "Edge", "sender_id": 5, "dest_kind": "Arbiter", "dest_id": 22, "seq": 1, "ack_seq": 0, "ack_bits": 0, "hmac_tag": "aa" * 32}),
-        encode_roundtrip("HandoffRejectReason", "AbortedByProbe"),
+        encode_roundtrip("HandoffRejectReason", "CacheFull"),
+        encode_roundtrip("ProposalAcceptance", {"event_id": "11111111-2222-4333-8444-555555555557", "target_entity": 10}),
         encode_roundtrip("ProposalRejection", {"event_id": "11111111-2222-4333-8444-555555555556", "target_entity": 10, "reason_code": 0x0103, "detail": "deferred_loser"}),
         encode_roundtrip("SplitSnapshot", split_snapshot_val),
         encode_roundtrip("SplitWalDelta", split_wal_val),
@@ -5720,6 +6224,8 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     oversized_client_env = client_env_bytes[:payload_len_offset] + struct.pack("<I", 65001) + b"\x00"
     unsorted_outcome_bytes = (
         b"\x00"  # rejection = None
+        + b"\x00"  # deferred_pending = false
+        + struct.pack("<I", 0)  # proposal_accepts = []
         + struct.pack("<I", 0)  # proposal_rejections = []
         + struct.pack("<I", 2)
         + codec.encode_type("EntityId", 20)
@@ -5730,6 +6236,8 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     )
     duplicate_key_outcome_bytes = (
         b"\x00"  # rejection = None
+        + b"\x00"  # deferred_pending = false
+        + struct.pack("<I", 0)  # proposal_accepts = []
         + struct.pack("<I", 0)  # proposal_rejections = []
         + struct.pack("<I", 2)
         + codec.encode_type("EntityId", 10)
@@ -6459,19 +6967,20 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         },
     )
 
-    # M. protocol_handoff.json (lease safety + AbortInsufficientLease + guaranteed terminal link-loss adjudication)
+    # M. protocol_handoff.json (lease safety + AbortInsufficientLease + explicit probe schedule + merge/recycle composition)
     handoff_cases = [
-        {"name": "timely_ack_commit_promoted", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": 608, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None, "peer_committed": None},
-        {"name": "boundary_exact_lease_commits", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 847, "commit_arrival_tick": 848, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None, "peer_committed": None},
-        {"name": "late_ack_aborts_insufficient_lease", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 848, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None, "peer_committed": None},
-        {"name": "expired_shadow_live_receiver_rollback", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 847, "commit_arrival_tick": 1028, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None, "peer_committed": None},
-        {"name": "unknown_handoff_live_receiver_rollback", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": 610, "receiver_knows_handoff": False, "receiver_alive": True, "retry_recovery_tick": None, "peer_committed": None},
-        {"name": "timeout_no_ack", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": None, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None, "peer_committed": None},
-        {"name": "commit_lost_receiver_dead_discarded", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": False, "retry_recovery_tick": None, "peer_committed": None},
-        {"name": "commit_lost_receiver_alive_recovers_before_expiry", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": 800, "peer_committed": None},
-        {"name": "commit_lost_receiver_alive_recovers_after_expiry", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": 1050, "peer_committed": None},
-        {"name": "commit_link_severed_controller_probe_committed", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None, "peer_committed": True},
-        {"name": "commit_link_severed_controller_probe_not_committed", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None, "peer_committed": False},
+        {"name": "timely_ack_commit_promoted", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": 608, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None, "peer_committed": None, "controller_probe_tick": None},
+        {"name": "boundary_exact_lease_commits", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 847, "commit_arrival_tick": 848, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None, "peer_committed": None, "controller_probe_tick": None},
+        {"name": "late_ack_aborts_insufficient_lease", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 848, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None, "peer_committed": None, "controller_probe_tick": None},
+        {"name": "expired_shadow_live_receiver_rollback", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 847, "commit_arrival_tick": 1028, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None, "peer_committed": None, "controller_probe_tick": None},
+        {"name": "unknown_handoff_live_receiver_rollback", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": 610, "receiver_knows_handoff": False, "receiver_alive": True, "retry_recovery_tick": None, "peer_committed": None, "controller_probe_tick": None},
+        {"name": "timeout_no_ack", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": None, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None, "peer_committed": None, "controller_probe_tick": None},
+        {"name": "commit_lost_receiver_dead_discarded", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": False, "retry_recovery_tick": None, "peer_committed": None, "controller_probe_tick": 788},
+        {"name": "commit_lost_receiver_alive_recovers_before_expiry", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": 800, "peer_committed": None, "controller_probe_tick": 820},
+        {"name": "commit_lost_receiver_alive_recovers_after_probe_before_expiry", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": 850, "peer_committed": None, "controller_probe_tick": 820},
+        {"name": "commit_lost_receiver_alive_recovers_after_expiry", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": 1050, "peer_committed": None, "controller_probe_tick": 1060},
+        {"name": "commit_link_severed_controller_probe_committed", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None, "peer_committed": True, "controller_probe_tick": 788},
+        {"name": "commit_link_severed_controller_probe_not_committed", "source_tick": 605, "commit_tick": 607, "ack_arrival_tick": 606, "commit_arrival_tick": None, "receiver_knows_handoff": True, "receiver_alive": True, "retry_recovery_tick": None, "peer_committed": False, "controller_probe_tick": 788},
     ]
     for hc in handoff_cases:
         hc["expected"] = simulate_handoff_lease(
@@ -6483,6 +6992,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             hc["receiver_alive"],
             hc["retry_recovery_tick"],
             hc["peer_committed"],
+            hc["controller_probe_tick"],
         )
     probe_commit_race_cases = [
         {
@@ -6515,6 +7025,87 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         assert rc["expected"]["delayed_commit_ack_accepted"] is False
         assert rc["expected"]["dual_ownership"] is False
 
+    # Pass 5.8a: Handoff + Merge / Warm-Pool Recycling composition proofs
+    merge_succ_cached_in = {
+        "handoff_id": "55555555-6666-4777-8888-999999999910",
+        "handoff_seq": 7,
+        "entity_id": 42,
+        "initial_peer_arbiter_id": 2,
+        "merged_successors": [{"retired": 2, "absorbing": 3, "merged_at_tick": 700}],
+        "live_arbiters": [1, 3],
+        "recycled_arbiters": [2],
+        "query_tick": 900,
+        "target_live_ownership": {},
+        "target_completed_handoffs": {
+            3: {"55555555-6666-4777-8888-999999999910": {"handoff_seq": 7, "completed_tick": 650, "accepted": True}}
+        },
+    }
+    merge_succ_cached_out = simulate_handoff_merge_successor_query(**merge_succ_cached_in)
+    assert merge_succ_cached_out["resolved_peer_arbiter_id"] == 3 and merge_succ_cached_out["peer_status"] == "Committed"
+    assert merge_succ_cached_out["probed_recycled_arbiter"] is False and merge_succ_cached_out["dual_ownership"] is False
+
+    merge_succ_chain_live_in = {
+        "handoff_id": "55555555-6666-4777-8888-999999999911",
+        "handoff_seq": 8,
+        "entity_id": 43,
+        "initial_peer_arbiter_id": 2,
+        "merged_successors": [
+            {"retired": 2, "absorbing": 3, "merged_at_tick": 700},
+            {"retired": 3, "absorbing": 4, "merged_at_tick": 800},
+        ],
+        "live_arbiters": [1, 4],
+        "recycled_arbiters": [2, 3],
+        "query_tick": 950,
+        "target_live_ownership": {4: {43: 8}},
+        "target_completed_handoffs": {},
+    }
+    merge_succ_chain_live_out = simulate_handoff_merge_successor_query(**merge_succ_chain_live_in)
+    assert merge_succ_chain_live_out["hop_chain"] == [2, 3, 4] and merge_succ_chain_live_out["confirmed_via"] == "live_ownership"
+
+    merge_succ_recycled_no_succ_in = {
+        "handoff_id": "55555555-6666-4777-8888-999999999912",
+        "handoff_seq": 9,
+        "entity_id": 44,
+        "initial_peer_arbiter_id": 2,
+        "merged_successors": [],
+        "live_arbiters": [1],
+        "recycled_arbiters": [2],
+        "query_tick": 950,
+        "target_live_ownership": {},
+        "target_completed_handoffs": {},
+    }
+    merge_succ_recycled_no_succ_out = simulate_handoff_merge_successor_query(**merge_succ_recycled_no_succ_in)
+    assert merge_succ_recycled_no_succ_out["peer_status"] == "ReceiverDead" and merge_succ_recycled_no_succ_out["probed_recycled_arbiter"] is False
+
+    third_party_frozen_in = {
+        "entity_id": 88,
+        "handoff_id": "55555555-6666-4777-8888-999999999920",
+        "handoff_seq": 5,
+        "freeze_tick": 700,
+        "inbound_prepare_tick": 701,
+        "inbound_commit_tick": 702,
+    }
+    third_party_frozen_out = simulate_merge_source_frozen_rejects_third_party(**third_party_frozen_in)
+    assert third_party_frozen_out["commit_ack_accepted"] is False and third_party_frozen_out["lost_entity"] is False
+
+    cache_full_unexpired_in = {
+        "max_entries": 4,
+        "ttl_ticks": 3600,
+        "existing_completed_ticks": [100, 200, 300, 400],
+        "prepare_tick": 3700,
+    }
+    cache_full_unexpired_out = simulate_completed_handoffs_cache_full(**cache_full_unexpired_in)
+    assert cache_full_unexpired_out["prepare_accepted"] is False and cache_full_unexpired_out["reject_reason"] == "CacheFull"
+
+    cache_ttl_freed_in = {
+        "max_entries": 4,
+        "ttl_ticks": 3600,
+        "existing_completed_ticks": [100, 200, 300, 400],
+        "prepare_tick": 3701,
+    }
+    cache_ttl_freed_out = simulate_completed_handoffs_cache_full(**cache_ttl_freed_in)
+    assert cache_ttl_freed_out["prepare_accepted"] is True and cache_ttl_freed_out["evicted_expired_count"] == 1
+
     emit(
         "protocol_handoff.json",
         {
@@ -6526,6 +7117,16 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "rudp_retransmit_timeout_ticks": RUDP_RETRANSMIT_TIMEOUT_TICKS,
             "cases": handoff_cases,
             "probe_commit_race_cases": probe_commit_race_cases,
+            "handoff_merge_successor_cases": [
+                {"name": "a_commits_to_b_merges_into_c_recycled_confirmed_via_cache", "input": merge_succ_cached_in, "expected": merge_succ_cached_out},
+                {"name": "transitive_b_to_c_to_d_confirmed_via_live_ownership", "input": merge_succ_chain_live_in, "expected": merge_succ_chain_live_out},
+                {"name": "recycled_without_successor_returns_receiver_dead", "input": merge_succ_recycled_no_succ_in, "expected": merge_succ_recycled_no_succ_out},
+            ],
+            "merge_source_frozen_third_party_case": {"input": third_party_frozen_in, "expected": third_party_frozen_out},
+            "completed_handoffs_cache_full_cases": [
+                {"name": "full_unexpired_rejects_cache_full", "input": cache_full_unexpired_in, "expected": cache_full_unexpired_out},
+                {"name": "ttl_expired_evicts_and_accepts", "input": cache_ttl_freed_in, "expected": cache_ttl_freed_out},
+            ],
         },
     )
 
@@ -6816,20 +7417,158 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     split_bad_proof = SplitMergeSimulator.run_split(**split_bad_proof_in)
     assert split_bad_proof["raft_outcome"] == "Aborted" and split_bad_proof["source_frozen_proof_matched"] is False
 
-    # (g) Durable Event Bus OwnershipEpochFence (20s lagged pre-crash epoch-7 accepted; zombie post-cutoff rejected!)
+    # (g) Durable Event Bus OwnershipEpochFence keyed by (stack_id, cell_id, fenced_epoch)
     fence_records = [
-        {"event_id": "f0000000-0000-4000-8000-000000000001", "cell_id": 42, "fenced_epoch": 7, "new_epoch": 8, "max_valid_tick": 1600}
+        {"event_id": "f0000000-0000-4000-8000-000000000001", "stack_id": 1, "cell_id": 42, "fenced_epoch": 7, "new_epoch": 8, "new_arbiter_id": 9, "max_valid_tick": 1660},  # crash: 1000 + 660
+        {"event_id": "f0000000-0000-4000-8000-000000000002", "stack_id": 1, "cell_id": 1, "fenced_epoch": 1, "new_epoch": 5, "new_arbiter_id": 3, "max_valid_tick": 199},    # merge retiring cell
     ]
-    cur_epochs = {42: 8}
-    eb_lagged = {"cell_id": 42, "ownership_epoch": 7, "tick": 1500, "arrival_tick": 2700}
-    eb_zombie = {"cell_id": 42, "ownership_epoch": 7, "tick": 1601, "arrival_tick": 2700}
-    eb_current = {"cell_id": 42, "ownership_epoch": 8, "tick": 1601, "arrival_tick": 1602}
+    cur_epochs: dict[tuple[int, int], int] = {
+        (1, 42): 8,  # crashed & reassigned
+        (1, 10): 3,  # split parent retained uninterrupted (NO fence!)
+        (1, 1): 5,   # stack 1 cell 1 merged/advanced
+        (2, 1): 1,   # blue/green stack 2 cell 1 fresh!
+        (1, 2): 4,   # merge absorber retained uninterrupted
+    }
+    eb_lagged = {"stack_id": 1, "cell_id": 42, "ownership_epoch": 7, "tick": 1638, "arrival_tick": 2700}
+    eb_zombie = {"stack_id": 1, "cell_id": 42, "ownership_epoch": 7, "tick": 1661, "arrival_tick": 2700}
+    eb_current = {"stack_id": 1, "cell_id": 42, "ownership_epoch": 8, "tick": 1661, "arrival_tick": 1662}
+    eb_split_parent = {"stack_id": 1, "cell_id": 10, "ownership_epoch": 3, "tick": 800, "arrival_tick": 801}
+    eb_merge_absorber = {"stack_id": 1, "cell_id": 2, "ownership_epoch": 4, "tick": 205, "arrival_tick": 210}
+    eb_merge_retiring_zombie = {"stack_id": 1, "cell_id": 1, "ownership_epoch": 1, "tick": 200, "arrival_tick": 210}
+    eb_bg_stack2 = {"stack_id": 2, "cell_id": 1, "ownership_epoch": 1, "tick": 50, "arrival_tick": 51}
     eb_fence_cases = [
-        {"name": "lagged_20s_pre_crash_epoch7_accepted", "record": eb_lagged, "expected": evaluate_event_bus_fence(fences=fence_records, current_epoch_by_cell=cur_epochs, record=eb_lagged)},
-        {"name": "post_cutoff_zombie_epoch7_rejected", "record": eb_zombie, "expected": evaluate_event_bus_fence(fences=fence_records, current_epoch_by_cell=cur_epochs, record=eb_zombie)},
+        {"name": "crash_lagged_plus_638_accepted", "record": eb_lagged, "expected": evaluate_event_bus_fence(fences=fence_records, current_epoch_by_cell=cur_epochs, record=eb_lagged)},
+        {"name": "crash_zombie_plus_661_rejected", "record": eb_zombie, "expected": evaluate_event_bus_fence(fences=fence_records, current_epoch_by_cell=cur_epochs, record=eb_zombie)},
         {"name": "current_epoch8_accepted", "record": eb_current, "expected": evaluate_event_bus_fence(fences=fence_records, current_epoch_by_cell=cur_epochs, record=eb_current)},
+        {"name": "split_retained_parent_cutover_plus_600_accepted", "record": eb_split_parent, "expected": evaluate_event_bus_fence(fences=fence_records, current_epoch_by_cell=cur_epochs, record=eb_split_parent)},
+        {"name": "merge_absorber_backlog_accepted", "record": eb_merge_absorber, "expected": evaluate_event_bus_fence(fences=fence_records, current_epoch_by_cell=cur_epochs, record=eb_merge_absorber)},
+        {"name": "merge_retiring_zombie_rejected", "record": eb_merge_retiring_zombie, "expected": evaluate_event_bus_fence(fences=fence_records, current_epoch_by_cell=cur_epochs, record=eb_merge_retiring_zombie)},
+        {"name": "blue_green_stack2_cell1_epoch1_accepted", "record": eb_bg_stack2, "expected": evaluate_event_bus_fence(fences=fence_records, current_epoch_by_cell=cur_epochs, record=eb_bg_stack2)},
     ]
-    assert [c["expected"] for c in eb_fence_cases] == ["Accepted", "RejectedFenced", "Accepted"]
+    assert [c["expected"] for c in eb_fence_cases] == [
+        "Accepted", "RejectedFenced", "Accepted", "Accepted", "Accepted", "RejectedFenced", "Accepted"
+    ]
+
+    # (h) Early valid SourceFrozen proof (proof_at_tick=10 & proof_at_tick=12 with final_wal_arrival_tick=12 BOTH Commit!)
+    split_early_sf_10_in = {
+        "snapshot_tick": 8,
+        "cutover_tick": 10,
+        "topology_epoch": 5,
+        "wal_parts_initial": [],
+        "delayed_final_wal_parts": [{"tick": 9, "seq_in_tick": 0, "is_tick_final": True}],
+        "commit_to_source_tick": 10,
+        "commit_to_dest_tick": 10,
+        "source_frozen_ack_tick": 10,
+        "source_frozen_proof": {"topology_epoch": 5, "cutover_tick": 10, "final_wal_tick": 9, "final_wal_seq": 0},
+        "final_wal_arrival_tick": 12,
+        "controller_decision_tick": 13,
+        "controller_decision": "commit",
+        "buffered_proposal_count": 0,
+    }
+    split_early_sf_10 = SplitMergeSimulator.run_split(**split_early_sf_10_in)
+    split_early_sf_12_in = dict(split_early_sf_10_in, source_frozen_ack_tick=12)
+    split_early_sf_12 = SplitMergeSimulator.run_split(**split_early_sf_12_in)
+    assert split_early_sf_10["raft_outcome"] == "Committed" and split_early_sf_12["raft_outcome"] == "Committed"
+
+    # (i) Multi-zone ordinal preservation on Merge (distinct ordinals 0 & 1 do NOT collapse!)
+    mz_eid = "13131313-3434-4567-89ab-cdef01234567"
+    merge_multi_ord_in = {
+        "snapshot_tick": 100,
+        "cutover_tick": 103,
+        "topology_epoch": 5,
+        "absorbing_entities": [{"entity_id": 1, "handoff_seq": 0}],
+        "retiring_entities": [{"entity_id": 2, "handoff_seq": 0}],
+        "committed_handoff_seqs": {},
+        "attached_zones": [],
+        "static_zones": [
+            {"zone_id": (1 << 63) | (1 << 32) | 1, "attached_entity": None, "local_clipped_only": True, "logical_event_id": mz_eid, "logical_zone_ordinal": 0},
+            {"zone_id": (1 << 63) | (2 << 32) | 2, "attached_entity": None, "local_clipped_only": True, "logical_event_id": mz_eid, "logical_zone_ordinal": 0},
+            {"zone_id": (1 << 63) | (1 << 32) | 3, "attached_entity": None, "local_clipped_only": True, "logical_event_id": mz_eid, "logical_zone_ordinal": 1},
+        ],
+    }
+    merge_multi_ord = SplitMergeSimulator.run_merge(**merge_multi_ord_in)
+    assert len(merge_multi_ord["transferred_static_zone_ids"]) == 2
+    assert merge_multi_ord["single_owner_zone_pulse"] is True
+
+    # (j) Pre-commit Merge aborts: future skew & completed_handoffs union overflow
+    merge_skew_in = {
+        "snapshot_tick": 100, "cutover_tick": 103, "topology_epoch": 5,
+        "absorbing_entities": [{"entity_id": 1, "handoff_seq": 0}],
+        "retiring_entities": [{"entity_id": 2, "handoff_seq": 0}],
+        "committed_handoff_seqs": {}, "attached_zones": [], "static_zones": [],
+        "ledger_future_skew_ticks": 16,
+    }
+    merge_skew_out = SplitMergeSimulator.run_merge(**merge_skew_in)
+    assert merge_skew_out["raft_outcome"] == "Aborted" and merge_skew_out["merge_promoted_emitted"] is False
+    assert merge_skew_out["pre_commit_abort_reason"] == "ClockSkewExceeded"
+
+    merge_cache_ov_in = {
+        "snapshot_tick": 100, "cutover_tick": 103, "topology_epoch": 5,
+        "absorbing_entities": [{"entity_id": 1, "handoff_seq": 0}],
+        "retiring_entities": [{"entity_id": 2, "handoff_seq": 0}],
+        "committed_handoff_seqs": {}, "attached_zones": [], "static_zones": [],
+        "completed_handoffs_union_count": 4097,
+    }
+    merge_cache_ov_out = SplitMergeSimulator.run_merge(**merge_cache_ov_in)
+    assert merge_cache_ov_out["raft_outcome"] == "Aborted" and merge_cache_ov_out["merge_promoted_emitted"] is False
+    assert merge_cache_ov_out["pre_commit_abort_reason"] == "CacheFull"
+
+    # (k) Freshness-checked lease grants & exact 10,000ms Step-0-before-Step-2 fence proofs
+    lease_delayed_readmit_in = {
+        "controller_clock_ms": 0,
+        "arbiter_clock_ms": 0,
+        "ack_delivery_delay_ms": 11000,
+        "lease_duration_ms": ARBITER_LEASE_DURATION_MS,
+        "reassign_lease_ms": CONTROLLER_REASSIGN_LEASE_MS,
+        "use_host_monotonic_clock": True,
+        "sticky_fence": True,
+        "readmit_at_ms": 13000,
+        "readmit_request_sent_ms": 2000,
+        "readmit_ownership_epoch": 2,
+        "readmit_grant_seq": 2,
+        "observe_duration_ms": 14000,
+    }
+    lease_delayed_readmit_out = SplitMergeSimulator.run_heartbeat_lease_fence(**lease_delayed_readmit_in)
+    assert lease_delayed_readmit_out["controller_reassigned_at_ms"] == 12000
+    assert lease_delayed_readmit_out["readmit_grant_accepted"] is False
+    assert lease_delayed_readmit_out["readmit_reject_reason"] == "ExpiredGrant"
+    assert lease_delayed_readmit_out["final_lease_fenced"] is True
+    assert lease_delayed_readmit_out["dual_active_ticks"] == 0
+
+    lease_fresh_readmit_in = {
+        "controller_clock_ms": 0,
+        "arbiter_clock_ms": 0,
+        "ack_delivery_delay_ms": 11000,
+        "lease_duration_ms": ARBITER_LEASE_DURATION_MS,
+        "reassign_lease_ms": CONTROLLER_REASSIGN_LEASE_MS,
+        "use_host_monotonic_clock": True,
+        "sticky_fence": True,
+        "readmit_at_ms": 10600,
+        "readmit_request_sent_ms": 10500,
+        "readmit_ownership_epoch": 2,
+        "readmit_grant_seq": 2,
+        "observe_duration_ms": 11500,
+    }
+    lease_fresh_readmit_out = SplitMergeSimulator.run_heartbeat_lease_fence(**lease_fresh_readmit_in)
+    assert lease_fresh_readmit_out["readmit_grant_accepted"] is True
+    assert lease_fresh_readmit_out["final_ownership_epoch"] == 2
+    assert lease_fresh_readmit_out["final_grant_seq"] == 2
+    assert lease_fresh_readmit_out["dual_active_ticks"] == 0
+
+    lease_exact_10000_ack_in = {
+        "controller_clock_ms": 0,
+        "arbiter_clock_ms": 0,
+        "ack_delivery_delay_ms": 10000,
+        "lease_duration_ms": ARBITER_LEASE_DURATION_MS,
+        "reassign_lease_ms": CONTROLLER_REASSIGN_LEASE_MS,
+        "use_host_monotonic_clock": True,
+        "sticky_fence": True,
+        "observe_duration_ms": 12500,
+    }
+    lease_exact_10000_ack_out = SplitMergeSimulator.run_heartbeat_lease_fence(**lease_exact_10000_ack_in)
+    assert lease_exact_10000_ack_out["arbiter_self_fenced_at_ms"] == 10000
+    assert lease_exact_10000_ack_out["final_lease_fenced"] is True
+    assert lease_exact_10000_ack_out["dual_active_ticks"] == 0
 
     emit(
         "protocol_split_merge.json",
@@ -6854,6 +7593,10 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
                 "input": split_bad_proof_in,
                 "expected": split_bad_proof,
             },
+            "split_early_valid_source_frozen_proof_cases": [
+                {"name": "proof_at_10_final_wal_at_12_commits", "input": split_early_sf_10_in, "expected": split_early_sf_10},
+                {"name": "proof_at_12_final_wal_at_12_commits", "input": split_early_sf_12_in, "expected": split_early_sf_12},
+            ],
             "split_explicit_abort_compensating_epoch": {
                 "input": split_explicit_abort_in,
                 "expected": split_explicit_abort,
@@ -6886,6 +7629,18 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
                 "expected": wide_merge_ok,
                 "pulses_over_600_ticks_interval_60": wz_pulses,
             },
+            "merge_multi_zone_ordinal_preservation": {
+                "input": merge_multi_ord_in,
+                "expected": merge_multi_ord,
+            },
+            "merge_pre_commit_skew_aborts": {
+                "input": merge_skew_in,
+                "expected": merge_skew_out,
+            },
+            "merge_pre_commit_cache_full_aborts": {
+                "input": merge_cache_ov_in,
+                "expected": merge_cache_ov_out,
+            },
             "merge_missing_wal_timeout_and_buffer_overflow": {
                 "input": merge_timeout_overflow_in,
                 "expected": merge_timeout_overflow,
@@ -6906,9 +7661,21 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
                 "input": lease_preflush_in,
                 "expected": lease_preflush_ok,
             },
+            "arbiter_delayed_readmit_grant_rejected": {
+                "input": lease_delayed_readmit_in,
+                "expected": lease_delayed_readmit_out,
+            },
+            "arbiter_fresh_readmit_grant_accepted": {
+                "input": lease_fresh_readmit_in,
+                "expected": lease_fresh_readmit_out,
+            },
+            "arbiter_exact_10000ms_ack_fences_first": {
+                "input": lease_exact_10000_ack_in,
+                "expected": lease_exact_10000_ack_out,
+            },
             "event_bus_ownership_fence_cases": {
                 "fences": fence_records,
-                "current_epoch_by_cell": {str(k): v for k, v in cur_epochs.items()},
+                "current_epoch_by_cell": {f"{s}:{c}": ep for (s, c), ep in sorted(cur_epochs.items())},
                 "cases": eb_fence_cases,
             },
         },

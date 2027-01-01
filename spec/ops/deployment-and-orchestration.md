@@ -72,10 +72,10 @@ Live balance, `LiveConfig`, and static obstacle updates roll out with zero downt
 ### 5.1 Shared vs. Per-Version Infrastructure
 
 - **Shared (long-lived across deploys):**
-  - **Postgres:** Durable Meta DB (backward-compatible schema migrations run prior to booting green).
+  - **Postgres:** Durable Meta DB (backward-compatible schema migrations run prior to booting green), including the shared **`ownership_epoch_fences`** table keyed by `(stack_id, cell_id, fenced_epoch)` so every Meta Event Bus consumer worker across all partitions observes identical durable fences and blue/green stacks never collide on `(cell_id, ownership_epoch)`.
   - **Redpanda:** Event Bus topics shared across stacks; blue and green Meta workers MUST share the **same stable logical `consumer_group`** across deploys so `transactions.idempotency_keys (event_id, consumer_group)` deduplicates replays seamlessly rather than re-applying events under version-suffixed group names.
   - **Redis:** Ephemeral session registry (6s heartbeat TTL; drained sessions expire naturally).
-- **Per-version (ephemeral per stack):** Mesh Controller, Arbiter Warm Pool, Edge Nodes, AI Nodes, and Meta Platform worker deployments.
+- **Per-version (ephemeral per stack):** Each deployed stack receives a strictly monotonically incremented `stack_id: u32` (stamped onto every `HardEventRecord` and `OwnershipEpochFence`) isolating its Mesh Controller, Arbiter Warm Pool, Edge Nodes, AI Nodes, and Meta Platform worker deployments.
 
 ### 5.2 Rollout Sequence
 

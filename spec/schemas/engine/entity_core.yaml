@@ -72,6 +72,7 @@ types:
       - { name: fuse_remaining_ticks, type: u32 }
       - { name: ttl_ticks, type: u32 }
       - { name: origin_arbiter_id, type: u32 }
+      - { name: handoff_seq, type: u64, default: 0, doc: "Monotonic per-projectile handoff fencing counter preserved across handoffs, split, and merge." }
       - { name: impact_sequence, type: u32, doc: "Monotonic per-projectile hit counter preserved across handoffs for deterministic impact IDs." }
       - { name: data_epoch, type: u32 }
       - { name: game_payload, type: bytes, max_len: 2048 }
@@ -89,10 +90,12 @@ types:
       - { name: ticks_until_next_pulse, type: u32 }
       - { name: fuse_remaining_ticks, type: u32, doc: "Pre-arming countdown in fixed 60Hz ticks; zone pulses begin when fuse_remaining_ticks reaches 0." }
       - { name: remaining_duration_ticks, type: u32 }
-      - { name: impact_sequence, type: u32, doc: "Monotonic per-zone pulse hit counter for deterministic SHA-256 impact_id derivation." }
+      - { name: impact_sequence, type: u32, doc: "Monotonic per-zone pulse hit counter." }
+      - { name: pulse_index, type: u32, default: 0, doc: "Monotonic per-zone pulse counter incremented once per pulse for unified SMA-ZONE-HIT-V1 impact_id derivation." }
       - { name: data_epoch, type: u32 }
       - { name: local_clipped_only, type: bool, default: false, doc: "When true, evaluates ONLY locally owned active entities (skipping Ghosts) and replicates to intersecting child cells on split." }
       - { name: logical_event_id, type: "option<uuid>", doc: "Default None; set to Some(GlobalEventEnvelope.event_id) for replicated wide local_clipped_only zones so Merge deduplicates distinct per-Arbiter zone_ids and derives identical impact IDs." }
+      - { name: logical_zone_ordinal, type: u16, default: 0, doc: "0-based ordinal distinguishing multiple replicated wide zones spawned from the same logical_event_id." }
       - { name: game_payload, type: bytes, max_len: 2048 }
 
   OpaqueRelay:
@@ -115,8 +118,9 @@ types:
       - { name: partition_key, type: string, max_len: 128 }
       - { name: event_type, type: u16 }
       - { name: tick, type: u64 }
-      - { name: cell_id, type: u32, doc: "Logical cell identifier paired with ownership_epoch for per-(cell_id, epoch) OwnershipEpochFence cutoff checks." }
-      - { name: ownership_epoch, type: u32, doc: "Monotonic cell ownership fencing token; consumers accept historical backlog with tick <= max_valid_tick[cell_id][ownership_epoch] and reject zombie writes with tick > max_valid_tick." }
+      - { name: stack_id, type: u32, doc: "Monotonically incremented deployment/cluster stack ID preventing blue/green (cell_id, ownership_epoch) collisions." }
+      - { name: cell_id, type: u32, doc: "Logical cell identifier paired with (stack_id, ownership_epoch) for per-(stack_id, cell_id, epoch) OwnershipEpochFence cutoff checks." }
+      - { name: ownership_epoch, type: u32, doc: "Monotonic cell ownership fencing token; consumers accept historical backlog with tick <= max_valid_tick[stack_id][cell_id][ownership_epoch] and reject zombie writes with tick > max_valid_tick." }
       - { name: payload, type: bytes, max_len: 16384 }
 
   GlobalEventRequest:
@@ -157,6 +161,13 @@ types:
       - { name: reason_code, type: u16 }
       - { name: detail, type: string, max_len: 128 }
 
+  ProposalAcceptance:
+    kind: record
+    doc: "Per-proposal deferred terminal acceptance emitted by callbacks (e.g., tick_entity resolving a contention window) so the engine writes outcome_code=0 and emits exactly one ActionAck."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: target_entity, type: EntityId }
+
   ProposalRejection:
     kind: record
     doc: "Per-proposal deterministic rejection emitted by callbacks (e.g., tick_entity resolving deferred contention) while still applying winning entity_mutations and despawn_entities."
@@ -190,6 +201,8 @@ types:
     doc: "Pure deterministic output returned by game-plugin callbacks on the 60Hz tick."
     fields:
       - { name: rejection, type: "option<ActionRejection>", doc: "When Some, engine emits DownstreamPayload::ActionFailed and applies zero entity mutations." }
+      - { name: deferred_pending, type: bool, default: false, doc: "When true (and rejection is None), engine tracks event_id as in-progress deferred without emitting ActionAck or recording terminal outcome_code=0 yet." }
+      - { name: proposal_accepts, type: "vec<ProposalAcceptance>", max_len: 16, doc: "Per-proposal deferred terminal acceptances emitted when resolving deferred contention windows (engine records outcome_code=0 and emits exactly one ActionAck per entry)." }
       - { name: proposal_rejections, type: "vec<ProposalRejection>", max_len: 64, doc: "Per-proposal rejections emitted alongside winning entity_mutations and despawn_entities (e.g., deferred contention losers)." }
       - { name: entity_mutations, type: "ordered_map<EntityId, EntityRecord>", max_len: 256 }
       - { name: spawn_projectiles, type: "vec<ProjectileActor>", max_len: 64 }

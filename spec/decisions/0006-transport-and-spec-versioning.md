@@ -33,7 +33,7 @@ Every UDP datagram on **Edge ↔ Arbiter** and **Arbiter ↔ Arbiter** links MUS
 
 | Offset | Field | Type | Bytes | Semantics |
 | :--- | :--- | :--- | :--- | :--- |
-| `0` | `wire_version` | `u16` LE | 2 | Must match supported `wire_protocol_version` (`7`). |
+| `0` | `wire_version` | `u16` LE | 2 | Must match supported `wire_protocol_version` (`8`). |
 | `2` | `channel` | `u8` | 1 | `0` = `Unreliable` (Ghosts, movement); `1` = `ReliableUnordered` (proposals, impacts, handoffs). Other values rejected. |
 | `3` | `auth_epoch` | `u32` LE | 4 | Key-rotation epoch; accepts `current_auth_epoch` and `current_auth_epoch - 1` during the 2-epoch grace window (`RotateAuthKey`), rejecting all older or unknown epochs. |
 | `7` | `sender_kind` | `u8` | 1 | `NodeKind` discriminator (`0` = `Arbiter`, `1` = `Edge`, `2` = `Controller`, `3` = `AiNode`, `4` = `Meta`). Prevents cross-role `sender_id` collision (e.g., Edge `5` vs Arbiter `5`). |
@@ -41,8 +41,8 @@ Every UDP datagram on **Edge ↔ Arbiter** and **Arbiter ↔ Arbiter** links MUS
 | `12` | `dest_kind` | `u8` | 1 | Destination `NodeKind`; receiver MUST verify `header.dest_kind == local_node_kind`. |
 | `13` | `dest_id` | `u32` LE | 4 | Destination node identifier; receiver MUST verify `header.dest_id == local_node_id` so A→B frames cannot be replayed to C. |
 | `17` | `seq` | `u64` LE | 8 | Monotonic **per-`(sender_kind, sender_id, auth_epoch, dest_kind, dest_id, channel)`** packet sequence / nonce (independent sequence spaces for channel `0` and channel `1` per peer link, starting at `1`). |
-| `25` | `ack_seq` | `u64` LE | 8 | Highest received **`ReliableUnordered` (`channel = 1`)** sequence number from peer (`0` if none received yet). |
-| `33` | `ack_bits` | `u32` LE | 4 | Bitmask acknowledging the 32 **`ReliableUnordered` (`channel = 1`)** sequences preceding `ack_seq` (`bit i` = `ack_seq - 1 - i`). |
+| `25` | `ack_seq` | `u64` LE | 8 | Highest received **`ReliableUnordered` (`channel = 1`)** sequence number from peer for `auth_epoch` matching `(sender_kind, sender_id, auth_epoch)` (`0` if none received yet). |
+| `33` | `ack_bits` | `u32` LE | 4 | Bitmask acknowledging the 32 **`ReliableUnordered` (`channel = 1`)** sequences preceding `ack_seq` within `auth_epoch` matching `(sender_kind, sender_id, auth_epoch)` (`bit i` = `ack_seq - 1 - i`). |
 | `37` | `hmac_tag` | `[u8; 32]` | 32 | HMAC-SHA256 authentication tag. |
 
 Followed immediately at offset `69` by `payload_bytes` (canonical envelope per `ADR-0004`).

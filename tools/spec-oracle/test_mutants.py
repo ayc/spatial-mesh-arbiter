@@ -423,11 +423,45 @@ def test_ledger_future_skew_and_merge_mutants() -> None:
     assert oc["engine_rate_limited_outcome_code"] == 4
     assert oc["game_conflict_outcome_code"] == 259
     assert oc["lookup_engine_reject"] != oc["lookup_game_reject"]
+    rejected_low_code = False
     try:
         oracle.encode_game_reject_outcome(3)
-        raise AssertionError("encode_game_reject_outcome must reject raw code < 0x0100")
     except AssertionError:
-        pass
+        rejected_low_code = True
+    assert rejected_low_code, "encode_game_reject_outcome must reject raw code < 0x0100"
+
+    # Pass 5.8a: EventDedupeEntry issued_tick 40B wire roundtrip + max(recorded, issued) TTL
+    eit = data["event_dedupe_entry_issued_tick_ttl_proof"]
+    assert eit["wire_bytes"] == 40
+    assert eit["replay_at_3700_expected"] == "Duplicate"
+    assert eit["replay_at_3715_expected"] == "Expired"
+
+    # Pass 5.8a: 65-command entity handoff latches ONLY that entity; unrelated entities succeed & transfer cleanly to C
+    pli = data["event_dedupe_per_entity_latch_isolation"]
+    assert pli["entity_501_exported_count"] == 64
+    assert pli["entity_502_latch_expiry_on_a"] is None
+    assert pli["arbiter_b_import_501"]["global_ring_latched"] is False
+    assert pli["arbiter_b_501_new_cmd"] == "QueueFull"
+    assert pli["arbiter_b_502_new_cmd"] == "Inserted"
+    assert pli["entity_502_latch_expiry_b_to_c"] is None
+    assert pli["arbiter_c_502_new_cmd"] == "Inserted"
+
+    # Pass 5.8a: Deferred terminal outcome lifecycle (0 premature acks, 1 ack winner, 1 reject loser, cached T+10 replay)
+    dto = data["deferred_terminal_outcome_lifecycle"]
+    assert dto["premature_acks_before_resolve"] == 0
+    assert dto["winner_acks"] == 1 and dto["loser_rejects"] == 1
+    assert dto["retry_winner_result"] == "CoalescedPending"
+    assert dto["retry_loser_result"] == "ReplayedReject:0x0103"
+
+    # Pass 5.8a: Unified SMA-ZONE-HIT-V1 golden vector parity
+    zvec = data["zone_hit_id_unified_vectors"]
+    assert zvec["logical_ord0_arb1_zone7_impact_id"] == zvec["logical_ord0_arb2_zone99_impact_id"]
+    assert zvec["logical_ord0_arb1_zone7_impact_id"] != zvec["logical_ord1_arb1_zone7_impact_id"]
+    assert zvec["non_logical_impact_id"] == oracle.derive_zone_hit_id(zvec["non_logical_zone_id"], zvec["pulse_index"], zvec["victim_id"])
+    assert zvec["logical_ord1_arb1_zone7_impact_id"] == oracle.derive_zone_hit_id(
+        (1 << 63) | (1 << 32) | 7, zvec["pulse_index"], zvec["victim_id"],
+        logical_event_id=zvec["logical_event_id"], logical_zone_ordinal=1,
+    )
 
     # >15-tick future-skew handoff admission guard (ClockSkewExceeded, zero mutation!)
     sk = data["handoff_future_skew_rejection"]
@@ -774,6 +808,8 @@ def test_handoff_and_split_merge_mutants() -> None:
     assert by_name["commit_lost_receiver_dead_discarded"]["expected"]["sender_action"] == "DiscardedOnReceiverCrash"
     assert by_name["commit_lost_receiver_dead_discarded"]["expected"]["session_reconnect_required"] is True
     assert by_name["commit_lost_receiver_alive_recovers_before_expiry"]["expected"]["final_owner"] == "Receiver"
+    assert by_name["commit_lost_receiver_alive_recovers_after_probe_before_expiry"]["expected"]["sender_action"] == "RolledBackOnRejectViaControllerProbe"
+    assert by_name["commit_lost_receiver_alive_recovers_after_probe_before_expiry"]["expected"]["final_owner"] == "Sender"
     assert by_name["commit_lost_receiver_alive_recovers_after_expiry"]["expected"]["final_owner"] == "Sender"
     assert by_name["commit_link_severed_controller_probe_committed"]["expected"]["peer_status"] == "Committed"
     assert by_name["commit_link_severed_controller_probe_committed"]["expected"]["final_owner"] == "Receiver"
@@ -789,6 +825,7 @@ def test_handoff_and_split_merge_mutants() -> None:
             c["receiver_alive"],
             c["retry_recovery_tick"],
             c["peer_committed"],
+            c.get("controller_probe_tick"),
         )
         assert actual == c["expected"], c["name"]
     for rc in ph["probe_commit_race_cases"]:
@@ -797,6 +834,22 @@ def test_handoff_and_split_merge_mutants() -> None:
         # Mutant without atomic abort tombstone MUST exhibit dual ownership!
         bad_race = oracle.simulate_handoff_probe_commit_race(**dict(rc["input"], atomic_abort_tombstone=False))
         assert bad_race["dual_ownership"] is True, rc["name"]
+
+    # Pass 5.8a: Handoff + Merge / Warm-Pool Recycling composition assertions
+    for sc in ph["handoff_merge_successor_cases"]:
+        sc_in = dict(
+            sc["input"],
+            target_live_ownership={int(k): {int(ek): ev for ek, ev in v.items()} for k, v in sc["input"]["target_live_ownership"].items()},
+            target_completed_handoffs={int(k): v for k, v in sc["input"]["target_completed_handoffs"].items()},
+        )
+        assert oracle.simulate_handoff_merge_successor_query(**sc_in) == sc["expected"], sc["name"]
+        assert sc["expected"]["probed_recycled_arbiter"] is False
+        assert sc["expected"]["dual_ownership"] is False
+    tp = ph["merge_source_frozen_third_party_case"]
+    assert oracle.simulate_merge_source_frozen_rejects_third_party(**tp["input"]) == tp["expected"]
+    assert tp["expected"]["commit_ack_accepted"] is False and tp["expected"]["lost_entity"] is False
+    for cf in ph["completed_handoffs_cache_full_cases"]:
+        assert oracle.simulate_completed_handoffs_cache_full(**cf["input"]) == cf["expected"], cf["name"]
 
     psm = json.loads((VECTORS_DIR / "protocol_split_merge.json").read_text(encoding="utf-8"))
     sm_case = psm["split_multipart_wal_cutover_barrier"]
@@ -933,10 +986,32 @@ def test_handoff_and_split_merge_mutants() -> None:
     assert oracle.SplitMergeSimulator.run_split(**bad_sf["input"]) == bad_sf["expected"]
     assert bad_sf["expected"]["raft_outcome"] == "Aborted"
     ebf = psm["event_bus_ownership_fence_cases"]
-    cur_map = {int(k): v for k, v in ebf["current_epoch_by_cell"].items()}
+    cur_map = {tuple(int(x) for x in k.split(":")): v for k, v in ebf["current_epoch_by_cell"].items()}
     assert [oracle.evaluate_event_bus_fence(fences=ebf["fences"], current_epoch_by_cell=cur_map, record=c["record"]) for c in ebf["cases"]] == [
-        "Accepted", "RejectedFenced", "Accepted"
+        "Accepted", "RejectedFenced", "Accepted", "Accepted", "Accepted", "RejectedFenced", "Accepted"
     ]
+    # Pass 5.8a: Early valid SourceFrozen proofs, multi-zone ordinal merge, pre-commit Merge aborts, freshness-checked readmit & exact 10s ACK fence
+    for esf in psm["split_early_valid_source_frozen_proof_cases"]:
+        assert oracle.SplitMergeSimulator.run_split(**esf["input"]) == esf["expected"], esf["name"]
+        assert esf["expected"]["raft_outcome"] == "Committed", esf["name"]
+    mzo = psm["merge_multi_zone_ordinal_preservation"]
+    assert oracle.SplitMergeSimulator.run_merge(**mzo["input"]) == mzo["expected"]
+    assert len(mzo["expected"]["transferred_static_zone_ids"]) == 2 and mzo["expected"]["single_owner_zone_pulse"] is True
+    msk = psm["merge_pre_commit_skew_aborts"]
+    assert oracle.SplitMergeSimulator.run_merge(**msk["input"]) == msk["expected"]
+    assert msk["expected"]["raft_outcome"] == "Aborted" and msk["expected"]["merge_promoted_emitted"] is False
+    mcf = psm["merge_pre_commit_cache_full_aborts"]
+    assert oracle.SplitMergeSimulator.run_merge(**mcf["input"]) == mcf["expected"]
+    assert mcf["expected"]["raft_outcome"] == "Aborted" and mcf["expected"]["pre_commit_abort_reason"] == "CacheFull"
+    dr = psm["arbiter_delayed_readmit_grant_rejected"]
+    assert oracle.SplitMergeSimulator.run_heartbeat_lease_fence(**dr["input"]) == dr["expected"]
+    assert dr["expected"]["readmit_grant_accepted"] is False and dr["expected"]["dual_active_ticks"] == 0
+    fr = psm["arbiter_fresh_readmit_grant_accepted"]
+    assert oracle.SplitMergeSimulator.run_heartbeat_lease_fence(**fr["input"]) == fr["expected"]
+    assert fr["expected"]["readmit_grant_accepted"] is True and fr["expected"]["dual_active_ticks"] == 0
+    ex10 = psm["arbiter_exact_10000ms_ack_fences_first"]
+    assert oracle.SplitMergeSimulator.run_heartbeat_lease_fence(**ex10["input"]) == ex10["expected"]
+    assert ex10["expected"]["arbiter_self_fenced_at_ms"] == 10000 and ex10["expected"]["final_lease_fenced"] is True
     # Equal-sequence merge collision rejected even when committed_handoff_seqs matches!
     eq_seq_merge = oracle.SplitMergeSimulator.run_merge(
         snapshot_tick=10, cutover_tick=12, topology_epoch=3,
@@ -1801,6 +1876,112 @@ def test_spec_check_catches_injected_violations() -> None:
     assert any("FakeType::X" in e for e in scen_errs), scen_errs
     assert any("at least one non-empty assertion" in e for e in scen_errs), scen_errs
     assert any("integer 'timeout_ms' >= 1000" in e for e in scen_errs), scen_errs
+
+    # 8. Pass 5.8a: Scenario I/R timeout floor, interface.md 14-callback completeness, and WIRE_LAYOUT_DIGESTS.json drift mutants!
+    ir_errs: list[str] = []
+    spec_check.validate_scenarios_text(
+        "scenarios_ir.json",
+        json.dumps({"scenarios": [
+            {"id": c, "name": "s", "profile": "mesh", "requires_game": "boids-benchmark", "setup": "ok setup",
+             "timeout_ms": (11999 if c == "I" else (6999 if c == "R" else 5000)),
+             "assertions": ["valid assertion text"]}
+            for c in [chr(x) for x in range(ord("A"), ord("T") + 1)]
+        ]}),
+        idx,
+        ir_errs,
+    )
+    assert any("Scenario I timeout_ms (11999)" in e for e in ir_errs), ir_errs
+    assert any("Scenario R timeout_ms (6999)" in e for e in ir_errs), ir_errs
+
+    with tempfile.TemporaryDirectory() as td:
+        croot = pathlib.Path(td)
+        (croot / "spec" / "engine" / "game-plugin").mkdir(parents=True)
+        (croot / "spec" / "decisions").mkdir(parents=True)
+        (croot / "spec" / "engine" / "game-plugin" / "interface.md").write_text(
+            "## 2. Canonical Callback Table\n"
+            + "".join(f"| `{cb}()` | ctx | Pure | desc |\n" for cb in spec_check.CANONICAL_PLUGIN_CALLBACKS[:-1]),
+            encoding="utf-8",
+        )
+        (croot / "spec" / "decisions" / "0003-engine-game-boundary.md").write_text(
+            "4. **Language-neutral 11-callback seam:**\n",
+            encoding="utf-8",
+        )
+        cb_errs: list[str] = []
+        spec_check.validate_plugin_interface_callbacks(cb_errs, root=croot)
+        assert any("has 13 entries" in e for e in cb_errs), cb_errs
+        assert any("stale 11-callback reference" in e for e in cb_errs), cb_errs
+
+    with tempfile.TemporaryDirectory() as td:
+        droot = pathlib.Path(td)
+        eng_d = droot / "schemas" / "engine"
+        eng_d.mkdir(parents=True)
+        (eng_d / "a.yaml").write_text(
+            "schema_version: 1\n"
+            "namespace: engine.test\n"
+            "types:\n"
+            "  Rec:\n"
+            "    kind: record\n"
+            "    fields:\n"
+            "      - { name: a, type: u32 }\n"
+            "      - { name: b, type: u32 }\n"
+            "  En:\n"
+            "    kind: enum\n"
+            "    tag_type: u8\n"
+            "    variants:\n"
+            "      - { id: 0, name: Zero }\n"
+            "      - { id: 1, name: One }\n",
+            encoding="utf-8",
+        )
+        vfile = droot / "VERSION"
+        vfile.write_text('spec_version: "1.0.0"\nwire_protocol_version: 1\nschema_grammar_version: 1\ngame_schema_versions:\n  demo: 1\n', encoding="utf-8")
+        dfile = droot / "WIRE_LAYOUT_DIGESTS.json"
+        base_digest = spec_check.compute_wire_layout_digest([eng_d / "a.yaml"])
+        dfile.write_text(json.dumps({"engine": {"1": base_digest}, "games": {}}), encoding="utf-8")
+        ok_errs: list[str] = []
+        spec_check.validate_wire_layout_digests(ok_errs, root=droot, schemas_dir=droot / "schemas", version_file=vfile, digests_file=dfile)
+        assert ok_errs == [], ok_errs
+        # Mutant A: reorder fields a, b -> b, a without bumping version/digest MUST FAIL!
+        (eng_d / "a.yaml").write_text(
+            "schema_version: 1\n"
+            "namespace: engine.test\n"
+            "types:\n"
+            "  Rec:\n"
+            "    kind: record\n"
+            "    fields:\n"
+            "      - { name: b, type: u32 }\n"
+            "      - { name: a, type: u32 }\n"
+            "  En:\n"
+            "    kind: enum\n"
+            "    tag_type: u8\n"
+            "    variants:\n"
+            "      - { id: 0, name: Zero }\n"
+            "      - { id: 1, name: One }\n",
+            encoding="utf-8",
+        )
+        reorder_errs: list[str] = []
+        spec_check.validate_wire_layout_digests(reorder_errs, root=droot, schemas_dir=droot / "schemas", version_file=vfile, digests_file=dfile)
+        assert any("layout digest mismatch" in e for e in reorder_errs), reorder_errs
+        # Mutant B: renumber enum variant One id 1 -> 2 without bumping version/digest MUST FAIL!
+        (eng_d / "a.yaml").write_text(
+            "schema_version: 1\n"
+            "namespace: engine.test\n"
+            "types:\n"
+            "  Rec:\n"
+            "    kind: record\n"
+            "    fields:\n"
+            "      - { name: a, type: u32 }\n"
+            "      - { name: b, type: u32 }\n"
+            "  En:\n"
+            "    kind: enum\n"
+            "    tag_type: u8\n"
+            "    variants:\n"
+            "      - { id: 0, name: Zero }\n"
+            "      - { id: 2, name: One }\n",
+            encoding="utf-8",
+        )
+        renum_errs: list[str] = []
+        spec_check.validate_wire_layout_digests(renum_errs, root=droot, schemas_dir=droot / "schemas", version_file=vfile, digests_file=dfile)
+        assert any("layout digest mismatch" in e for e in renum_errs), renum_errs
 
 
 def main() -> int:

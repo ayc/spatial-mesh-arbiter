@@ -102,6 +102,7 @@ types:
           - { name: udp_endpoint, type: string, max_len: 128 }
           - { name: tcp_endpoint, type: string, max_len: 128 }
           - { name: data_epoch, type: u32 }
+          - { name: sent_monotonic_ms, type: u64, doc: "Arbiter suspend-aware host-monotonic send timestamp echoed in AssignJurisdiction.acked_sent_monotonic_ms." }
       - id: 1
         name: Heartbeat
         fields:
@@ -146,7 +147,7 @@ types:
           - { name: handoff_seq, type: u64 }
       - id: 8
         name: HandoffStatusQuery
-        doc: "Sent by a handoff sender after COMMIT_ACK_RETRY_TICKS without CommitAck to adjudicate terminal handoff outcome via the Controller."
+        doc: "Sent by a handoff sender after COMMIT_ACK_RETRY_TICKS without CommitAck to adjudicate terminal handoff outcome via the Controller (which follows transitive merged_successor chains and never probes recycled warm-pool Arbiters)."
         fields:
           - { name: handoff_id, type: uuid }
           - { name: handoff_seq, type: u64 }
@@ -187,9 +188,10 @@ types:
           - { name: arbiter_id, type: u32 }
           - { name: ownership_epoch, type: u32 }
           - { name: last_tick, type: u64 }
+          - { name: sent_monotonic_ms, type: u64, doc: "Arbiter suspend-aware host-monotonic send timestamp echoed in ReadmitArbiter.acked_sent_monotonic_ms." }
       - id: 14
         name: HandoffCommittedReply
-        doc: "Receiver reply to CheckHandoffCommitted sourced from live ownership or completed_handoffs (accepted=false writes an atomic abort tombstone and purges any uncommitted shadow)."
+        doc: "Receiver reply to CheckHandoffCommitted sourced from live authoritative ownership (matching handoff_seq) or completed_handoffs (accepted=false writes an atomic abort tombstone and purges any uncommitted shadow)."
         fields:
           - { name: handoff_id, type: uuid }
           - { name: committed, type: bool }
@@ -259,6 +261,8 @@ types:
           - { name: cell_id, type: u32 }
           - { name: topology_epoch, type: u32 }
           - { name: ownership_epoch, type: u32, doc: "Monotonic cell ownership fencing token carried onto emitted HardEventRecords." }
+          - { name: grant_seq, type: u64, doc: "Strictly monotonic lease-grant sequence; Arbiter rejects any grant where grant_seq <= last_grant_seq." }
+          - { name: acked_sent_monotonic_ms, type: u64, doc: "Echoed RegisterArbiter.sent_monotonic_ms bootstrapping last_acked_sent_monotonic_ms from send time (never receipt time)." }
           - { name: start_tick, type: u64, doc: "Authoritative Controller tick used to bootstrap a fresh or crash-replacement Arbiter's local clock prior to metronome pacing." }
           - { name: bounds, type: Rect }
           - { name: neighbors, type: "vec<NeighborRegion>", max_len: 64 }
@@ -325,10 +329,12 @@ types:
         name: FinalizeSplit
         fields:
           - { name: split_id, type: uuid }
-          - { name: cell_id, type: u32 }
+          - { name: parent_cell_id, type: u32, doc: "Parent cell ID retained uninterrupted across the split (never fenced)." }
+          - { name: parent_ownership_epoch, type: u32, doc: "Parent ownership epoch retained uninterrupted for parent_bounds." }
+          - { name: child_cell_id, type: u32, doc: "Brand-new child cell ID allocated for child_bounds." }
+          - { name: child_ownership_epoch, type: u32, doc: "Initial child ownership epoch (1 for a brand-new child cell)." }
           - { name: topology_epoch, type: u32 }
           - { name: resume_tick, type: u64, doc: "Authoritative Controller tick used to bootstrap child clock via max(cutover_tick, resume_tick)." }
-          - { name: ownership_epoch, type: u32 }
       - id: 13
         name: CommitMerge
         fields:
@@ -388,17 +394,19 @@ types:
           - { name: controller_tick, type: u64 }
       - id: 21
         name: ReadmitArbiter
-        doc: "Re-admission grant for a LeaseFenced Arbiter whose cell was NOT reassigned; increments ownership_epoch and un-fences the sticky LeaseFenced latch."
+        doc: "Freshness-checked re-admission grant for a LeaseFenced Arbiter whose cell was NOT reassigned; requires matching acked_sent_monotonic_ms, elapsed < ARBITER_LEASE_DURATION_MS, ownership_epoch > local_ownership_epoch, and grant_seq > last_grant_seq."
         fields:
           - { name: cell_id, type: u32 }
           - { name: ownership_epoch, type: u32 }
+          - { name: grant_seq, type: u64, doc: "Strictly monotonic lease-grant sequence; Arbiter rejects any grant where grant_seq <= last_grant_seq." }
+          - { name: acked_sent_monotonic_ms, type: u64, doc: "Echoed RequestReadmission.sent_monotonic_ms bootstrapping last_acked_sent_monotonic_ms from send time (never receipt time)." }
           - { name: topology_epoch, type: u32 }
           - { name: resume_tick, type: u64 }
           - { name: bounds, type: Rect }
           - { name: neighbors, type: "vec<NeighborRegion>", max_len: 64 }
       - id: 22
         name: CheckHandoffCommitted
-        doc: "Controller TCP probe processed in Step 2 (before Step 4 mesh messages). Replies committed=true if already committed; otherwise atomically purges any uncommitted shadow, records an abort tombstone (accepted=false) in completed_handoffs, and replies committed=false."
+        doc: "Controller TCP probe processed in Step 2 (before Step 4 mesh messages). Checks both live authoritative ownership (matching handoff_seq) AND completed_handoffs (accepted=true); otherwise atomically purges any uncommitted shadow, records an abort tombstone (accepted=false) in completed_handoffs, and replies committed=false."
         fields:
           - { name: handoff_id, type: uuid }
           - { name: handoff_seq, type: u64 }
@@ -448,7 +456,7 @@ types:
           - { name: requester_arbiter_id, type: u32 }
       - id: 8
         name: GameMetaCommand
-        doc: "Game-blind Meta-to-Arbiter command routed via callback #11 apply_meta_command and deduplicated strictly by event_id in EventDedupeRing."
+        doc: "Game-blind Meta-to-Arbiter command routed via callback #14 apply_meta_command and deduplicated strictly by event_id in EventDedupeRing."
         fields:
           - { name: event_id, type: uuid }
           - { name: issued_tick, type: u64, doc: "Origin tick for EventDedupeRing bounded replay horizon enforcement." }
@@ -588,23 +596,37 @@ types:
       - { name: entity_id, type: EntityId }
       - { name: directive, type: AiDirective }
 
+  SpawnRejectReason:
+    kind: enum
+    tag_type: u8
+    doc: "Canonical rejection reason returned on SpawnEntityResult.reject_reason."
+    variants:
+      - { id: 0, name: None }
+      - { id: 1, name: CellFull }
+      - { id: 2, name: InvalidPayload }
+      - { id: 3, name: EpochMismatch }
+      - { id: 4, name: AlreadyExists }
+      - { id: 5, name: InternalError }
+
   SpawnEntityResult:
     kind: record
-    doc: "Deterministic Arbiter-to-Meta response confirming acceptance or rejection of MeshInternalEvent::SpawnEntity over WireMessageType::SPAWN_ENTITY_RESULT (16)."
+    doc: "Deterministic Arbiter-to-Meta response confirming acceptance or rejection of MeshInternalEvent::SpawnEntity over WireMessageType::SPAWN_ENTITY_RESULT (16). Duplicate redeliveries return the original idempotent result."
     fields:
       - { name: event_id, type: uuid }
       - { name: entity_id, type: EntityId }
       - { name: accepted, type: bool }
-      - { name: reject_reason, type: u8 }
+      - { name: reject_reason, type: SpawnRejectReason }
 
   OwnershipEpochFence:
     kind: record
-    doc: "Control event emitted by the Mesh Controller to controller.mesh.events after revoking the previous owner's broker producer epoch/credentials. Defines per-(cell_id, epoch) max_valid_tick cutoffs preserving valid lagged backlog while rejecting zombie post-cutoff writes."
+    doc: "Control event emitted by the Mesh Controller to controller.mesh.events after revoking the previous owner's broker producer epoch/credentials. Keyed durably by (stack_id, cell_id, fenced_epoch) in PostgreSQL ownership_epoch_fences so blue/green stacks never collide and all workers share identical cutoffs."
     fields:
       - { name: event_id, type: uuid }
+      - { name: stack_id, type: u32, doc: "Monotonically incremented deployment/cluster stack ID isolating blue/green stacks." }
       - { name: cell_id, type: u32 }
       - { name: fenced_epoch, type: u32 }
       - { name: new_epoch, type: u32 }
+      - { name: new_arbiter_id, type: u32, doc: "New owning Arbiter ID for downstream consumer remapping." }
       - { name: max_valid_tick, type: u64 }
 
   ArbiterCrashedEvent:
@@ -621,7 +643,7 @@ types:
 
   DeadLetterRecord:
     kind: record
-    doc: "Durable dead-letter envelope retaining failed Event Bus coordinates (ADR-0002) and original raw record (original_payload cap 40960 B > max HardEventRecord 16686 B and max ArbiterCrashedEvent 32844 B; full DeadLetterRecord max 41464 B)."
+    doc: "Durable dead-letter envelope retaining failed Event Bus coordinates (ADR-0002) and original raw record (original_payload cap 40960 B > max HardEventRecord 16690 B and max ArbiterCrashedEvent 32844 B; full DeadLetterRecord max 41464 B)."
     fields:
       - { name: event_id, type: uuid }
       - { name: source_topic, type: string, max_len: 128 }

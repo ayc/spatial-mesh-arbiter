@@ -14,11 +14,12 @@ types:
 
   EventDedupeEntry:
     kind: record
-    doc: "Transferable EventDedupeRing entry preserving event_id deduplication across handoffs, splits, and merges (MEM-01)."
+    doc: "Transferable EventDedupeRing entry (40 bytes) preserving exact max(recorded_tick, issued_tick) + EVENT_DEDUPE_TTL_TICKS expiry across handoffs, splits, and merges (MEM-01)."
     fields:
       - { name: event_id, type: uuid }
       - { name: entity_id, type: EntityId }
       - { name: recorded_tick, type: u64 }
+      - { name: issued_tick, type: u64 }
 
   CompletedHandoffEntry:
     kind: record
@@ -58,6 +59,7 @@ types:
       - { id: 4, name: UnknownHandoff }
       - { id: 5, name: TopologyMismatch }
       - { id: 6, name: AbortedByProbe }
+      - { id: 7, name: CacheFull }
 
   ProjectileHandoffMessage:
     kind: enum
@@ -131,7 +133,7 @@ types:
       - { name: data_epoch, type: u32 }
       - { name: recent_ledger_keys, type: "vec<EntityLedgerKey>", max_len: 64 }
       - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 64, doc: "Up to 64 newest entity-scoped EventDedupeRing entries surviving handoff." }
-      - { name: event_dedupe_latch_expires_at_tick, type: "option<u64>", doc: "Fail-closed EventDedupeRing latch expiry max_omitted_expiry_tick if the entity carried > 64 active entries or originated from a saturated ring; None otherwise." }
+      - { name: event_dedupe_latch_expires_at_tick, type: "option<u64>", doc: "Per-entity fail-closed EventDedupeRing latch expiry (stored strictly in entity_event_dedupe_latches[entity_id], never latching the receiver global ring); None otherwise." }
       - { name: saturation_latch_expires_at_tick, type: "option<u64>", doc: "Exact expiry tick max(existing_latch, max_omitted_impact_tick + MAX_EVENT_AGE_TICKS) if the entity exceeded 64 recent keys or originated from a saturated bucket; None otherwise." }
 
   EntityHandoffMessage:
@@ -206,6 +208,8 @@ types:
       - { name: ledger_buckets, type: "vec<LedgerBucketSnapshot>", max_len: 80, doc: "Covers up to 60 active ring buckets plus up to 15 deferred future buckets (<= 75 total)." }
       - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 4096 }
       - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 8192 }
+      - { name: ring_saturation_latch_expires_at_tick, type: "option<u64>", doc: "Global EventDedupeRing fail-closed saturation latch expiry tick if set; None otherwise." }
+      - { name: entity_event_dedupe_latches, type: "vec<EntitySaturationLatch>", max_len: 4096, doc: "Per-entity EventDedupeRing fail-closed saturation latches surviving split without latching unrelated entities." }
       - { name: completed_handoffs, type: "vec<CompletedHandoffEntry>", max_len: 4096 }
 
   SplitWalDelta:
@@ -229,6 +233,8 @@ types:
       - { name: saturated_ledger_ticks, type: "vec<u64>", max_len: 64 }
       - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 1024 }
       - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 256 }
+      - { name: ring_saturation_latch_expires_at_tick, type: "option<u64>", doc: "Updated global EventDedupeRing fail-closed saturation latch expiry tick if set; None otherwise." }
+      - { name: entity_event_dedupe_latches, type: "vec<EntitySaturationLatch>", max_len: 1024, doc: "Per-entity EventDedupeRing fail-closed saturation latches updated on this WAL part." }
       - { name: completed_handoffs, type: "vec<CompletedHandoffEntry>", max_len: 256 }
 
   SplitHandoffMessage:
@@ -287,6 +293,8 @@ types:
       - { name: ledger_buckets, type: "vec<LedgerBucketSnapshot>", max_len: 80, doc: "Covers up to 60 active ring buckets plus up to 15 deferred future buckets (<= 75 total)." }
       - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 4096 }
       - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 8192 }
+      - { name: ring_saturation_latch_expires_at_tick, type: "option<u64>", doc: "Global EventDedupeRing fail-closed saturation latch expiry tick if set; None otherwise." }
+      - { name: entity_event_dedupe_latches, type: "vec<EntitySaturationLatch>", max_len: 4096, doc: "Per-entity EventDedupeRing fail-closed saturation latches surviving merge without latching unrelated entities." }
       - { name: completed_handoffs, type: "vec<CompletedHandoffEntry>", max_len: 4096 }
 
   MergeWalDelta:
@@ -310,6 +318,8 @@ types:
       - { name: saturated_ledger_ticks, type: "vec<u64>", max_len: 64 }
       - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 1024 }
       - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 256 }
+      - { name: ring_saturation_latch_expires_at_tick, type: "option<u64>", doc: "Updated global EventDedupeRing fail-closed saturation latch expiry tick if set; None otherwise." }
+      - { name: entity_event_dedupe_latches, type: "vec<EntitySaturationLatch>", max_len: 1024, doc: "Per-entity EventDedupeRing fail-closed saturation latches updated on this WAL part." }
       - { name: completed_handoffs, type: "vec<CompletedHandoffEntry>", max_len: 256 }
 
   MergeHandoffMessage:

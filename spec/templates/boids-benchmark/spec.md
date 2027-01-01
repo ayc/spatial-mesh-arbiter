@@ -12,7 +12,7 @@
 
 ## 1. Design Goals
 
-1. **Prove the plugin seam:** Implement all 11 callbacks of [`game-plugin/interface.md`](../../engine/game-plugin/interface.md) using only engine primitives and a 6-byte `game_ext` payload.
+1. **Prove the plugin seam:** Implement all 14 callbacks of [`game-plugin/interface.md`](../../engine/game-plugin/interface.md) using only engine primitives and a 6-byte `game_ext` payload.
 2. **Drive full mesh dynamics:** Combine deterministic flocking movement with a single kinetic pushback projectile intent so splits, merges, Ghost relays, handoffs, cross-boundary KiDi blending, and idempotency ledgers all execute under repeatable load.
 3. **Cross-language parity:** Produce bit-identical states and trajectories across Python, Rust, Blood, and other conforming engines using `q32_32` math ([`ADR-0001`](../../decisions/0001-deterministic-fixed-point-math.md)).
 
