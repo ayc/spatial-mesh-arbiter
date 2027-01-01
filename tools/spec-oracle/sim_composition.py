@@ -11,7 +11,7 @@ Tests composed safety invariants across concurrent:
 
 Supports:
   - `--mode option-a-plus` (default): enforces Option A+ rules and asserts 0 invariant violations.
-  - `--mode reproduce-5.8`: runs targeted/randomized fault injections reproducing all 29 Phase 5.8–5.19 bugs
+  - `--mode reproduce-5.8`: runs targeted/randomized fault injections reproducing all 30 Phase 5.8–5.20 bugs
     (proving the simulator genuinely fails whenever any safety invariant is violated).
 """
 
@@ -77,6 +77,7 @@ class SimConfig:
     refuse_meta_cmd_for_absent_entity: bool = True
     refuse_meta_cmd_for_handoff_transition: bool = True
     timeout_use_min_live_arbiter_tick: bool = True
+    crash_refund_requires_safe_tick_expiry: bool = True
     publisher_fail_stop_ms: bool = True
     publisher_channel_capacity: int = PUBLISHER_CHANNEL_CAPACITY
     idempotent_finalize_merge: bool = True
@@ -381,6 +382,7 @@ class CompositionWorld:
         )
         self.arbiters[aid] = node
         self.controller_last_hb_ms[aid] = self.now_ms
+        self.controller_last_hb_tick[aid] = 0
         self.controller_latest_sent_ms[aid] = self.now_ms
         self.controller_grant_deadline_ms[aid] = self.now_ms + CONTROLLER_REASSIGN_LEASE_MS
         return node
@@ -1196,6 +1198,13 @@ class CompositionWorld:
         child.grant_seq = p["grant_seq"]
         child.last_acked_sent_ms = echoed_ms
         child.local_topology_epoch = max(child.local_topology_epoch, msg_epoch)
+        if op is not None:
+            parent = self.arbiters.get(op["parent"])
+            if parent is not None:
+                child.clock_lag_ticks = min(child.clock_lag_ticks, parent.clock_lag_ticks)
+            else:
+                child.clock_lag_ticks = 0
+            child.local_tick = max(child.local_tick, op["cutover_tick"], max(0, self.tick - child.clock_lag_ticks))
         child.record_applied_rebalance_op(op_id, self.tick)
         child.staged_op_id = None
         child.staged_entities.clear()
@@ -1627,7 +1636,7 @@ class CompositionWorld:
                 self.controller_last_hb_tick[a.arbiter_id] = a.local_tick
         # Sample real heartbeat-derived safe_tick = min(controller_tick, min_live_arbiter_tick) at 1 Hz (Phase 5.17 Astra P1-5)!
         live_ticks = [
-            self.controller_last_hb_tick.get(a.arbiter_id, a.local_tick)
+            self.controller_last_hb_tick.get(a.arbiter_id, 0)
             for a in self.arbiters.values()
             if a.state in ("Active", "Draining") and not a.producer_revoked
         ]
@@ -1691,7 +1700,9 @@ class CompositionWorld:
             return None
         self.redispatch_calls += 1
         # Phase 5.14 (Astra P0-1): atomic conditional rebind WHERE tx_id = $tx_id AND status = 'PENDING' (rows_affected == 1)!
-        if self.cfg.guard_redispatch_only_when_pending and tx.status != "PENDING":
+        # Scoped strictly to pre-send Meta SQL rebinds (rebind_before_send=True); already-transmitted delayed TCP commands
+        # (rebind_before_send=False) arrive directly at the Arbiter, which has no PostgreSQL access (NO-IO-01).
+        if rebind_before_send and self.cfg.guard_redispatch_only_when_pending and tx.status != "PENDING":
             return None
         # Phase 5.19 (Astra P1-5): Meta MUST commit UPDATE transactions.pending SET arbiter_id = $new_arbiter_id
         # strictly BEFORE transmitting, independent of whether the target accepts or refuses!
@@ -1982,6 +1993,29 @@ class CompositionWorld:
                     if tx.tx_id in dlq_txs:
                         continue
                     if self.cfg.broker_end_offset_crash_drain:
+                        if self.cfg.crash_refund_requires_safe_tick_expiry:
+                            if self.dlq_records:
+                                continue
+                            if self.cfg.timeout_use_min_live_arbiter_tick:
+                                safe_ok = any(
+                                    (self.now_ms - sample_ms) >= (CONTROLLER_REASSIGN_LEASE_MS + 1_000)
+                                    and st >= tx.expires_at_tick
+                                    for sample_ms, st in self.controller_safe_tick_history
+                                )
+                            else:
+                                safe_ok = any(
+                                    (self.now_ms - sample_ms) >= (CONTROLLER_REASSIGN_LEASE_MS + 1_000)
+                                    and ct >= tx.expires_at_tick
+                                    for sample_ms, ct in self.controller_tick_history
+                                ) or (self.tick >= tx.expires_at_tick + 660)
+                            if not safe_ok:
+                                continue
+                            cut = self.pending_timeout_cuts.setdefault(
+                                tx.tx_id, {p: len(recs) for p, recs in self.partitions.items()}
+                            )
+                            if not all(self.consumer_committed_offset[p] >= end_off for p, end_off in cut.items()):
+                                continue
+                            self.pending_timeout_cuts.pop(tx.tx_id, None)
                         tx.status = "REFUNDED"
                         tx.refunded_applied = True
                     else:
@@ -2042,6 +2076,8 @@ class CompositionWorld:
                     repl.state = "Active"
                     repl.cell_id = cid
                     repl.ownership_epoch = new_ep
+                    repl.clock_lag_ticks = 0
+                    repl.local_tick = self.tick
                     self.next_grant_seq += 1
                     repl.grant_seq = self.next_grant_seq
                     repl.last_acked_sent_ms = repl.last_hb_sent_ms
@@ -2149,7 +2185,7 @@ class CompositionWorld:
 # ======================================================================
 
 def reproduce_5_8_bugs() -> dict[str, str]:
-    """Reproduce all 29 Phase 5.8–5.19 composition bugs and return the violation caught for each."""
+    """Reproduce all 30 Phase 5.8–5.20 composition bugs and return the violation caught for each."""
     caught: dict[str, str] = {}
 
     # Bug 1: Post-freeze Commit rejected BEFORE checking completed_handoffs -> Dual Ownership (Opus 5.8 correction / Astra P1-1)
@@ -2379,7 +2415,7 @@ def reproduce_5_8_bugs() -> dict[str, str]:
 
     # Bug 12 (Astra P1-9): DLQ barrier matching only tx_id misses (cell_id, ownership_epoch) & (0, 0) poison sentinel -> INV-3!
     def _run_bug12(cell_epoch_barrier: bool, poison_sentinel: bool = False) -> CompositionWorld:
-        bw = CompositionWorld(12, SimConfig(dlq_cell_epoch_barrier=cell_epoch_barrier))
+        bw = CompositionWorld(12, SimConfig(dlq_cell_epoch_barrier=cell_epoch_barrier, crash_refund_requires_safe_tick_expiry=False))
         bw.setup_cluster(num_active=2, entities_per_arbiter=2)
         # Arbiter 1 (cell=1, epoch=1) has PendingTx(1); its CONFIRMED record was quarantined to DLQ as undecodable (tx_id=0)
         bw.pending_txs[1] = PendingTx(1, 1, 1, 1, 120)
@@ -2491,7 +2527,7 @@ def reproduce_5_8_bugs() -> dict[str, str]:
 
     # Bug 16 (Phase 5.13 Astra P0-3): Meta re-dispatches ApplyConsumable after split without rebinding transactions.pending.arbiter_id -> INV-3!
     def _run_bug16(rebind_tx: bool) -> CompositionWorld:
-        bw = CompositionWorld(16, SimConfig(rebind_pending_tx_arbiter_on_redispatch=rebind_tx, drop_rate=0.0))
+        bw = CompositionWorld(16, SimConfig(rebind_pending_tx_arbiter_on_redispatch=rebind_tx, crash_refund_requires_safe_tick_expiry=False, drop_rate=0.0))
         bw.setup_cluster(num_active=2, entities_per_arbiter=2)
         # Split parent 1 -> child 4
         op_id = bw.start_split(1)
@@ -2552,7 +2588,7 @@ def reproduce_5_8_bugs() -> dict[str, str]:
 
     # Bug 18 (Phase 5.14 Astra P0-1): Outbox re-dispatch executes ApplyConsumable after tx was already REFUNDED -> INV-3!
     def _run_bug18(guard_pending: bool) -> CompositionWorld:
-        bw = CompositionWorld(18, SimConfig(guard_redispatch_only_when_pending=guard_pending, drop_rate=0.0))
+        bw = CompositionWorld(18, SimConfig(guard_redispatch_only_when_pending=guard_pending, crash_refund_requires_safe_tick_expiry=False, drop_rate=0.0))
         bw.setup_cluster(num_active=2, entities_per_arbiter=2)
         op_id = bw.start_split(1)
         assert op_id is not None
@@ -2581,7 +2617,7 @@ def reproduce_5_8_bugs() -> dict[str, str]:
 
     # Bug 19 (Phase 5.14 Astra P0-2): Split duplicate re-dispatch bypasses parent's per-(cell, epoch) DLQ barrier -> INV-3!
     def _run_bug19(stack_wide_dlq: bool) -> CompositionWorld:
-        bw = CompositionWorld(19, SimConfig(dlq_cell_epoch_barrier=True, dlq_stack_wide_barrier=stack_wide_dlq, drop_rate=0.0))
+        bw = CompositionWorld(19, SimConfig(dlq_cell_epoch_barrier=True, dlq_stack_wide_barrier=stack_wide_dlq, crash_refund_requires_safe_tick_expiry=False, drop_rate=0.0))
         bw.setup_cluster(num_active=2, entities_per_arbiter=2)
         # Parent 1 (cell=1, epoch=1) executes tx 1 and emits CONFIRMED, quarantined to DLQ under parent (cell=1, epoch=1)!
         bw.pending_txs[1] = PendingTx(tx_id=1, arbiter_id=1, cell_id=bw.arbiters[1].cell_id, ownership_epoch=1, expires_at_tick=120)
@@ -2618,6 +2654,7 @@ def reproduce_5_8_bugs() -> dict[str, str]:
             SimConfig(
                 flush_publisher_before_transfer=flush_before_transfer,
                 auto_flush_publisher=flush_before_transfer,
+                crash_refund_requires_safe_tick_expiry=False,
                 drop_rate=0.0,
             ),
         )
@@ -2781,7 +2818,7 @@ def reproduce_5_8_bugs() -> dict[str, str]:
     # Bug 24 (Phase 5.17 Astra P0-1): Out-of-order multi-partition ack (seq=2 on part 0 acks while seq=1 on part 1 is unacked)
     # falsely advances non-contiguous publisher watermark -> Split promotes child before seq=1 durable -> child crashes -> INV-3!
     def _run_bug24(contiguous_watermark: bool) -> CompositionWorld:
-        bw = CompositionWorld(24, SimConfig(contiguous_publisher_watermark=contiguous_watermark, drop_rate=0.0))
+        bw = CompositionWorld(24, SimConfig(contiguous_publisher_watermark=contiguous_watermark, crash_refund_requires_safe_tick_expiry=False, drop_rate=0.0))
         bw.setup_cluster(num_active=2, entities_per_arbiter=2)
         bw.pending_txs[1] = PendingTx(1, 1, bw.arbiters[1].cell_id, 1, expires_at_tick=300)
         bw.pending_txs[2] = PendingTx(2, 1, bw.arbiters[1].cell_id, 1, expires_at_tick=300)
@@ -2985,7 +3022,7 @@ def reproduce_5_8_bugs() -> dict[str, str]:
     # Bug 29 (Phase 5.19 Astra P1-5): Refused Meta re-dispatch leaves transactions.pending.arbiter_id bound to old parent ->
     # old parent crashes & drains -> premature crash refund collides with eventual successor CONFIRMED -> INV-3!
     def _run_bug29(rebind_before_refusal: bool) -> CompositionWorld:
-        bw = CompositionWorld(31, SimConfig(rebind_before_receiver_refusal=rebind_before_refusal, drop_rate=0.0))
+        bw = CompositionWorld(31, SimConfig(rebind_before_receiver_refusal=rebind_before_refusal, crash_refund_requires_safe_tick_expiry=False, drop_rate=0.0))
         bw.setup_cluster(num_active=2, entities_per_arbiter=2)
         op_id = bw.start_split(1)
         assert op_id is not None
@@ -3025,6 +3062,53 @@ def reproduce_5_8_bugs() -> dict[str, str]:
         f"Expected Bug 29 protected control to rebind before refusal and confirm on Arbiter 2, got status={ctrl29.pending_txs[1].status}, violations={ctrl29.violations}"
     )
     caught["bug29_refused_redispatch_leaves_stale_arbiter_binding"] = next(v for v in w29.violations if "INV-3" in v)
+
+    # Bug 30 (Phase 5.20): Two-handoff A -> B -> A return cycle with full 12-second Controller reassignment deadline!
+    # Original GameMetaCommand sent to A is delayed in transit while entity 100 moves A -> B -> A and Meta rebinds tx 1 to B.
+    # B crashes and passes the full 12s reassignment deadline -> crash refund without 13s safe_tick expiry gate refunds tx 1
+    # while live owner A (local_tick < expires_at_tick) receives the delayed original command and emits CONFIRMED -> INV-3!
+    def _run_bug30(require_safe_tick: bool) -> CompositionWorld:
+        bw = CompositionWorld(30, SimConfig(crash_refund_requires_safe_tick_expiry=require_safe_tick, drop_rate=0.0))
+        bw.setup_cluster(num_active=2, entities_per_arbiter=1)
+        # Step 1: Entity 100 starts on A (1); tx 1 created with expires_at_tick=1500 (> 12s reassignment deadline ~720 ticks).
+        # Original GameMetaCommand(tx=1, entity=100) is transmitted to A (delayed in transit!).
+        bw.pending_txs[1] = PendingTx(1, 1, bw.arbiters[1].cell_id, 1, expires_at_tick=1500, entity_id=100)
+        # Step 2: Handoff 1 (A -> B) moves entity 100 to B (2).
+        hid1 = bw.start_handoff(1, 2, 100)
+        assert hid1 is not None
+        for _ in range(25):
+            bw.step_tick()
+            assert not bw.violations, bw.violations[0]
+        assert 100 in bw.arbiters[2].entities and 100 not in bw.arbiters[1].entities
+        # Step 3: B starts Handoff 2 (B -> A); during transition, Meta retries tx 1 against B, durably rebinding arbiter_id=2!
+        bw.arbiters[2].entities[100] = 3
+        bw.arbiters[2].outbound[100] = OutboundHandoff(99, 3, 100, 1, bw.tick, bw.tick + 420, "CommittedPendingAck", retry_until_tick=bw.tick + 180)
+        bw.arbiters[1].entities[100] = 3
+        bw.arbiters[1].completed[99] = CompletedEntry(99, 3, 100, completed_tick=bw.tick, accepted=True, commit_tick=bw.tick)
+        bw.session_mappings[100] = 1
+        assert bw.redispatch_pending_tx(1, 2, entity_id=100) is None  # B refuses during CommittedPendingAck, but tx.arbiter_id=2!
+        assert bw.pending_txs[1].arbiter_id == 2
+        # Step 4: B suffers >10s host pause -> fail-stop LeaseFenced -> full 12-second Controller reassignment deadline elapses!
+        bw.arbiters[2].host_ms += ARBITER_LEASE_DURATION_MS + 500
+        for _ in range(735):
+            bw.step_tick()
+            assert not bw.violations, bw.violations[0]
+        assert bw.arbiters[2].state == "Dead" and bw.arbiters[1].is_simulating_owner(100)
+        assert bw.effective_local_tick(bw.arbiters[1]) < bw.pending_txs[1].expires_at_tick
+        # Step 5: Delayed original GameMetaCommand(tx=1, entity=100) finally arrives at live owner A (rebind_before_send=False)!
+        bw.redispatch_pending_tx(1, 1, entity_id=100, rebind_before_send=False)
+        bw.drain_broker_step(max_records=10)
+        bw.replay_dlq()
+        bw.check_invariants()
+        return bw
+
+    w30 = _run_bug30(require_safe_tick=False)
+    assert any("INV-3" in v for v in w30.violations), f"Expected Bug 30 (two-handoff A->B->A delayed cmd vs crash refund) to trigger INV-3, got {w30.violations}"
+    ctrl30 = _run_bug30(require_safe_tick=True)
+    assert not ctrl30.violations and ctrl30.pending_txs[1].status == "CONFIRMED" and not ctrl30.pending_txs[1].refunded_applied, (
+        f"Expected Bug 30 protected control to hold tx PENDING through B's crash and confirm cleanly on A, got status={ctrl30.pending_txs[1].status}, violations={ctrl30.violations}"
+    )
+    caught["bug30_two_handoff_pingpong_delayed_cmd_vs_crash_refund"] = next(v for v in w30.violations if "INV-3" in v)
 
     return caught
 
@@ -3838,6 +3922,53 @@ def run_spec_timing_window_check() -> dict[str, int]:
     assert 100 in ws10.arbiters[2].entities and 100 not in ws10.arbiters[1].entities and not ws10.arbiters[2].shadows
     checked += 1
 
+    # (t) Phase 5.20: (1) Two-handoff A -> B -> A with 12s crash reassignment holds tx PENDING and confirms cleanly on A;
+    #     (2) Dead-owner crash with no live return cleanly refunds at exact 13,000 ms after safe_tick >= expires_at_tick
+    #         (blocked at 12,999 ms); (3) Split child & AssignJurisdiction clock monotonicity + controller_last_hb_tick=0 init!
+    wt1 = CompositionWorld(10030, SimConfig(drop_rate=0.0, cache_ttl_ticks=1200))
+    wt1.setup_cluster(num_active=2, entities_per_arbiter=1)
+    # Dead-owner crash refund exact 12,999 ms vs 13,000 ms boundary check!
+    wt1.pending_txs[1] = PendingTx(1, 2, wt1.arbiters[2].cell_id, 1, expires_at_tick=120, entity_id=101)
+    wt1.crash_arbiter(2)
+    # Advance until safe_tick >= 120 is first recorded by 1 Hz heartbeat
+    for _ in range(180):
+        wt1.step_tick()
+        assert not wt1.violations, wt1.violations[0]
+    cross_ms_t = next(ms for ms, st in wt1.controller_safe_tick_history if st >= 120)
+    assert wt1.pending_txs[1].status == "PENDING"
+    wt1.now_ms = cross_ms_t + CONTROLLER_REASSIGN_LEASE_MS + 999
+    wt1.run_crash_refunds()
+    assert wt1.pending_txs[1].status == "PENDING", "Crash refund fired at 12,999 ms before 13s safe_tick cut!"
+    wt1.now_ms = cross_ms_t + CONTROLLER_REASSIGN_LEASE_MS + 1_000
+    wt1.run_crash_refunds()
+    assert wt1.pending_txs[1].status == "REFUNDED" and not wt1.pending_txs[1].confirmed_applied
+
+    # Split child clock monotonicity + AssignJurisdiction start_tick bootstrap + controller_last_hb_tick=0 initialization!
+    wt2 = CompositionWorld(10031, SimConfig(drop_rate=0.0, cache_ttl_ticks=1200))
+    wt2.setup_cluster(num_active=2, entities_per_arbiter=2)
+    fresh_ready = [a for a in wt2.arbiters.values() if a.state == "Ready"][0]
+    assert wt2.controller_last_hb_tick[fresh_ready.arbiter_id] == 0
+    fresh_ready.clock_lag_ticks = 120  # Simulated stale Shadow lag before Split promotion!
+    wt2.tick = 500
+    op_t2 = wt2.start_split(1)
+    assert op_t2 is not None
+    child_t2 = wt2.active_ops[op_t2]["child"]
+    for _ in range(10):
+        wt2.step_tick()
+        assert not wt2.violations, wt2.violations[0]
+    assert wt2.arbiters[child_t2].state == "Active"
+    assert wt2.arbiters[child_t2].clock_lag_ticks == 0
+    assert wt2.arbiters[child_t2].local_tick >= 500
+    # Crash replacement (AssignJurisdiction) resets lagging Ready node to controller_tick (lag=0)!
+    ready_repl = [a for a in wt2.arbiters.values() if a.state == "Ready"][0]
+    ready_repl.clock_lag_ticks = 120
+    wt2.arbiters[2].host_ms += ARBITER_LEASE_DURATION_MS + 500
+    for _ in range(735):
+        wt2.step_tick()
+        assert not wt2.violations, wt2.violations[0]
+    assert ready_repl.state == "Active" and ready_repl.clock_lag_ticks == 0 and ready_repl.local_tick == wt2.tick
+    checked += 1
+
     return {"timing_window_cases": checked, "gaps_tested": len(gaps)}
 
 
@@ -3933,6 +4064,7 @@ def run_option_a_plus_fuzz(num_traces: int = 500, ticks_per_trace: int = 260, ba
         "refused_staged": 0,
         "refused_handoff_transition": 0,
         "refused_absent_entity": 0,
+        "delayed_meta_delivered": 0,
         "timeout_reconcile_calls": 0,
         "timeout_refunds_applied": 0,
         "heartbeats_sent": 0,
@@ -3945,6 +4077,7 @@ def run_option_a_plus_fuzz(num_traces: int = 500, ticks_per_trace: int = 260, ba
         w.setup_cluster(num_active=3, entities_per_arbiter=3)
         if i % 4 == 0:
             w.arbiters[1].clock_lag_ticks = w.rng.randint(1, 20)
+        delayed_meta_cmds: list[tuple[int, int, int, int]] = []  # (deliver_tick, tx_id, target_arbiter_id, entity_id)
         for _ in range(ticks_per_trace):
             active = [a for a in w.arbiters.values() if a.state == "Active"]
             if len(active) >= 2 and w.rng.random() < 0.35:
@@ -3964,8 +4097,35 @@ def run_option_a_plus_fuzz(num_traces: int = 500, ticks_per_trace: int = 260, ba
                     stats["merges_started"] += 1
             if active and w.rng.random() < 0.25:
                 a = w.rng.choice(active)
-                if w.create_pending_tx(a.arbiter_id) is not None:
+                new_tx_id = w.create_pending_tx(a.arbiter_id)
+                if new_tx_id is not None:
                     stats["txs_created"] += 1
+                    ntx = w.pending_txs[new_tx_id]
+                    if not ntx.executed and ntx.entity_id is not None and w.rng.random() < 0.5:
+                        delayed_meta_cmds.append(
+                            (w.tick + w.rng.randint(10, 90), new_tx_id, a.arbiter_id, ntx.entity_id)
+                        )
+            # Phase 5.20: Deliver due delayed in-flight GameMetaCommands (rebind_before_send=False, bypassing Postgres status!)
+            if delayed_meta_cmds:
+                still_in_flight: list[tuple[int, int, int, int]] = []
+                for deliver_t, d_tx_id, d_target_id, d_eid in delayed_meta_cmds:
+                    if deliver_t > w.tick:
+                        still_in_flight.append((deliver_t, d_tx_id, d_target_id, d_eid))
+                        continue
+                    d_tx = w.pending_txs.get(d_tx_id)
+                    d_node = w.arbiters.get(d_target_id)
+                    if d_tx is not None and d_node is not None and d_node.state == "Active":
+                        dedup_d = d_tx.executed and (d_eid in d_node.entities)
+                        w.redispatch_pending_tx(
+                            d_tx_id,
+                            d_target_id,
+                            deduplicated_on_receiver=dedup_d,
+                            use_publisher_queue=True,
+                            entity_id=d_eid,
+                            rebind_before_send=False,
+                        )
+                        stats["delayed_meta_delivered"] += 1
+                delayed_meta_cmds = still_in_flight
             # Phase 5.19 (Astra P2-1): Exercise cross-partition out-of-order acks while preserving STRICT per-partition FIFO!
             for a in active:
                 if a.unpublished_records and w.rng.random() < 0.65:
@@ -4115,6 +4275,7 @@ def run_option_a_plus_fuzz(num_traces: int = 500, ticks_per_trace: int = 260, ba
     assert stats["refused_staged"] > 0, "COVERAGE BUG: 0 staged-target Meta refusals exercised!"
     assert stats["refused_handoff_transition"] > 0, "COVERAGE BUG: 0 handoff-transition Meta refusals exercised!"
     assert stats["refused_absent_entity"] > 0, "COVERAGE BUG: 0 absent-entity Meta refusals exercised!"
+    assert stats["delayed_meta_delivered"] > 0, "COVERAGE BUG: 0 delayed in-flight Meta commands delivered!"
     assert stats["timeout_reconcile_calls"] > 0, "COVERAGE BUG: 0 timeout reconciliations executed!"
     assert stats["timeout_refunds_applied"] > 0, "COVERAGE BUG: 0 timeout refunds applied!"
     return stats
@@ -4129,7 +4290,7 @@ def main() -> int:
 
     if args.mode in ("reproduce-5.8", "all"):
         caught = reproduce_5_8_bugs()
-        print(f"PASS reproduce-5.8: caught all {len(caught)}/29 Phase 5.8–5.19 composition bugs:")
+        print(f"PASS reproduce-5.8: caught all {len(caught)}/30 Phase 5.8–5.20 composition bugs:")
         for name, msg in caught.items():
             print(f"  - {name}: {msg}")
 
@@ -4140,7 +4301,7 @@ def main() -> int:
             f"6/12/60/180 + 240-tick PreFreeze Merge/Split + 12s committed-split child ADR-0005 reassignment + "
             f"PreFreeze deadline abort + post-commit crash fence immutability + duplicate FinalizeMerge/Split re-ack + "
             f"stalled CutoverFrozen/TransferPending Step-0 durability & immediate WAL staging + duplicate Prepare idempotence + "
-            f"mutation-sensitive safe_tick & 16,384 publisher span bounds) "
+            f"unified 13s safe_tick crash/timeout refund cut, Split/Assign clock bootstrap & 16,384 publisher span bounds) "
             f"-> 0 dual ownership, 100% conservation"
         )
         stats = run_option_a_plus_fuzz(num_traces=args.traces, ticks_per_trace=args.ticks)
@@ -4152,6 +4313,7 @@ def main() -> int:
             f"{stats['published_records']} published, {stats['redispatch_calls']} redispatches "
             f"[refused frozen={stats['refused_frozen']}, staged={stats['refused_staged']}, "
             f"handoff={stats['refused_handoff_transition']}, absent={stats['refused_absent_entity']}], "
+            f"{stats['delayed_meta_delivered']} delayed_meta, "
             f"{stats['timeout_reconcile_calls']} timeout_checks, {stats['timeout_refunds_applied']} timeout_refunds, "
             f"{stats['heartbeats_sent']} heartbeats, {stats['status_queries_sent']} status_queries, "
             f"{stats['check_committed_handled']} probes) -> 0 invariant violations"
