@@ -8501,12 +8501,12 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     # (g) Durable Event Bus OwnershipEpochFence keyed by (stack_id, cell_id, fenced_epoch)
     fence_records = [
         {"event_id": "f0000000-0000-4000-8000-000000000001", "stack_id": 1, "cell_id": 42, "fenced_epoch": 7, "new_epoch": 8, "new_arbiter_id": 9, "max_valid_tick": 1660},  # crash: 1000 + 660
-        {"event_id": "f0000000-0000-4000-8000-000000000002", "stack_id": 1, "cell_id": 1, "fenced_epoch": 1, "new_epoch": 5, "new_arbiter_id": 3, "max_valid_tick": 199},    # merge retiring cell
+        {"event_id": "f0000000-0000-4000-8000-000000000002", "stack_id": 1, "cell_id": 1, "fenced_epoch": 1, "new_epoch": 2, "new_arbiter_id": 3, "max_valid_tick": 199},    # merge retiring cell (new_epoch = fenced_epoch + 1)
     ]
     cur_epochs: dict[tuple[int, int], int] = {
         (1, 42): 8,  # crashed & reassigned
         (1, 10): 3,  # split parent retained uninterrupted (NO fence!)
-        (1, 1): 5,   # stack 1 cell 1 merged/advanced
+        (1, 1): 2,   # stack 1 cell 1 merged/advanced (fenced_epoch + 1)
         (2, 1): 1,   # blue/green stack 2 cell 1 fresh!
         (1, 2): 4,   # merge absorber retained uninterrupted
     }

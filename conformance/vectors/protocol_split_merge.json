@@ -1419,13 +1419,13 @@
         "stack_id": 1,
         "cell_id": 1,
         "fenced_epoch": 1,
-        "new_epoch": 5,
+        "new_epoch": 2,
         "new_arbiter_id": 3,
         "max_valid_tick": 199
       }
     ],
     "current_epoch_by_cell": {
-      "1:1": 5,
+      "1:1": 2,
       "1:2": 4,
       "1:10": 3,
       "1:42": 8,
