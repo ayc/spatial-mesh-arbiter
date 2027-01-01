@@ -20,7 +20,7 @@ Because the engine is game-blind (`BOUND-01`), the ledger stores only deduplicat
 | Parameter / Field | Source | Default | Meaning |
 | :--- | :--- | :--- | :--- |
 | `MAX_EVENT_AGE_TICKS` | `LedgerLimits` in [`primitives.yaml`](../../schemas/engine/primitives.yaml) | `60` | Fixed ring horizon (1 second at 60Hz). |
-| `idempotency_bucket_capacity` | `BootConfig` in [`config.yaml`](../../schemas/engine/config.yaml) | `8192` | Maximum distinct keys stored in any single tick bucket. |
+| `idempotency_bucket_capacity` | `BootConfig` in [`config.yaml`](../../schemas/engine/config.yaml) | `8192` | Maximum distinct keys per tick bucket; boot validation MUST enforce `1 <= idempotency_bucket_capacity <= 8192` (matching `LedgerBucketSnapshot.entries` `max_len: 8192`). |
 | `buckets[0..60]` | Runtime ring | Empty | Fixed array of `MAX_EVENT_AGE_TICKS` buckets; each holds `entries` (ordered unique set of `(impact_id, target_id)`) and `saturated_fail_closed: bool`. |
 | `active_key_index` | Bounded O(1) index (`<= 75 * 8192`) | Empty | Horizon-wide secondary index mapping `(event_id, entity_id) -> (bucket_tick, outcome_code)` across all `60` active ring buckets **plus up to `15` future-skew `deferred_buckets`**; pruned atomically whenever a bucket clears on rotation or clock jump. |
 | `deferred_buckets` | Bounded map (`<= 15` future ticks) | Empty | Future-tick import staging map `tick -> BoundedBucket` (each capped at `idempotency_bucket_capacity` entries + `saturated_fail_closed: bool`, `MEM-01`); entries are indexed into `active_key_index` immediately upon import so cross-tick retries during the future-skew window never double-execute. |
@@ -157,7 +157,7 @@ function try_record(ledger, current_tick: u64, impact_tick: u64, key: (uuid, Ent
 
 - On `Inserted`: proceed to invoke `resolve_internal_relay` or apply the impact.
 - On `Duplicate`: suppress application; emit no duplicate effect.
-- On `Overflow`: **MUST NOT** apply or relay the impact. Once `saturated_fail_closed` latches `true` for a bucket, every unseen key targeting that `impact_tick` fails closed until that slot rotates at `impact_tick + MAX_EVENT_AGE_TICKS`. Known keys already in `entries` still return `Duplicate`.
+- On `Overflow`: **MUST NOT** apply or relay the impact; for an external `ActionProposal`, emit `DownstreamPayload::ActionFailed` (`RejectReason::QueueFull`, code `5`, `MEM-02`/`NET-01`). Once `saturated_fail_closed` latches `true` for a bucket, every unseen key targeting that `impact_tick` fails closed until slot rotation at `impact_tick + MAX_EVENT_AGE_TICKS`. Known keys already in `entries` still return `Duplicate`.
 
 ---
 
@@ -168,7 +168,7 @@ During a sibling merge, the loser transfers active ring buckets plus any `deferr
 The winner merges each snapshot deterministically:
 
 ```text
-function merge_bucket_snapshot(ledger, current_tick: u64, bucket_tick: u64, entries: ordered_list<(uuid, EntityId)>, source_saturated: bool, latch_on_overflow: bool = true) -> MergeReport:
+function merge_bucket_snapshot(ledger, current_tick: u64, bucket_tick: u64, entries: ordered_list<(uuid, EntityId, u16)>, source_saturated: bool, latch_on_overflow: bool = true) -> MergeReport:
     if bucket_tick > current_tick:
         if bucket_tick - current_tick > MAX_FUTURE_SKEW_TICKS:
             return ClockSkewExceeded   // Never silently discard protective keys during Merge or Handoff!
@@ -195,7 +195,7 @@ function merge_bucket_snapshot(ledger, current_tick: u64, bucket_tick: u64, entr
     return MergeReport(imported, duplicates, overflows, target.saturated_fail_closed)
 ```
 
-- **Single-entity handoff import (`import_entity_snapshot_keys`):** Before mutating any bucket or latch, check **every** transferred entry for excessive future skew: if `impact_tick - current_tick > MAX_FUTURE_SKEW_TICKS` (`15`), the receiver MUST reject the handoff (`Ack { accepted: false, reject_reason: HandoffRejectReason::ClockSkewExceeded }`) rather than silently dropping protective keys! Otherwise call `merge_bucket_snapshot(..., source_saturated=false, latch_on_overflow=false)` preserving `outcome_code: u16` so single-entity migrations **NEVER** set or extend global `bucket.saturated_fail_closed` (`MEM-01`). Only overflowing keys contribute to `max_overflow_impact_tick` (strictly NOT `max(current_tick, max_valid_tick)`), and `source_latch_expiry > current_tick` never extends on repeat crossings without overflow:
+- **Single-entity handoff export/import (`export_entity_snapshot_keys` / `import_entity_snapshot_keys`):** On **export**, project any active `merge_overflow_latch_expires_at_tick` (`> current_tick`) onto `EntitySnapshot.saturation_latch_expires_at_tick = max(existing_entity_latch, max_omitted_or_saturated_expiry, merge_overflow_latch_expires_at_tick)` so dropped keys from a prior merge overflow remain fail-closed across onward handoffs without latching unrelated entities on the receiver. On **import**, validate **every** entry for future skew (`impact_tick - current_tick > MAX_FUTURE_SKEW_TICKS`) BEFORE mutating any state: reject at `Prepare` with `Ack { accepted: false, reject_reason: ClockSkewExceeded }`, or at `Commit` with atomic zero-mutation rollback, shadow purge + abort tombstone, and `CommitAck { status: NotCommitted }` (`entity-handoff.md` §3–§4). Otherwise call `merge_bucket_snapshot(..., source_saturated=false, latch_on_overflow=false)` preserving `outcome_code: u16` so single-entity migrations **NEVER** set or extend global `bucket.saturated_fail_closed` (`MEM-01`). Only overflowing keys contribute to `max_overflow_impact_tick` (strictly NOT `max(current_tick, max_valid_tick)`), and `source_latch_expiry > current_tick` never extends on repeat crossings without overflow:
   ```text
   max_overflow_impact_tick = max(itick for itick where rep.overflows > 0) or None
   latch_expiry = existing_entity_latch

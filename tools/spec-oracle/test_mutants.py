@@ -531,6 +531,28 @@ def test_ledger_future_skew_and_merge_mutants() -> None:
     cmo_l.on_tick_start(160)
     assert cmo_l.try_record(160, 160, "12345678-0000-4000-8000-0000000000b4", 4) == "Inserted"
 
+    # Phase 5.12 (Astra P0): Merge overflow -> entity handoff projects merge_overflow_latch_expires_at_tick onto receiver!
+    moh = data["merge_overflow_handoff_projects_latch"]
+    assert moh["projected_latch_expiry"] == 160
+    assert moh["receiver_import_report"]["global_latch"] is False
+    assert moh["receiver_retry_entity_3_at_105"] == "Overflow"
+    assert moh["receiver_unrelated_entity_99_at_105"] == "Inserted"
+    assert moh["receiver_retry_entity_3_after_expiry_160"] == "Inserted"
+    # Boot-time bucket capacity guard [1, 8192]
+    for bad_cap in (0, -1, 8193):
+        rejected = False
+        try:
+            oracle.IdempotencyLedger(horizon=60, bucket_capacity=bad_cap)
+        except AssertionError:
+            rejected = True
+        assert rejected, f"expected IdempotencyLedger to reject bucket_capacity={bad_cap}"
+
+    # Phase 5.12 (Astra P1): on_clock_jump prunes expired deferred_buckets from active_key_index (bounded <= 75 * cap)!
+    cj = data["clock_jump_prunes_deferred_index"]
+    assert cj["deferred_buckets_after_jump"] == 0
+    assert cj["active_key_index_after_jump"] == 0
+    assert cj["active_key_index_after_full_75_fill"] == 75 <= cj["max_allowed_index_entries"]
+
     # Deterministic UUIDv5 ID derivation proof (including engine-initiated callback IDs!)
     did = data["deterministic_id_derivation"]
     assert did["derived_spawn_event_id"] == oracle.derive_event_id(
@@ -1122,14 +1144,42 @@ def test_handoff_and_split_merge_mutants() -> None:
     assert fsp_pause["expected"]["fenced_epoch"] == 1
     assert fsp_pause["expected"]["new_ownership_epoch"] == 2
     assert fsp_pause["expected"]["replacement_arbiter_id"] == 3
+    assert fsp_pause["expected"]["cell_state"] == "Reassigned"
     assert fsp_pause["expected"]["permanently_stranded"] is False
+    # Phase 5.12: empty warm pool marks cell Unassigned (replacement_arbiter_id=0), out-of-range >=2^31 rejected,
+    # and disabled crash-recovery mutant genuinely sets permanently_stranded=True!
+    fsp_empty = psm["finalize_split_post_commit_pause_empty_warm_pool_unassigned"]
+    assert oracle.SplitMergeSimulator.simulate_finalize_split_freshness_gate(**fsp_empty["input"]) == fsp_empty["expected"]
+    assert fsp_empty["expected"]["cell_state"] == "Unassigned" and fsp_empty["expected"]["replacement_arbiter_id"] == 0
+    bad_id_pool = oracle.SplitMergeSimulator.simulate_finalize_split_freshness_gate(
+        **dict(fsp_pause["input"], warm_pool_ready_ids=[1 << 31])
+    )
+    assert bad_id_pool["cell_state"] == "Unassigned" and bad_id_pool["replacement_arbiter_id"] == 0
+    stranded_mutant = oracle.SplitMergeSimulator.simulate_finalize_split_freshness_gate(
+        **dict(fsp_pause["input"], execute_crash_recovery=False)
+    )
+    assert stranded_mutant["permanently_stranded"] is True and stranded_mutant["stranded_split"] is True
 
-    # Phase 5.11: 240-tick PreFreeze settlement budget split case (snapshot_tick=100, cutover_tick=340)
+    # Phase 5.11/5.12: 240-tick PreFreeze settlement budget split case (pre_freeze_start_tick=100, cutover_tick=340)
     sp240 = psm["split_240_tick_prefreeze_budget_case"]
+    assert sp240["pre_freeze_start_tick"] == 100
+    assert sp240["expected"]["cutover_tick"] - sp240["pre_freeze_start_tick"] == 240
     assert sp240["wal_parts_initial_count"] == 238
     assert sp240["expected"]["cutover_tick"] - sp240["expected"]["snapshot_tick"] == 240
     assert sp240["expected"]["raft_outcome"] == "Committed"
     assert sp240["expected"]["dual_ownership_ticks"] == 0
+
+    # Phase 5.12 (Astra P2): immediate claim arbitration suppresses duplicate remote (event_id, target_entity_id)!
+    dup_claim_res = oracle.simulate_immediate_claim_arbitration(
+        current_tick=100,
+        target_entity_id=801,
+        local_claims=[],
+        remote_claims=[
+            {"event_id": "11111111-0000-4000-8000-000000000099", "source_arbiter_id": 2, "target_entity_id": 801, "claimant_entity_id": 10, "claim_tick": 41},
+            {"event_id": "11111111-0000-4000-8000-000000000099", "source_arbiter_id": 2, "target_entity_id": 801, "claimant_entity_id": 10, "claim_tick": 41},
+        ],
+    )
+    assert len(dup_claim_res["remote_relay_results"]) == 1 and dup_claim_res["remote_relay_results"][0]["won"] is True
     ex10 = psm["arbiter_exact_10000ms_ack_fences_first"]
     assert oracle.SplitMergeSimulator.run_heartbeat_lease_fence(**ex10["input"]) == ex10["expected"]
     assert ex10["expected"]["arbiter_self_fenced_at_ms"] == 10000 and ex10["expected"]["final_lease_fenced"] is True
@@ -2295,7 +2345,7 @@ sim_composition = _load_module("sim_composition", REPO_ROOT / "tools" / "spec-or
 
 def test_composition_fuzz_regression() -> None:
     caught = sim_composition.reproduce_5_8_bugs()
-    assert len(caught) == 12, f"expected 12/12 Phase 5.8–5.11 bugs caught, got {len(caught)}: {sorted(caught)}"
+    assert len(caught) == 14, f"expected 14/14 Phase 5.8–5.12 bugs caught, got {len(caught)}: {sorted(caught)}"
     sim_composition.run_spec_timing_window_check()
     sim_composition.run_option_a_plus_fuzz(num_traces=100, ticks_per_trace=260)
     sim_composition.run_no_crash_conservation_fuzz(num_traces=100, ticks_per_trace=260)

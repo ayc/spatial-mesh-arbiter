@@ -509,6 +509,37 @@
     "known_key_retry_at_101": "Duplicate",
     "unseen_key_after_expiry_at_160": "Inserted"
   },
+  "merge_overflow_handoff_projects_latch": {
+    "bucket_capacity": 2,
+    "merge_tick": 100,
+    "handoff_tick": 104,
+    "retry_tick": 105,
+    "expiry_tick": 160,
+    "entity_id": 3,
+    "unrelated_entity_id": 99,
+    "projected_latch_expiry": 160,
+    "receiver_import_report": {
+      "status": "Accepted",
+      "entity_id": 3,
+      "saturation_latch_expires_at_tick": 160,
+      "had_overflow": false,
+      "max_overflow_impact_tick": null,
+      "global_latch": false
+    },
+    "receiver_retry_entity_3_at_105": "Overflow",
+    "receiver_unrelated_entity_99_at_105": "Inserted",
+    "receiver_retry_entity_3_after_expiry_160": "Inserted"
+  },
+  "clock_jump_prunes_deferred_index": {
+    "bucket_capacity": 1,
+    "initial_tick": 100,
+    "resume_tick": 180,
+    "cleared_ring_buckets": 60,
+    "deferred_buckets_after_jump": 0,
+    "active_key_index_after_jump": 0,
+    "active_key_index_after_full_75_fill": 75,
+    "max_allowed_index_entries": 75
+  },
   "handoff_future_skew_rejection": {
     "current_tick": 100,
     "max_future_skew_ticks": 15,

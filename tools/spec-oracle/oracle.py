@@ -73,6 +73,7 @@ MAX_RETAINED_DATA_EPOCHS = 4
 MAX_ATTACHED_ZONES_PER_HOST = 8
 FRAME_BUDGET_US = 16666
 SYNC_HEARTBEAT_INTERVAL_TICKS = 6  # 10 Hz canonical cadence (metronome.md §3)
+DLQ_POISON_NS = "d1a00001-5ea1-4000-8000-000000000001"
 
 
 # ---------------------------------------------------------------------------
@@ -318,6 +319,7 @@ class LedgerBucket:
 
 class IdempotencyLedger:
     def __init__(self, horizon: int = 60, bucket_capacity: int = 4) -> None:
+        assert 1 <= bucket_capacity <= 8192, f"idempotency_bucket_capacity out of bounds [1, 8192]: {bucket_capacity}"
         self.horizon = horizon
         self.bucket_capacity = bucket_capacity
         self.buckets = [LedgerBucket(bucket_capacity) for _ in range(horizon)]
@@ -340,15 +342,32 @@ class IdempotencyLedger:
             if indexed is not None and (indexed[0] % self.horizon) == idx:
                 del self.active_key_index[key]
 
+    def _prune_deferred_entries_from_index(self, btick: int, staged: LedgerBucket) -> None:
+        for key in staged.entries:
+            indexed = self.active_key_index.get(key)
+            if indexed is not None and indexed[0] == btick:
+                del self.active_key_index[key]
+
     def on_clock_jump(self, prev_tick: int, resume_tick: int) -> int:
-        """Clear skipped ring buckets on non-running resume_tick jump so fresh impacts never return spurious Overflow."""
+        """Clear skipped ring buckets and prune/drain deferred buckets on non-running resume_tick jump."""
         if resume_tick <= prev_tick:
             return 0
+        # Prune expired per-entity and cell-merge overflow latches
+        expired_entities = [eid for eid, exp in self.entity_saturation_latches.items() if exp <= resume_tick]
+        for eid in expired_entities:
+            del self.entity_saturation_latches[eid]
         if (
             self.merge_overflow_latch_expires_at_tick is not None
             and resume_tick >= self.merge_overflow_latch_expires_at_tick
         ):
             self.merge_overflow_latch_expires_at_tick = None
+
+        # Drop expired deferred buckets (btick <= resume_tick - horizon) and prune their active_key_index entries!
+        expired_deferred = sorted(t for t in self.deferred_buckets if (resume_tick - t) >= self.horizon)
+        for btick in expired_deferred:
+            staged = self.deferred_buckets.pop(btick)
+            self._prune_deferred_entries_from_index(btick, staged)
+
         span = resume_tick - prev_tick
         if span >= self.horizon:
             for b in self.buckets:
@@ -357,12 +376,26 @@ class IdempotencyLedger:
                 k: v for k, v in self.active_key_index.items()
                 if v[0] in self.deferred_buckets
             }
-            return self.horizon
-        for t in range(prev_tick + 1, resume_tick + 1):
-            idx = t % self.horizon
-            self._prune_bucket_from_index(idx)
-            self.buckets[idx].clear()
-        return span
+            cleared = self.horizon
+        else:
+            for t in range(prev_tick + 1, resume_tick + 1):
+                idx = t % self.horizon
+                self._prune_bucket_from_index(idx)
+                self.buckets[idx].clear()
+            cleared = span
+
+        # Drain any remaining due (still within horizon) deferred buckets into their active ring slots!
+        due_deferred = sorted(t for t in self.deferred_buckets if t <= resume_tick)
+        for btick in due_deferred:
+            staged = self.deferred_buckets.pop(btick)
+            self._prune_deferred_entries_from_index(btick, staged)
+            self.merge_bucket_snapshot(
+                resume_tick,
+                btick,
+                [(k[0], k[1], oc) for k, oc in sorted(staged.entries.items())],
+                source_saturated=staged.saturated_fail_closed,
+            )
+        return cleared
 
     def on_tick_start(self, current_tick: int) -> None:
         idx = current_tick % self.horizon
@@ -377,16 +410,18 @@ class IdempotencyLedger:
             and current_tick >= self.merge_overflow_latch_expires_at_tick
         ):
             self.merge_overflow_latch_expires_at_tick = None
-        # Drain bounded deferred future imports AFTER clearing the expiring slot
+        # Drain bounded deferred future imports AFTER clearing the expiring slot (pruning expired ones cleanly)
         due_ticks = sorted(t for t in self.deferred_buckets if t <= current_tick)
         for btick in due_ticks:
             staged = self.deferred_buckets.pop(btick)
-            self.merge_bucket_snapshot(
-                current_tick,
-                btick,
-                [(k[0], k[1], oc) for k, oc in sorted(staged.entries.items())],
-                source_saturated=staged.saturated_fail_closed,
-            )
+            self._prune_deferred_entries_from_index(btick, staged)
+            if (current_tick - btick) < self.horizon:
+                self.merge_bucket_snapshot(
+                    current_tick,
+                    btick,
+                    [(k[0], k[1], oc) for k, oc in sorted(staged.entries.items())],
+                    source_saturated=staged.saturated_fail_closed,
+                )
 
     def insert_with_outcome(
         self, current_tick: int, impact_id: str, target_id: int, outcome_code: int = 0
@@ -556,6 +591,57 @@ class IdempotencyLedger:
             "saturated": bucket.saturated_fail_closed,
             "deferred": False,
         }
+
+    def export_entity_snapshot_keys(
+        self,
+        current_tick: int,
+        entity_id: int,
+        max_keys: int = 256,
+    ) -> tuple[list[tuple[str, int, int, int]], int | None]:
+        """Export up to max_keys active ledger keys for entity_id and project active latches onto saturation_latch_expires_at_tick.
+
+        Critically projects an active horizon-wide merge_overflow_latch_expires_at_tick onto the transferring entity
+        (idempotency-ledger.md §3.2, entity-handoff.md §3) so an entity whose key was dropped during a cell merge
+        cannot bypass fail-closed protection by crossing to a neighbor Arbiter.
+        """
+        collected: list[tuple[str, int, int, int]] = []
+        for (ev_id, tid), (btick, ocode) in self.active_key_index.items():
+            if tid == entity_id and self._is_index_entry_active(current_tick, btick):
+                collected.append((ev_id, tid, btick, ocode))
+        # Sort newest-first (impact_tick DESC, event_id ASC)
+        collected.sort(key=lambda item: (-item[2], item[0]))
+        retained = collected[:max_keys]
+        omitted = collected[max_keys:]
+
+        latch_expiry: int | None = None
+        ent_latch = self.entity_saturation_latches.get(entity_id)
+        if ent_latch is not None and ent_latch > current_tick:
+            latch_expiry = ent_latch
+        if omitted:
+            max_omitted_tick = max(item[2] for item in omitted)
+            omitted_exp = max_omitted_tick + self.horizon
+            if omitted_exp > current_tick:
+                latch_expiry = max(latch_expiry or 0, omitted_exp)
+        # Project any saturated active ring bucket or deferred bucket whose expiry is still active
+        for offset in range(self.horizon):
+            btick = current_tick - offset
+            if btick < 0:
+                break
+            if self.buckets[btick % self.horizon].saturated_fail_closed:
+                exp = btick + self.horizon
+                if exp > current_tick:
+                    latch_expiry = max(latch_expiry or 0, exp)
+        for btick, staged in self.deferred_buckets.items():
+            if staged.saturated_fail_closed and btick + self.horizon > current_tick:
+                latch_expiry = max(latch_expiry or 0, btick + self.horizon)
+        # Project active horizon-wide merge_overflow_latch_expires_at_tick onto this transferring entity!
+        if (
+            self.merge_overflow_latch_expires_at_tick is not None
+            and self.merge_overflow_latch_expires_at_tick > current_tick
+        ):
+            latch_expiry = max(latch_expiry or 0, self.merge_overflow_latch_expires_at_tick)
+
+        return retained, latch_expiry
 
     def import_entity_snapshot_keys(
         self,
@@ -3576,6 +3662,8 @@ class SplitMergeSimulator:
         reassign_lease_ms: int = CONTROLLER_REASSIGN_LEASE_MS,
         child_arbiter_id: int = 2,
         child_cell_id: int = 10,
+        warm_pool_ready_ids: list[int] | None = None,
+        execute_crash_recovery: bool = True,
     ) -> dict[str, Any]:
         """Option A+ Controller pre-commit FinalizeSplit freshness check & executed 12s ADR-0005 crash recovery."""
         hb_age_ms = now_ms - child_last_hb_arrival_ms
@@ -3592,6 +3680,7 @@ class SplitMergeSimulator:
                 "fenced_epoch": None,
                 "new_ownership_epoch": None,
                 "replacement_arbiter_id": None,
+                "cell_state": "ParentRetained",
                 "permanently_stranded": False,
                 "stranded_split": False,
             }
@@ -3612,6 +3701,7 @@ class SplitMergeSimulator:
                 "fenced_epoch": None,
                 "new_ownership_epoch": 1,
                 "replacement_arbiter_id": child_arbiter_id,
+                "cell_state": "Active",
                 "permanently_stranded": False,
                 "stranded_split": False,
             }
@@ -3619,18 +3709,29 @@ class SplitMergeSimulator:
         # 1. Child fails stop (halts ticks, closes sockets, revokes producer, sends no further heartbeats).
         # 2. Controller advances clock to commit_deadline_ms (= now_ms + 12000) with zero heartbeats from child.
         # 3. Controller revokes (child_cell_id, epoch=1), writes OwnershipEpochFence(fenced_epoch=1 -> new_epoch=2),
-        #    and assigns a fresh monotonic replacement Arbiter (child_arbiter_id + 1) at ownership_epoch=2.
+        #    and assigns a valid monotonic replacement Arbiter from warm_pool_ready_ids (1 <= id < 2^31 and > child_arbiter_id),
+        #    or marks the cell Unassigned (replacement_arbiter_id = 0 sentinel) if the warm pool has no valid Ready node.
         controller_clock_ms = now_ms
         child_active = False
         fenced_epoch = None
-        active_owner = None
+        active_owner: int | None = None
         active_epoch = 1
-        while controller_clock_ms < commit_deadline_ms:
-            controller_clock_ms = min(commit_deadline_ms, controller_clock_ms + 1000)
-        if not child_active and controller_clock_ms >= commit_deadline_ms:
-            fenced_epoch = active_epoch
-            active_epoch += 1
-            active_owner = child_arbiter_id + 1
+        cell_state = "Stranded"
+        if execute_crash_recovery:
+            while controller_clock_ms < commit_deadline_ms:
+                controller_clock_ms = min(commit_deadline_ms, controller_clock_ms + 1000)
+            if not child_active and controller_clock_ms >= commit_deadline_ms:
+                fenced_epoch = active_epoch
+                active_epoch += 1
+                pool = [child_arbiter_id + 1] if warm_pool_ready_ids is None else warm_pool_ready_ids
+                valid_candidates = [rid for rid in pool if 1 <= rid < (1 << 31) and rid > child_arbiter_id]
+                if valid_candidates:
+                    active_owner = valid_candidates[0]
+                    cell_state = "Reassigned"
+                else:
+                    # ADR-0005 / ADR-0007: empty warm pool -> OwnershipEpochFence(new_arbiter_id = 0 Unassigned sentinel)
+                    active_owner = 0
+                    cell_state = "Unassigned"
         recovered = (active_owner is not None) and (fenced_epoch == 1) and (active_epoch == 2)
         return {
             "hb_age_ms": hb_age_ms,
@@ -3644,6 +3745,7 @@ class SplitMergeSimulator:
             "fenced_epoch": fenced_epoch,
             "new_ownership_epoch": active_epoch if recovered else None,
             "replacement_arbiter_id": active_owner,
+            "cell_state": cell_state,
             "permanently_stranded": not recovered,
             "stranded_split": not recovered,
         }
@@ -4614,8 +4716,12 @@ def simulate_immediate_claim_arbitration(
     local_acks: list[dict[str, Any]] = []
     local_rejections: list[dict[str, Any]] = []
     remote_relay_results: list[dict[str, Any]] = []
+    ledger = IdempotencyLedger(horizon=MAX_EVENT_AGE_TICKS, bucket_capacity=256)
 
     for rc in ordered_remote:
+        # Enforce EventIdempotencyLedger duplicate suppression on (event_id, target_entity_id)!
+        if ledger.try_record(current_tick, rc["claim_tick"], rc["event_id"], target_entity_id) != "Inserted":
+            continue
         cid = rc["claimant_entity_id"]
         if not claimed and (eligible_entity_ids is None or cid in eligible_entity_ids):
             claimed = True
@@ -4645,6 +4751,8 @@ def simulate_immediate_claim_arbitration(
 
     for lc in ordered_local:
         eid = lc["entity_id"]
+        if ledger.try_record(current_tick, current_tick, lc["proposal_event_id"], eid) != "Inserted":
+            continue
         if not claimed and (eligible_entity_ids is None or eid in eligible_entity_ids):
             claimed = True
             winner = {
@@ -5089,6 +5197,50 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     assert mo_xt_known_retry_101 == "Duplicate"
     assert mo_xt_after_expiry_160 == "Inserted"
 
+    # Phase 5.12 (Astra P0): Merge overflow -> entity handoff MUST project merge_overflow_latch_expires_at_tick onto receiver!
+    moh_a = IdempotencyLedger(horizon=60, bucket_capacity=2)
+    assert moh_a.try_record(100, 100, "12345678-0000-4000-8000-0000000000c1", 1, 0) == "Inserted"
+    moh_merge = moh_a.merge_bucket_snapshot(
+        current_tick=100,
+        bucket_tick=100,
+        entries=[
+            ("12345678-0000-4000-8000-0000000000c2", 2, 0),
+            ("12345678-0000-4000-8000-0000000000c3", 3, 0),
+        ],
+        source_saturated=False,
+        latch_on_overflow=True,
+    )
+    assert moh_merge["overflows"] == 1 and moh_a.merge_overflow_latch_expires_at_tick == 160
+    moh_exp_keys, moh_proj_latch = moh_a.export_entity_snapshot_keys(current_tick=104, entity_id=3)
+    assert moh_proj_latch == 160
+    moh_b = IdempotencyLedger(horizon=60, bucket_capacity=4)
+    moh_imp_b = moh_b.import_entity_snapshot_keys(
+        current_tick=104,
+        entity_id=3,
+        keys=moh_exp_keys,
+        saturation_latch_expires_at_tick=moh_proj_latch,
+    )
+    moh_b_retry_105 = moh_b.try_record(105, 105, "12345678-0000-4000-8000-0000000000c3", 3, 0)
+    moh_b_unrelated_105 = moh_b.try_record(105, 105, "12345678-0000-4000-8000-0000000000c9", 99, 0)
+    moh_b.on_tick_start(160)
+    moh_b_after_expiry_160 = moh_b.try_record(160, 160, "12345678-0000-4000-8000-0000000000c3", 3, 0)
+    assert moh_imp_b["status"] == "Accepted" and moh_imp_b["global_latch"] is False
+    assert moh_b_retry_105 == "Overflow" and moh_b_unrelated_105 == "Inserted" and moh_b_after_expiry_160 == "Inserted"
+
+    # Phase 5.12 (Astra P1): on_clock_jump MUST prune expired deferred_buckets from active_key_index (bounded <= 75 * cap)!
+    cj_ledger = IdempotencyLedger(horizon=60, bucket_capacity=1)
+    for t in range(101, 116):
+        cj_ledger.merge_bucket_snapshot(100, t, [(f"12345678-0000-4000-8000-00000000d{t:03d}", t, 0)])
+    assert len(cj_ledger.deferred_buckets) == 15 and len(cj_ledger.active_key_index) == 15
+    cj_cleared = cj_ledger.on_clock_jump(100, 180)
+    assert cj_cleared == 60 and len(cj_ledger.deferred_buckets) == 0 and len(cj_ledger.active_key_index) == 0
+    for t in range(180, 240):
+        assert cj_ledger.try_record(239, t, f"12345678-0000-4000-8000-00000000e{t:03d}", t, 0) == "Inserted"
+    for t in range(240, 255):
+        cj_ledger.merge_bucket_snapshot(239, t, [(f"12345678-0000-4000-8000-00000000f{t:03d}", t, 0)])
+    cj_index_size_after_fill = len(cj_ledger.active_key_index)
+    assert cj_index_size_after_fill == 75
+
     # >15-tick future-skew handoff admission guard (rejects with ClockSkewExceeded, zero mutation!)
     skew_ledger = IdempotencyLedger(horizon=60, bucket_capacity=4)
     skew_rep = skew_ledger.import_entity_snapshot_keys(
@@ -5368,6 +5520,30 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
                 "dropped_key_retry_at_101": mo_xt_dropped_retry_101,
                 "known_key_retry_at_101": mo_xt_known_retry_101,
                 "unseen_key_after_expiry_at_160": mo_xt_after_expiry_160,
+            },
+            "merge_overflow_handoff_projects_latch": {
+                "bucket_capacity": 2,
+                "merge_tick": 100,
+                "handoff_tick": 104,
+                "retry_tick": 105,
+                "expiry_tick": 160,
+                "entity_id": 3,
+                "unrelated_entity_id": 99,
+                "projected_latch_expiry": moh_proj_latch,
+                "receiver_import_report": moh_imp_b,
+                "receiver_retry_entity_3_at_105": moh_b_retry_105,
+                "receiver_unrelated_entity_99_at_105": moh_b_unrelated_105,
+                "receiver_retry_entity_3_after_expiry_160": moh_b_after_expiry_160,
+            },
+            "clock_jump_prunes_deferred_index": {
+                "bucket_capacity": 1,
+                "initial_tick": 100,
+                "resume_tick": 180,
+                "cleared_ring_buckets": cj_cleared,
+                "deferred_buckets_after_jump": 0,
+                "active_key_index_after_jump": 0,
+                "active_key_index_after_full_75_fill": cj_index_size_after_fill,
+                "max_allowed_index_entries": 75,
             },
             "handoff_future_skew_rejection": {
                 "current_tick": 100,
@@ -8283,6 +8459,20 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     assert split_fresh_pause_out["replacement_arbiter_id"] == 3
     assert split_fresh_pause_out["permanently_stranded"] is False
 
+    split_fresh_pause_empty_pool_in = {
+        "now_ms": 5000,
+        "child_last_hb_arrival_ms": 3000,
+        "child_last_hb_sent_ms": 2950,
+        "freshness_ms": CONTROLLER_GRANT_FRESHNESS_MS,
+        "child_host_ms_on_receive": 13000,
+        "warm_pool_ready_ids": [],
+    }
+    split_fresh_pause_empty_pool_out = SplitMergeSimulator.simulate_finalize_split_freshness_gate(**split_fresh_pause_empty_pool_in)
+    assert split_fresh_pause_empty_pool_out["cell_state"] == "Unassigned"
+    assert split_fresh_pause_empty_pool_out["replacement_arbiter_id"] == 0
+    assert split_fresh_pause_empty_pool_out["fenced_epoch"] == 1
+    assert split_fresh_pause_empty_pool_out["new_ownership_epoch"] == 2
+
     # Phase 5.11 (Astra P1-6): canonical PRE_FREEZE_SETTLE_BUDGET_TICKS = 240 cutover timing proof!
     split_240_budget_in = {
         "snapshot_tick": 100,
@@ -8332,8 +8522,13 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "controller_new_leader_grace_ms": CONTROLLER_NEW_LEADER_GRACE_MS,
             "split_240_tick_prefreeze_budget_case": {
                 "input": {k: v for k, v in split_240_budget_in.items() if k != "wal_parts_initial"},
+                "pre_freeze_start_tick": 100,
                 "wal_parts_initial_count": len(split_240_budget_in["wal_parts_initial"]),
                 "expected": split_240_budget_out,
+            },
+            "finalize_split_post_commit_pause_empty_warm_pool_unassigned": {
+                "input": split_fresh_pause_empty_pool_in,
+                "expected": split_fresh_pause_empty_pool_out,
             },
             "split_multipart_wal_cutover_barrier": {
                 "input": split_delayed_commit_in,

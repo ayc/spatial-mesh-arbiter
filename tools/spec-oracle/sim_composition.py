@@ -11,7 +11,7 @@ Tests composed safety invariants across concurrent:
 
 Supports:
   - `--mode option-a-plus` (default): enforces Option A+ rules and asserts 0 invariant violations.
-  - `--mode reproduce-5.8`: runs targeted/randomized fault injections reproducing all 12 Phase 5.8–5.11 bugs
+  - `--mode reproduce-5.8`: runs targeted/randomized fault injections reproducing all 14 Phase 5.8–5.12 bugs
     (proving the simulator genuinely fails whenever any safety invariant is violated).
 """
 
@@ -57,6 +57,7 @@ class SimConfig:
     route_successor_after_finalize: bool = True
     consult_staged_merge_on_probe: bool = True
     dlq_cell_epoch_barrier: bool = True
+    idempotent_finalize_merge: bool = True
     cache_cap: int = 8  # Small cap in fuzzing to aggressively stress CacheFull & reservation races!
     cache_ttl_ticks: int = 240  # Must exceed COMMIT_ACK_RETRY_TICKS (180) + skew guard (30) while stressing TTL races!
     skew_guard_ticks: int = COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS
@@ -126,6 +127,7 @@ class ArbiterNode:
     frozen_snapshot: dict[int, int] = field(default_factory=dict)
     frozen_completed: dict[int, CompletedEntry] = field(default_factory=dict)
     frozen_wal_sealed: bool = False
+    applied_merge_ops: set[int] = field(default_factory=set)
     # Broker producer permission
     producer_revoked: bool = False
 
@@ -227,6 +229,9 @@ class CompositionWorld:
         self.dlq_records: list[BrokerRecord] = []
         self.fences: dict[tuple[int, int], int] = {}  # (cell_id, fenced_epoch) -> max_valid_tick
         self.crash_barriers: dict[int, dict[int, int]] = {}  # crashed_arbiter_id -> {part: end_offset}
+        self.pending_crash_reassignments: dict[int, tuple[int, int, int]] = {}  # arbiter_id -> (cell_id, fenced_epoch, deadline_ms)
+        self.unassigned_cells: dict[int, int] = {}  # cell_id -> next_ownership_epoch
+        self.recovered_split_children: int = 0
         self.pending_txs: dict[int, PendingTx] = {}
         self.idempotency_keys: set[int] = set()
 
@@ -320,6 +325,13 @@ class CompositionWorld:
                     self.violations.append(
                         f"INV-6 LEASE-FENCED ARBITER STILL HOLDS ENTITIES at tick {self.tick}: arbiter {aid}"
                     )
+
+        # INV-7: Committed-but-fenced cells must execute ADR-0005 crash recovery promptly at their 12s deadline
+        for aid, (_cid, _fep, deadline_ms) in self.pending_crash_reassignments.items():
+            if self.now_ms > deadline_ms + 100:
+                self.violations.append(
+                    f"INV-7 STRANDED LEASE-FENCED CELL at tick {self.tick}: arbiter {aid} unrecovered past 12s deadline ({self.now_ms} > {deadline_ms})"
+                )
 
         # INV-5: Strict Cache Capacity Bound
         for aid, node in self.arbiters.items():
@@ -606,7 +618,16 @@ class CompositionWorld:
             self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": hid, "entity_id": eid, "status": "Committed"}, delay=1)
             return
 
-        # 3. Check if cache retention for commit_tick expired (unified commit_tick origin minus skew_guard!)
+        # 3. Atomic purge active shadow + insert abort tombstone BEFORE evaluating ambiguity cutoff
+        # (envelopes.yaml:417 / tick-loop.md: Step 3 strictly precedes Step 4!)
+        sh = peer.shadows.pop(hid, None)
+        if sh is not None:
+            # Reserved slot converts into abort tombstone
+            peer.completed[hid] = CompletedEntry(hid, hseq, eid, self.tick, accepted=False, commit_tick=ctick)
+            self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": hid, "entity_id": eid, "status": "NotCommitted"}, delay=1)
+            return
+
+        # 4. Absent from completed, live, and shadows: check if cache retention for commit_tick expired!
         if self.tick + self.cfg.skew_guard_ticks >= ctick + self.cfg.cache_ttl_ticks:
             if self.cfg.unknown_on_expired_cache:
                 # Fail closed! Never treat expired evidence as NotCommitted!
@@ -614,20 +635,11 @@ class CompositionWorld:
                 return
             # Legacy 5.8 bug: falls through and returns NotCommitted!
 
-        # 4. Atomic purge shadow + insert abort tombstone.
-        # If no shadow exists AND we are strictly inside retention window (< ctick + ttl - skew_guard),
-        # no future Commit can ever promote without a shadow, so NotCommitted is safe even when cache is full! (Opus P2-6 / Astra P0-2)
-        sh = peer.shadows.pop(hid, None)
-        if sh is not None:
-            # Reserved slot converts into abort tombstone
+        # Strictly inside retention window (< ctick + ttl - skew_guard) with no shadow:
+        # no future Commit can ever promote without a shadow, so NotCommitted is safe even when cache is full!
+        if peer.cache_used() < self.cfg.cache_cap:
             peer.completed[hid] = CompletedEntry(hid, hseq, eid, self.tick, accepted=False, commit_tick=ctick)
-            self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": hid, "entity_id": eid, "status": "NotCommitted"}, delay=1)
-        elif peer.cache_used() < self.cfg.cache_cap:
-            peer.completed[hid] = CompletedEntry(hid, hseq, eid, self.tick, accepted=False, commit_tick=ctick)
-            self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": hid, "entity_id": eid, "status": "NotCommitted"}, delay=1)
-        else:
-            # Cache full and no shadow existed — safe to return NotCommitted inside retention window!
-            self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": hid, "entity_id": eid, "status": "NotCommitted"}, delay=1)
+        self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": hid, "entity_id": eid, "status": "NotCommitted"}, delay=1)
 
     def _handle_handoff_status_response(self, src: ArbiterNode, p: dict[str, Any]) -> None:
         if src.state not in ("Active", "Draining"):
@@ -662,7 +674,7 @@ class CompositionWorld:
                 return True
         return False
 
-    def start_merge(self, retiring_id: int, absorbing_id: int) -> int | None:
+    def start_merge(self, retiring_id: int, absorbing_id: int, pre_freeze_min_ticks: int = 0) -> int | None:
         ret = self.arbiters.get(retiring_id)
         abs_ = self.arbiters.get(absorbing_id)
         if not ret or not abs_ or ret.state != "Active" or abs_.state != "Active":
@@ -707,16 +719,21 @@ class CompositionWorld:
             "kind": "Merge",
             "retiring": retiring_id,
             "absorbing": absorbing_id,
+            "pre_freeze_start_tick": self.tick,
+            "pre_freeze_min_ticks": pre_freeze_min_ticks,
+            "cutover_tick": 0,
             "source_frozen": False,
             "promoted": False,
             "raft_committed": False,
+            "fence_persisted": False,
+            "fence_write_tick": 0,
             "finalize_sent": False,
             "finalize_dispatch_tick": 0,
             "staged_reserved": 0,
         }
         return op_id
 
-    def start_split(self, parent_id: int) -> int | None:
+    def start_split(self, parent_id: int, pre_freeze_min_ticks: int = 0) -> int | None:
         parent = self.arbiters.get(parent_id)
         if not parent or parent.state != "Active" or parent.freeze_mode != "None":
             return None
@@ -771,6 +788,8 @@ class CompositionWorld:
             "parent": parent_id,
             "child": child.arbiter_id,
             "child_eids": child_eids,
+            "pre_freeze_start_tick": self.tick,
+            "pre_freeze_min_ticks": pre_freeze_min_ticks,
             "source_frozen": False,
             "promoted": False,
             "promoted_sent_ms": child.last_hb_sent_ms,
@@ -786,6 +805,11 @@ class CompositionWorld:
                     self.crashed_entities.add(eid)
                 self.active_ops.pop(op_id, None)
             return
+        # Phase 5.12 (Astra P1): idempotent FinalizeMerge deduplication on (op_id, topology_epoch)!
+        # A re-delivered FinalizeMerge (e.g. after Raft leader failover) MUST re-ack WITHOUT re-inserting entities!
+        if self.cfg.idempotent_finalize_merge and op_id in abs_.applied_merge_ops:
+            return
+        abs_.applied_merge_ops.add(op_id)
         if p["staged_reserved"]:
             abs_.staged_merge_imports = max(0, abs_.staged_merge_imports - p["staged_reserved"])
         abs_.staged_completed.clear()
@@ -863,16 +887,18 @@ class CompositionWorld:
                         continue
 
                 if not op["source_frozen"]:
-                    # Check if outbound handoffs settled
+                    # Wait for both PreFreeze lead budget AND outbound handoff settlement!
                     has_pending_outbound = any(
                         ob.state == "CommittedPendingAck" for ob in ret.outbound.values()
                     )
-                    if not has_pending_outbound:
+                    lead_ok = (self.tick - op["pre_freeze_start_tick"]) >= op["pre_freeze_min_ticks"]
+                    if not has_pending_outbound and lead_ok:
                         if self.cfg.settle_outbound_before_final_wal:
                             # Seal final WAL AFTER outbound handoffs settled!
                             ret.frozen_snapshot = dict(ret.entities)
                             ret.frozen_wal_sealed = True
                         ret.freeze_mode = "CutoverFrozen"
+                        op["cutover_tick"] = self.tick
                         op["source_frozen"] = True
 
                         # Absorber validates cache union & reserves capacity until FinalizeMerge (using sealed final WAL snapshot!)
@@ -910,21 +936,29 @@ class CompositionWorld:
                         ret.freeze_op_id = None
                         del self.active_ops[op_id]
                         continue
-                    # Controller Raft-commits Merge FIRST, then writes fence asynchronously before FinalizeMerge!
+                    # Phase A: Controller Raft-commits Merge FIRST (fence write and FinalizeMerge are separate async steps!)
                     op["raft_committed"] = True
-                    fence_delay = op.get("forced_finalize_gap")
-                    if fence_delay is None:
-                        fence_delay = self.rng.randint(1, 5)
-                    op["finalize_dispatch_tick"] = self.tick + fence_delay
-                    # Fence retiring cell independently (new_epoch = fenced_epoch + 1)
-                    self.fences[(ret.cell_id, ret.ownership_epoch)] = self.tick - 1
-                    ret.producer_revoked = True
+                    forced_gap = op.get("forced_finalize_gap")
+                    if forced_gap is not None:
+                        fence_delay = max(1, forced_gap // 2)
+                        finalize_delay = max(1, forced_gap - fence_delay)
+                    else:
+                        fence_delay = self.rng.randint(1, 3)
+                        finalize_delay = self.rng.randint(1, 3)
+                    op["fence_write_tick"] = self.tick + fence_delay
+                    op["finalize_dispatch_tick"] = op["fence_write_tick"] + finalize_delay
                     # BUG INJECTION (Phase 5.10 P0-1 / Opus P1-1): switch merged_successor immediately at Raft commit
                     # BEFORE FinalizeMerge is dispatched to absorber!
                     if not self.cfg.route_successor_after_finalize:
                         self.merged_successor[ret.arbiter_id] = (abs_.arbiter_id, self.tick)
-                elif op["raft_committed"] and not op["finalize_sent"] and self.tick >= op["finalize_dispatch_tick"]:
-                    # Dispatch FinalizeMerge on absorber's ordered mTLS TCP stream FIRST, THEN activate merged_successor!
+                elif op["raft_committed"] and not op["fence_persisted"] and self.tick >= op["fence_write_tick"]:
+                    # Phase B: Async producer revocation + durable OwnershipEpochFence write!
+                    op["fence_persisted"] = True
+                    if ret is not None:
+                        self.fences[(ret.cell_id, ret.ownership_epoch)] = op["cutover_tick"] - 1
+                        ret.producer_revoked = True
+                elif op["fence_persisted"] and not op["finalize_sent"] and self.tick >= op["finalize_dispatch_tick"]:
+                    # Phase C: Strictly AFTER fence is durable, dispatch FinalizeMerge on absorber's ordered mTLS TCP stream!
                     op["finalize_sent"] = True
                     staged_res = op["staged_reserved"]
                     op["staged_reserved"] = 0
@@ -934,9 +968,9 @@ class CompositionWorld:
                         abs_.arbiter_id,
                         {
                             "op_id": op_id,
-                            "retiring_id": ret.arbiter_id,
-                            "frozen_snapshot": dict(ret.frozen_snapshot),
-                            "frozen_completed": dict(ret.frozen_completed),
+                            "retiring_id": op["retiring"],
+                            "frozen_snapshot": dict(ret.frozen_snapshot) if ret else {},
+                            "frozen_completed": dict(ret.frozen_completed) if ret else {},
                             "staged_reserved": staged_res,
                         },
                         delay=1,
@@ -947,7 +981,7 @@ class CompositionWorld:
                         op["ret_acked"] = True
                     # Now safe to activate merged_successor routing (subsequent CheckHandoffCommitted is strictly ordered
                     # AFTER FinalizeMerge on absorber's mTLS TCP stream!)
-                    self.merged_successor[ret.arbiter_id] = (abs_.arbiter_id, self.tick)
+                    self.merged_successor[op["retiring"]] = (abs_.arbiter_id, self.tick)
 
             elif op["kind"] == "Split":
                 parent = self.arbiters.get(op["parent"])
@@ -967,7 +1001,8 @@ class CompositionWorld:
                         eid in child_eids and ob.state == "CommittedPendingAck"
                         for eid, ob in parent.outbound.items()
                     )
-                    if not has_pending:
+                    lead_ok = (self.tick - op["pre_freeze_start_tick"]) >= op["pre_freeze_min_ticks"]
+                    if not has_pending and lead_ok:
                         if self.cfg.settle_outbound_before_final_wal:
                             parent.frozen_snapshot = {
                                 eid: parent.entities[eid] for eid in child_eids if eid in parent.entities
@@ -1018,11 +1053,17 @@ class CompositionWorld:
                                 f"INV-4 STRANDED SPLIT at tick {self.tick}: child {child.arbiter_id} rejected FinalizeSplit (age={child.host_ms - echoed_ms}ms >= 10000ms) after parent yielded!"
                             )
                         # Under Option A+ fail-stop: committed-but-unactivated child immediately fail-stop fences
-                        # and Controller recovers child_cell_id via standard ADR-0005 12s crash reassignment!
+                        # and Controller recovers child_cell_id via real ADR-0005 12s crash reassignment!
                         child.state = "LeaseFenced"
                         child.producer_revoked = True
                         for eid in parent.frozen_snapshot:
                             self.crashed_entities.add(eid)
+                        deadline = self.controller_grant_deadline_ms.get(
+                            child.arbiter_id, self.now_ms + CONTROLLER_REASSIGN_LEASE_MS
+                        )
+                        self.pending_crash_reassignments[child.arbiter_id] = (
+                            child.cell_id, child.ownership_epoch, deadline
+                        )
                     else:
                         child.state = "Active"
                         child.grant_seq = gseq
@@ -1140,22 +1181,18 @@ class CompositionWorld:
             else:
                 tx.refunded_applied = True
             self.idempotency_keys.add(rec.tx_id)
+        elif tx.status == "REFUNDED" and rec.outcome == "CONFIRMED":
+            # A pre-crash Arbiter ALREADY executed the consumable effect (emitting CONFIRMED),
+            # yet a premature crash refund already transitioned the DB row to REFUNDED (WHERE status = 'PENDING' missed)!
+            self.violations.append(
+                f"INV-3 PREMATURE REFUND SUPERSEDED CONFIRMED RECORD at tick {self.tick}: tx {rec.tx_id} already REFUNDED before CONFIRMED replay"
+            )
 
     def replay_dlq(self) -> None:
         for rec in list(self.dlq_records):
             if rec.raw_tx_id is not None:
                 rec.tx_id = rec.raw_tx_id
-            tx = self.pending_txs.get(rec.tx_id)
-            if (
-                not self.cfg.dlq_cell_epoch_barrier
-                and tx is not None
-                and tx.refunded_applied
-                and rec.outcome == "CONFIRMED"
-            ):
-                # Replaying a repaired CONFIRMED DLQ event after a premature crash refund causes double economic outcome!
-                tx.confirmed_applied = True
-            else:
-                self._apply_hard_event(rec)
+            self._apply_hard_event(rec)
         self.dlq_records.clear()
 
     def run_crash_refunds(self) -> None:
@@ -1215,9 +1252,55 @@ class CompositionWorld:
             if a.state == "Active" and a.host_ms - a.last_acked_sent_ms >= ARBITER_LEASE_DURATION_MS:
                 a.state = "LeaseFenced"
                 a.producer_revoked = True
-                for eid in list(a.entities.keys()):
-                    self.crashed_entities.add(eid)
-                a.entities.clear()
+                if self.cfg.fail_stop_no_readmit:
+                    for eid in list(a.entities.keys()):
+                        self.crashed_entities.add(eid)
+                    a.entities.clear()
+                deadline = self.controller_grant_deadline_ms.get(
+                    a.arbiter_id, self.now_ms + CONTROLLER_REASSIGN_LEASE_MS
+                )
+                self.pending_crash_reassignments[a.arbiter_id] = (a.cell_id, a.ownership_epoch, deadline)
+
+        # Execute ADR-0005 12s crash reassignment for LeaseFenced arbiters & overdue grants!
+        for aid, (cid, fep, deadline_ms) in list(self.pending_crash_reassignments.items()):
+            if self.now_ms >= deadline_ms:
+                del self.pending_crash_reassignments[aid]
+                fenced_node = self.arbiters.get(aid)
+                if fenced_node is not None:
+                    fenced_node.producer_revoked = True
+                    fenced_node.state = "Dead"
+                self.fences[(cid, fep)] = self.tick + 660
+                self.crash_barriers[aid] = {p: len(r) for p, r in self.partitions.items()}
+                new_ep = fep + 1
+                ready = [n for n in self.arbiters.values() if n.state == "Ready"]
+                if ready:
+                    repl = ready[0]
+                    repl.state = "Active"
+                    repl.cell_id = cid
+                    repl.ownership_epoch = new_ep
+                    self.next_grant_seq += 1
+                    repl.grant_seq = self.next_grant_seq
+                    repl.last_acked_sent_ms = repl.last_hb_sent_ms
+                    self.controller_grant_deadline_ms[repl.arbiter_id] = self.now_ms + CONTROLLER_REASSIGN_LEASE_MS
+                    self.recovered_split_children += 1
+                else:
+                    self.unassigned_cells[cid] = new_ep
+        # Controller deadline check on Active arbiters when reset_deadline_on_grant=False (proves knob is real!)
+        if not self.cfg.reset_deadline_on_grant:
+            for a in list(self.arbiters.values()):
+                if a.state == "Active":
+                    dl = self.controller_grant_deadline_ms.get(a.arbiter_id, self.now_ms + CONTROLLER_REASSIGN_LEASE_MS)
+                    if self.now_ms >= dl:
+                        # Premature Controller reassignment while active owner still holds entities -> INV-1!
+                        ready = [n for n in self.arbiters.values() if n.state == "Ready"]
+                        if ready:
+                            repl = ready[0]
+                            repl.state = "Active"
+                            repl.cell_id = a.cell_id
+                            repl.ownership_epoch = a.ownership_epoch + 1
+                            for eid, seq in a.entities.items():
+                                repl.entities[eid] = seq + 1
+                            self.controller_grant_deadline_ms[a.arbiter_id] = self.now_ms + CONTROLLER_REASSIGN_LEASE_MS
 
         # Retire Draining arbiters ONLY after the canonical 60-tick forwarding drain window elapses!
         for a in self.arbiters.values():
@@ -1235,11 +1318,14 @@ class CompositionWorld:
         step2_kinds = step2_finalize | step2_probe
         due.sort(key=lambda m: (0 if m.kind in step2_finalize else (1 if m.kind in step2_probe else 2), m.deliver_tick))
 
-        # Duplicate RUDP frames randomly (5%) to exercise idempotent Commit / Prepare / Ack replay!
+        # Duplicate RUDP frames (5%) AND Controller FinalizeMerge frames (5%, modeling §4.3 Raft leader failover re-drive!)
         extra_dupes: list[NetMsg] = []
         for m in due:
             if m.kind not in step2_kinds and self.rng.random() < 0.05:
                 extra_dupes.append(NetMsg(self.tick + self.rng.randint(1, 8), m.kind, m.src, m.dst, dict(m.payload)))
+            elif m.kind == "FinalizeMerge" and not m.payload.get("_is_redrive") and self.rng.random() < 0.05:
+                dup_payload = dict(m.payload, staged_reserved=0, _is_redrive=True)
+                extra_dupes.append(NetMsg(self.tick + self.rng.randint(3, 15), m.kind, m.src, m.dst, dup_payload))
         if extra_dupes:
             self.net.extend(extra_dupes)
 
@@ -1301,7 +1387,7 @@ class CompositionWorld:
 # ======================================================================
 
 def reproduce_5_8_bugs() -> dict[str, str]:
-    """Reproduce all 12 Phase 5.8–5.11 composition bugs and return the violation caught for each."""
+    """Reproduce all 14 Phase 5.8–5.12 composition bugs and return the violation caught for each."""
     caught: dict[str, str] = {}
 
     # Bug 1: Post-freeze Commit rejected BEFORE checking completed_handoffs -> Dual Ownership (Opus 5.8 correction / Astra P1-1)
@@ -1553,11 +1639,72 @@ def reproduce_5_8_bugs() -> dict[str, str]:
         )
     caught["bug12_dlq_tx_only_barrier_misses_epoch_and_poison"] = next(v for v in w12.violations if "INV-3" in v)
 
+    # Bug 13 (Phase 5.12 Astra P1): Duplicate FinalizeMerge re-delivery after Raft failover resurrects moved entity -> INV-1!
+    def _run_bug13(idempotent: bool) -> CompositionWorld:
+        bw = CompositionWorld(13, SimConfig(idempotent_finalize_merge=idempotent, drop_rate=0.0))
+        bw.setup_cluster(num_active=3, entities_per_arbiter=1)
+        # B (2) owns entity 101; merges into C (3); C promotes 101 -> hands 101 off to A (1) -> duplicate FinalizeMerge arrives at C!
+        op_id = bw.start_merge(2, 3)
+        assert op_id is not None
+        for _ in range(15):
+            bw.step_tick()
+        assert 101 in bw.arbiters[3].entities
+        # C hands off 101 to A cleanly
+        hid = bw.start_handoff(3, 1, 101)
+        assert hid is not None
+        for _ in range(25):
+            bw.step_tick()
+        assert 101 in bw.arbiters[1].entities and 101 not in bw.arbiters[3].entities
+        # Controller Raft leader failover re-delivers FinalizeMerge for op_id to C!
+        bw._handle_finalize_merge(
+            bw.arbiters[3],
+            {
+                "op_id": op_id,
+                "retiring_id": 2,
+                "frozen_snapshot": {101: 1},
+                "frozen_completed": {},
+                "staged_reserved": 0,
+            },
+        )
+        bw.check_invariants()
+        return bw
+
+    w13 = _run_bug13(idempotent=False)
+    assert any("INV-1" in v for v in w13.violations), f"Expected Bug 13 (duplicate FinalizeMerge) to trigger INV-1, got {w13.violations}"
+    ctrl13 = _run_bug13(idempotent=True)
+    assert not ctrl13.violations and 101 in ctrl13.arbiters[1].entities and 101 not in ctrl13.arbiters[3].entities, (
+        f"Expected Bug 13 protected control to stay clean, got violations={ctrl13.violations}"
+    )
+    caught["bug13_duplicate_finalize_merge_resurrects_entity"] = next(v for v in w13.violations if "INV-1" in v)
+
+    # Bug 14 (Phase 5.12 Opus P2-5): Missing reset_deadline_on_grant triggers premature Controller reassignment -> INV-1!
+    def _run_bug14(reset_dl: bool) -> CompositionWorld:
+        bw = CompositionWorld(14, SimConfig(reset_deadline_on_grant=reset_dl, drop_rate=0.0))
+        bw.setup_cluster(num_active=2, entities_per_arbiter=2)
+        # Advance 11.5s so initial deadline approaches, then split child from warm pool
+        for _ in range(680):
+            bw.step_tick()
+        op_id = bw.start_split(1)
+        assert op_id is not None
+        for _ in range(40):
+            bw.step_tick()
+        return bw
+
+    w14 = _run_bug14(reset_dl=False)
+    assert any("INV-1" in v for v in w14.violations), f"Expected Bug 14 (no reset_deadline_on_grant) to trigger INV-1, got {w14.violations}"
+    ctrl14 = _run_bug14(reset_dl=True)
+    assert not ctrl14.violations, f"Expected Bug 14 protected control to have 0 violations, got {ctrl14.violations}"
+    caught["bug14_missing_deadline_reset_causes_premature_reassignment"] = next(v for v in w14.violations if "INV-1" in v)
+
     return caught
 
 
 def run_spec_timing_window_check() -> dict[str, int]:
-    """Verify 0 dual-ownership & 0 entity-loss across spec timing windows (PreFreeze lead + Merge commit->FinalizeMerge gaps 6, 12, 60, 180)."""
+    """Verify 0 dual-ownership & 0 entity-loss across spec timing windows:
+    (a) 16 Merge commit->async fence->FinalizeMerge gap cases (gaps 6, 12, 60, 180 ticks),
+    (b) Real 240-tick PRE_FREEZE_SETTLE_BUDGET_TICKS lead time on Merge and Split, and
+    (c) Committed split child post-commit pause -> fail-stop LeaseFenced -> 12s ADR-0005 crash reassignment!
+    """
     gaps = (6, 12, 60, 180)
     checked = 0
     for gap in gaps:
@@ -1584,6 +1731,52 @@ def run_spec_timing_window_check() -> dict[str, int]:
                     f"crashed={w.crashed_entities}, missing={w.initial_entities - owned}"
                 )
             checked += 1
+
+    # (b) Real 240-tick PRE_FREEZE_SETTLE_BUDGET_TICKS lead time on Merge AND Split!
+    for kind in ("Merge", "Split"):
+        w = CompositionWorld(9800 + (0 if kind == "Merge" else 1), SimConfig(drop_rate=0.0, cache_ttl_ticks=1200))
+        w.setup_cluster(num_active=3, entities_per_arbiter=2)
+        op_id = (
+            w.start_merge(2, 3, pre_freeze_min_ticks=PRE_FREEZE_SETTLE_BUDGET_TICKS)
+            if kind == "Merge"
+            else w.start_split(1, pre_freeze_min_ticks=PRE_FREEZE_SETTLE_BUDGET_TICKS)
+        )
+        assert op_id is not None
+        # Must stay in PreFreeze strictly through tick 239!
+        for _ in range(PRE_FREEZE_SETTLE_BUDGET_TICKS - 1):
+            w.step_tick()
+            assert not w.violations
+            assert w.active_ops[op_id]["source_frozen"] is False, f"{kind} froze before 240-tick PreFreeze budget!"
+        for _ in range(90):
+            w.step_tick()
+            assert not w.violations
+        assert not w.active_ops, f"{kind} with 240-tick PreFreeze lead did not complete!"
+        owned = {eid for a in w.arbiters.values() if a.state == "Active" for eid in a.entities}
+        assert not w.crashed_entities and owned == w.initial_entities
+        checked += 1
+
+    # (c) Committed split child post-commit host pause -> LeaseFenced -> real 12s ADR-0005 crash reassignment!
+    ws = CompositionWorld(9900, SimConfig(drop_rate=0.0, cache_ttl_ticks=1200))
+    ws.setup_cluster(num_active=2, entities_per_arbiter=4)
+    op_id = ws.start_split(1)
+    assert op_id is not None
+    child_id = ws.active_ops[op_id]["child"]
+    ws.progress_ops()  # Parent freezes, child promoted (fresh heartbeat at t=0)
+    # Child stalls 10.5s on FinalizeSplit receipt while Controller still saw fresh heartbeat at t=0
+    ws.arbiters[child_id].host_ms += 10_500
+    ws.progress_ops()  # Controller commits SplitCommitted & child fail-stop fences!
+    assert ws.arbiters[child_id].state == "LeaseFenced"
+    assert child_id in ws.pending_crash_reassignments
+    # Advance >12s (~720 ticks at 17ms) so Controller executes real ADR-0005 crash recovery!
+    for _ in range(730):
+        ws.step_tick()
+        assert not ws.violations, ws.violations[0]
+    assert child_id not in ws.pending_crash_reassignments
+    assert ws.arbiters[child_id].state == "Dead"
+    assert ws.recovered_split_children == 1
+    assert (ws.arbiters[child_id].cell_id, 1) in ws.fences
+    checked += 1
+
     return {"timing_window_cases": checked, "gaps_tested": len(gaps)}
 
 
@@ -1745,15 +1938,16 @@ def main() -> int:
 
     if args.mode in ("reproduce-5.8", "all"):
         caught = reproduce_5_8_bugs()
-        print(f"PASS reproduce-5.8: caught all {len(caught)}/12 Phase 5.8–5.11 composition bugs:")
+        print(f"PASS reproduce-5.8: caught all {len(caught)}/14 Phase 5.8–5.12 composition bugs:")
         for name, msg in caught.items():
             print(f"  - {name}: {msg}")
 
     if args.mode in ("option-a-plus", "all"):
         tw = run_spec_timing_window_check()
         print(
-            f"PASS timing-windows: {tw['timing_window_cases']} cases across {tw['gaps_tested']} async Merge commit->FinalizeMerge gaps "
-            f"(6, 12, 60, 180 ticks) -> 0 dual ownership, 100% entity conservation"
+            f"PASS timing-windows: {tw['timing_window_cases']} cases (16 async Merge commit->fence->FinalizeMerge gaps "
+            f"6/12/60/180 + 240-tick PreFreeze Merge/Split + 12s committed-split child ADR-0005 reassignment) "
+            f"-> 0 dual ownership, 100% conservation"
         )
         stats = run_option_a_plus_fuzz(num_traces=args.traces, ticks_per_trace=args.ticks)
         print(

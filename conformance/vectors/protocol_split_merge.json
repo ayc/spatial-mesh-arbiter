@@ -29,6 +29,7 @@
       "controller_decision": "commit",
       "buffered_proposal_count": 2
     },
+    "pre_freeze_start_tick": 100,
     "wal_parts_initial_count": 238,
     "expected": {
       "snapshot_tick": 100,
@@ -57,6 +58,32 @@
       "buffered_rejected_topology_changed": 0,
       "dual_ownership_ticks": 0,
       "final_owner": "ChildArbiter"
+    }
+  },
+  "finalize_split_post_commit_pause_empty_warm_pool_unassigned": {
+    "input": {
+      "now_ms": 5000,
+      "child_last_hb_arrival_ms": 3000,
+      "child_last_hb_sent_ms": 2950,
+      "freshness_ms": 2000,
+      "child_host_ms_on_receive": 13000,
+      "warm_pool_ready_ids": []
+    },
+    "expected": {
+      "hb_age_ms": 2000,
+      "raft_outcome": "Committed",
+      "abort_reason": null,
+      "deadline_reset": true,
+      "child_accepted_finalize": false,
+      "child_fail_stop_fenced": true,
+      "recovery_via_crash_reassignment": true,
+      "reassigned_at_ms": 17000,
+      "fenced_epoch": 1,
+      "new_ownership_epoch": 2,
+      "replacement_arbiter_id": 0,
+      "cell_state": "Unassigned",
+      "permanently_stranded": false,
+      "stranded_split": false
     }
   },
   "split_multipart_wal_cutover_barrier": {
@@ -1280,6 +1307,7 @@
       "fenced_epoch": null,
       "new_ownership_epoch": null,
       "replacement_arbiter_id": null,
+      "cell_state": "ParentRetained",
       "permanently_stranded": false,
       "stranded_split": false
     }
@@ -1304,6 +1332,7 @@
       "fenced_epoch": null,
       "new_ownership_epoch": 1,
       "replacement_arbiter_id": 2,
+      "cell_state": "Active",
       "permanently_stranded": false,
       "stranded_split": false
     }
@@ -1328,6 +1357,7 @@
       "fenced_epoch": 1,
       "new_ownership_epoch": 2,
       "replacement_arbiter_id": 3,
+      "cell_state": "Reassigned",
       "permanently_stranded": false,
       "stranded_split": false
     }
