@@ -38,6 +38,7 @@ If two canonical sources disagree, **STOP** and file/report a gap—never invent
 | `conformance/` | Language-agnostic golden vectors (`vectors/`) & integration scenarios (`scenarios/`) |
 | `tools/` | `spec-check/` (linter/validator) and `spec-oracle/` (reference math & wire codec) |
 | `reference/` | Reference implementations (`rust/`, `blood/`), each with `PROFILE.md` and `tasks/` |
+| `roadmap/` | Non-normative Phase 2 planning (Ability DSL/VM & v12 catch-up; `spec/` & `conformance/` govern) |
 
 ## 4. Implementation Agent Workflow
 

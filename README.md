@@ -66,6 +66,7 @@ Start here depending on the subsystem you are reading or implementing:
 | [`conformance/`](conformance/) | Language-agnostic byte-exact golden vectors (`vectors/`) and integration scenarios A–T (`scenarios/`) |
 | [`tools/`](tools/) | Spec linter (`spec-check/check.py`), reference math/wire oracle (`spec-oracle/oracle.py`), protocol composition simulator (`sim_composition.py`), and mutation proof suite (`test_mutants.py`) |
 | [`reference/`](reference/) | Reference implementation workspaces (`rust/`, `blood/`), each with a language `PROFILE.md` and task cards |
+| [`roadmap/`](roadmap/) | Non-normative Phase 2 planning (v12 reference catch-up, Ability DSL/VM challenges, hot-swap scenarios) |
 | [`AGENTS.md`](AGENTS.md) | Canonical entrypoint and workflow rules for human and AI contributors |
 
 ---

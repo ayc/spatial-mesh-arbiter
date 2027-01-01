@@ -21,4 +21,4 @@
 ## Next Recommended Work
 
 1. Open and merge the Step 4 salvage PR targeting `engine_docs`.
-2. Open a dedicated v1→v12 catch-up PR to align `reference/rust/` and `reference/blood/` with `wire_protocol_version: 12` and add CI jobs if desired.
+2. Execute Phase 2 per [`roadmap/`](../roadmap/README.md) (non-normative Phase 2 planning: Track 2A `v1`→`wire v12` reference catch-up, Track 2B Ability DSL/IR & VM slice, Track 2C live `data_epoch` scenarios).
