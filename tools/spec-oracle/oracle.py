@@ -596,13 +596,14 @@ class IdempotencyLedger:
         self,
         current_tick: int,
         entity_id: int,
-        max_keys: int = 256,
+        max_keys: int = 64,
     ) -> tuple[list[tuple[str, int, int, int]], int | None]:
-        """Export up to max_keys active ledger keys for entity_id and project active latches onto saturation_latch_expires_at_tick.
+        """Export up to max_keys (default 64 matching handoffs.yaml max_len: 64) active ledger keys for entity_id
+        and project active entity/omission/merge-overflow latches onto saturation_latch_expires_at_tick.
 
         Critically projects an active horizon-wide merge_overflow_latch_expires_at_tick onto the transferring entity
-        (idempotency-ledger.md §3.2, entity-handoff.md §3) so an entity whose key was dropped during a cell merge
-        cannot bypass fail-closed protection by crossing to a neighbor Arbiter.
+        (idempotency-ledger.md §4, entity-handoff.md §2) WITHOUT projecting ordinary live single-bucket saturation
+        onto unrelated transferring entities (live try_record rejects unseen keys before execution).
         """
         collected: list[tuple[str, int, int, int]] = []
         for (ev_id, tid), (btick, ocode) in self.active_key_index.items():
@@ -622,18 +623,6 @@ class IdempotencyLedger:
             omitted_exp = max_omitted_tick + self.horizon
             if omitted_exp > current_tick:
                 latch_expiry = max(latch_expiry or 0, omitted_exp)
-        # Project any saturated active ring bucket or deferred bucket whose expiry is still active
-        for offset in range(self.horizon):
-            btick = current_tick - offset
-            if btick < 0:
-                break
-            if self.buckets[btick % self.horizon].saturated_fail_closed:
-                exp = btick + self.horizon
-                if exp > current_tick:
-                    latch_expiry = max(latch_expiry or 0, exp)
-        for btick, staged in self.deferred_buckets.items():
-            if staged.saturated_fail_closed and btick + self.horizon > current_tick:
-                latch_expiry = max(latch_expiry or 0, btick + self.horizon)
         # Project active horizon-wide merge_overflow_latch_expires_at_tick onto this transferring entity!
         if (
             self.merge_overflow_latch_expires_at_tick is not None
@@ -829,7 +818,19 @@ class EventDedupeRing:
         current_tick: int,
         entity_latch_expires_at_tick: int | None = None,
     ) -> dict[str, Any]:
-        """Per-entity handoff import: NEVER latches the receiver's global EventDedupeRing."""
+        """Per-entity handoff import: pre-validates future skew atomically (zero mutation) and NEVER latches global EventDedupeRing."""
+        for entry in entries:
+            rtick = entry["recorded_tick"]
+            itick = entry.get("issued_tick", rtick)
+            if itick - current_tick > MAX_FUTURE_SKEW_TICKS:
+                return {
+                    "status": "ClockSkewExceeded",
+                    "imported": 0,
+                    "duplicates": 0,
+                    "expired": 0,
+                    "queue_full": 0,
+                    "global_ring_latched": self.ring_saturation_latch_expires_at_tick is not None,
+                }
         self.evict_expired(current_tick)
         ent_latch = self.entity_event_dedupe_latches.get(entity_id)
         if entity_latch_expires_at_tick is not None and entity_latch_expires_at_tick > current_tick:
@@ -881,6 +882,17 @@ class EventDedupeRing:
         latch_expires_at_tick: int | None = None,
         entity_latches: dict[int, int] | None = None,
     ) -> dict[str, Any]:
+        for entry in entries:
+            rtick = entry["recorded_tick"]
+            itick = entry.get("issued_tick", rtick)
+            if itick - current_tick > MAX_FUTURE_SKEW_TICKS:
+                return {
+                    "status": "ClockSkewExceeded",
+                    "imported": 0,
+                    "duplicates": 0,
+                    "expired": 0,
+                    "queue_full": 0,
+                }
         self.evict_expired(current_tick)
         if latch_expires_at_tick is not None and latch_expires_at_tick > current_tick:
             self.ring_saturation_latch_expires_at_tick = max(
@@ -932,6 +944,14 @@ class EventDedupeRing:
         if entity_latches is not None and self.entity_event_dedupe_latches:
             out["entity_event_dedupe_latches"] = dict(sorted(self.entity_event_dedupe_latches.items()))
         return out
+
+
+DLQ_POISON_NS = "d1a00001-5ea1-4000-8000-000000000001"
+
+
+def derive_dlq_poison_event_id(source_topic: str, source_partition: int, source_offset: int) -> str:
+    """Canonical UUIDv5 synthetic event_id for undecodable poison DLQ rows (event-bus-and-dlq.md §4.1)."""
+    return str(uuid.uuid5(uuid.UUID(DLQ_POISON_NS), f"{source_topic}:{source_partition}:{source_offset}"))
 
 
 def derive_callback_event_id(
@@ -2634,6 +2654,80 @@ def simulate_handoff_probe_commit_race(
     }
 
 
+def simulate_handoff_commit_atomic_skew_check(
+    *,
+    handoff_id: str,
+    handoff_seq: int,
+    entity_id: int,
+    receiver_tick: int,
+    commit_tick: int,
+    recent_ledger_keys: list[tuple[str, int, int, int]],
+    event_dedupe_entries: list[dict[str, Any]],
+    buffered_proposals: int = 2,
+) -> dict[str, Any]:
+    """Model entity-handoff.md §3–§4 atomic pre-promotion skew validation on direct Commit.
+
+    Validates BOTH recent_ledger_keys (impact_tick - receiver_tick > 15) AND event_dedupe_entries
+    (issued_tick - receiver_tick > 15) BEFORE mutating entities, ledger, or EventDedupeRing:
+    on failure, atomically purges shadow, writes abort tombstone (accepted=False), rejects buffered
+    pre_promotion_queue proposals with TopologyChanged (code 12), and replies CommitAck(NotCommitted).
+    """
+    ledger = IdempotencyLedger(horizon=MAX_EVENT_AGE_TICKS, bucket_capacity=8)
+    dedupe = EventDedupeRing(capacity=16, ttl_ticks=EVENT_DEDUPE_TTL_TICKS)
+    shadows: dict[str, dict[str, Any]] = {
+        handoff_id: {"entity_id": entity_id, "handoff_seq": handoff_seq, "commit_tick": commit_tick}
+    }
+    completed: dict[str, dict[str, Any]] = {}
+    entities: set[int] = set()
+
+    ledger_skew = any((k[2] - receiver_tick) > MAX_FUTURE_SKEW_TICKS for k in recent_ledger_keys)
+    dedupe_skew = any((e.get("issued_tick", e["recorded_tick"]) - receiver_tick) > MAX_FUTURE_SKEW_TICKS for e in event_dedupe_entries)
+    if ledger_skew or dedupe_skew:
+        shadows.pop(handoff_id, None)
+        completed[handoff_id] = {
+            "handoff_id": handoff_id,
+            "handoff_seq": handoff_seq,
+            "commit_tick": commit_tick,
+            "completed_tick": receiver_tick,
+            "accepted": False,
+        }
+        return {
+            "commit_ack_status": "NotCommitted",
+            "rejected_reason": "ClockSkewExceeded",
+            "shadow_purged": handoff_id not in shadows,
+            "abort_tombstone_written": (handoff_id in completed and completed[handoff_id]["accepted"] is False),
+            "buffered_proposals_rejected_topology_changed": buffered_proposals,
+            "receiver_owns_entity": entity_id in entities,
+            "ledger_entries_after": len(ledger.active_key_index),
+            "dedupe_entries_after": len(dedupe.entries),
+            "zero_state_mutation": (entity_id not in entities and len(ledger.active_key_index) == 0 and len(dedupe.entries) == 0),
+        }
+
+    lrep = ledger.import_entity_snapshot_keys(receiver_tick, entity_id, recent_ledger_keys)
+    drep = dedupe.import_entity_entries(entity_id, event_dedupe_entries, receiver_tick)
+    assert lrep["status"] == "Accepted" and drep.get("status") != "ClockSkewExceeded"
+    shadows.pop(handoff_id, None)
+    entities.add(entity_id)
+    completed[handoff_id] = {
+        "handoff_id": handoff_id,
+        "handoff_seq": handoff_seq,
+        "commit_tick": commit_tick,
+        "completed_tick": receiver_tick,
+        "accepted": True,
+    }
+    return {
+        "commit_ack_status": "Committed",
+        "rejected_reason": None,
+        "shadow_purged": handoff_id not in shadows,
+        "abort_tombstone_written": False,
+        "buffered_proposals_rejected_topology_changed": 0,
+        "receiver_owns_entity": entity_id in entities,
+        "ledger_entries_after": len(ledger.active_key_index),
+        "dedupe_entries_after": len(dedupe.entries),
+        "zero_state_mutation": False,
+    }
+
+
 def simulate_handoff_merge_successor_query(
     *,
     handoff_id: str,
@@ -3666,6 +3760,8 @@ class SplitMergeSimulator:
         execute_crash_recovery: bool = True,
     ) -> dict[str, Any]:
         """Option A+ Controller pre-commit FinalizeSplit freshness check & executed 12s ADR-0005 crash recovery."""
+        if not (1 <= child_arbiter_id < (1 << 31)):
+            raise ValueError(f"child_arbiter_id must satisfy 1 <= id < 2^31, got {child_arbiter_id}")
         hb_age_ms = now_ms - child_last_hb_arrival_ms
         if hb_age_ms > freshness_ms:
             return {
@@ -3724,7 +3820,8 @@ class SplitMergeSimulator:
                 fenced_epoch = active_epoch
                 active_epoch += 1
                 pool = [child_arbiter_id + 1] if warm_pool_ready_ids is None else warm_pool_ready_ids
-                valid_candidates = [rid for rid in pool if 1 <= rid < (1 << 31) and rid > child_arbiter_id]
+                # Warm-pool FIFO order: ANY valid leased Ready node (1 <= rid < 2^31, rid != child_arbiter_id) may replace!
+                valid_candidates = [rid for rid in pool if 1 <= rid < (1 << 31) and rid != child_arbiter_id]
                 if valid_candidates:
                     active_owner = valid_candidates[0]
                     cell_state = "Reassigned"
@@ -4685,6 +4782,7 @@ def simulate_immediate_claim_arbitration(
     remote_claims: list[dict[str, Any]],
     already_claimed: bool = False,
     eligible_entity_ids: list[int] | None = None,
+    bucket_capacity: int | None = None,
 ) -> dict[str, Any]:
     """Model ADR-0007 §2.4 immediate single-tick claim arbitration ('first processed wins').
 
@@ -4716,7 +4814,12 @@ def simulate_immediate_claim_arbitration(
     local_acks: list[dict[str, Any]] = []
     local_rejections: list[dict[str, Any]] = []
     remote_relay_results: list[dict[str, Any]] = []
-    ledger = IdempotencyLedger(horizon=MAX_EVENT_AGE_TICKS, bucket_capacity=256)
+    eff_cap = (
+        bucket_capacity
+        if bucket_capacity is not None
+        else min(8192, max(256, len(ordered_remote) + len(ordered_local)))
+    )
+    ledger = IdempotencyLedger(horizon=MAX_EVENT_AGE_TICKS, bucket_capacity=eff_cap)
 
     for rc in ordered_remote:
         # Enforce EventIdempotencyLedger duplicate suppression on (event_id, target_entity_id)!
@@ -4751,26 +4854,54 @@ def simulate_immediate_claim_arbitration(
 
     for lc in ordered_local:
         eid = lc["entity_id"]
-        if ledger.try_record(current_tick, current_tick, lc["proposal_event_id"], eid) != "Inserted":
+        ev_id = lc["proposal_event_id"]
+        rec_res = ledger.try_record(current_tick, current_tick, ev_id, eid)
+        if rec_res == "Duplicate":
+            # Replay exact cached terminal outcome (ActionAck if 0, else ActionFailed(cached_reason)) per NET-01!
+            cached = ledger.lookup_cached_outcome(current_tick, current_tick, ev_id, eid)
+            if cached == 0:
+                local_acks.append({
+                    "event_id": ev_id,
+                    "target_entity": eid,
+                    "outcome_code": 0,
+                })
+            else:
+                local_rejections.append({
+                    "event_id": ev_id,
+                    "target_entity": eid,
+                    "reason_code": cached if cached is not None else ARPG_REJECT_CONFLICT,
+                })
+            continue
+        if rec_res == "Overflow":
+            # Emit explicit ActionFailed(RejectReason::LedgerSaturated, code 6) — never silently drop!
+            local_rejections.append({
+                "event_id": ev_id,
+                "target_entity": eid,
+                "reason_code": 6,
+            })
+            continue
+        if rec_res != "Inserted":
             continue
         if not claimed and (eligible_entity_ids is None or eid in eligible_entity_ids):
             claimed = True
             winner = {
                 "source": "local",
-                "event_id": lc["proposal_event_id"],
+                "event_id": ev_id,
                 "client_seq": lc["client_seq"],
                 "claimant_entity_id": eid,
             }
             despawn_entity_ids = [target_entity_id]
+            ledger.active_key_index[(ev_id, eid)] = (current_tick, 0)
             local_acks.append({
-                "event_id": lc["proposal_event_id"],
+                "event_id": ev_id,
                 "target_entity": eid,
                 "outcome_code": 0,
             })
         else:
             reason = ARPG_REJECT_CONFLICT if claimed else 0x0106  # ArpgRejectReason::NOT_ELIGIBLE
+            ledger.active_key_index[(ev_id, eid)] = (current_tick, reason)
             local_rejections.append({
-                "event_id": lc["proposal_event_id"],
+                "event_id": ev_id,
                 "target_entity": eid,
                 "reason_code": reason,
             })
@@ -5227,6 +5358,25 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     assert moh_imp_b["status"] == "Accepted" and moh_imp_b["global_latch"] is False
     assert moh_b_retry_105 == "Overflow" and moh_b_unrelated_105 == "Inserted" and moh_b_after_expiry_160 == "Inserted"
 
+    # Phase 5.13 (Astra P1-1 / Opus P2-4): default max_keys=64 cap (65-key export -> 64 keys + omission latch)
+    # AND ordinary live try_record bucket saturation MUST NOT project a latch onto unrelated transferring entity 99!
+    exp65_ledger = IdempotencyLedger(horizon=60, bucket_capacity=128)
+    for i in range(65):
+        itick = 100 + (i // 10)  # ticks 100..106; oldest omitted is tick 100 -> latch 160
+        assert exp65_ledger.try_record(106, itick, f"12345678-0000-4000-8000-000000065{i:03d}", 701, 0) == "Inserted"
+    exp65_keys, exp65_latch = exp65_ledger.export_entity_snapshot_keys(current_tick=106, entity_id=701)
+    assert len(exp65_keys) == 64 and exp65_latch == 160
+    live_sat_ledger = IdempotencyLedger(horizon=60, bucket_capacity=2)
+    assert live_sat_ledger.try_record(100, 100, "12345678-0000-4000-8000-000000070001", 10, 0) == "Inserted"
+    assert live_sat_ledger.try_record(100, 100, "12345678-0000-4000-8000-000000070002", 10, 0) == "Inserted"
+    assert live_sat_ledger.try_record(100, 100, "12345678-0000-4000-8000-000000070003", 10, 0) == "Overflow"
+    live_sat_exp_99, live_sat_latch_99 = live_sat_ledger.export_entity_snapshot_keys(current_tick=104, entity_id=99)
+    assert live_sat_exp_99 == [] and live_sat_latch_99 is None
+
+    # Phase 5.13 (Opus P2-6): Canonical DLQ_POISON_NS UUIDv5 golden derivation
+    dlq_poison_sample_id = derive_dlq_poison_event_id("sma.stack.1.hard_state", 3, 42)
+    assert uuid.UUID(dlq_poison_sample_id).version == 5
+
     # Phase 5.12 (Astra P1): on_clock_jump MUST prune expired deferred_buckets from active_key_index (bounded <= 75 * cap)!
     cj_ledger = IdempotencyLedger(horizon=60, bucket_capacity=1)
     for t in range(101, 116):
@@ -5534,6 +5684,20 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
                 "receiver_retry_entity_3_at_105": moh_b_retry_105,
                 "receiver_unrelated_entity_99_at_105": moh_b_unrelated_105,
                 "receiver_retry_entity_3_after_expiry_160": moh_b_after_expiry_160,
+            },
+            "export_entity_snapshot_65_keys_cap_and_live_sat_isolation": {
+                "default_max_keys": 64,
+                "submitted_keys_for_entity_701": 65,
+                "exported_key_count": len(exp65_keys),
+                "omission_latch_expiry": exp65_latch,
+                "live_saturated_bucket_unrelated_entity_99_latch": live_sat_latch_99,
+            },
+            "dlq_poison_event_id_derivation": {
+                "namespace": DLQ_POISON_NS,
+                "source_topic": "sma.stack.1.hard_state",
+                "source_partition": 3,
+                "source_offset": 42,
+                "expected_event_id": dlq_poison_sample_id,
             },
             "clock_jump_prunes_deferred_index": {
                 "bucket_capacity": 1,
@@ -7977,6 +8141,42 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     assert delayed_ack_unknown_out["commit_ack_status"] == "Unknown"
     assert delayed_ack_unknown_out["final_owner"] == "Discarded"
 
+    # Phase 5.13 (Astra P2-5): Combined atomic Commit skew-rejection golden vectors (ledger impact_tick=116 & EventDedupe issued_tick=116)
+    atomic_skew_ledger_in = {
+        "handoff_id": "55555555-6666-4777-8888-999999999941",
+        "handoff_seq": 4,
+        "entity_id": 99,
+        "receiver_tick": 100,
+        "commit_tick": 100,
+        "recent_ledger_keys": [
+            ("12345678-0000-4000-8000-000000000010", 99, 100, 0),
+            ("12345678-0000-4000-8000-000000000011", 99, 116, 0),
+        ],
+        "event_dedupe_entries": [
+            {"event_id": "99999999-0000-4000-8000-000000009901", "entity_id": 99, "recorded_tick": 100, "issued_tick": 100, "outcome_code": 0},
+        ],
+        "buffered_proposals": 2,
+    }
+    atomic_skew_ledger_out = simulate_handoff_commit_atomic_skew_check(**atomic_skew_ledger_in)
+    assert atomic_skew_ledger_out["commit_ack_status"] == "NotCommitted" and atomic_skew_ledger_out["zero_state_mutation"] is True
+
+    atomic_skew_dedupe_in = {
+        "handoff_id": "55555555-6666-4777-8888-999999999942",
+        "handoff_seq": 4,
+        "entity_id": 99,
+        "receiver_tick": 100,
+        "commit_tick": 100,
+        "recent_ledger_keys": [
+            ("12345678-0000-4000-8000-000000000010", 99, 100, 0),
+        ],
+        "event_dedupe_entries": [
+            {"event_id": "99999999-0000-4000-8000-000000009902", "entity_id": 99, "recorded_tick": 100, "issued_tick": 116, "outcome_code": 0},
+        ],
+        "buffered_proposals": 3,
+    }
+    atomic_skew_dedupe_out = simulate_handoff_commit_atomic_skew_check(**atomic_skew_dedupe_in)
+    assert atomic_skew_dedupe_out["commit_ack_status"] == "NotCommitted" and atomic_skew_dedupe_out["zero_state_mutation"] is True
+
     emit(
         "protocol_handoff.json",
         {
@@ -8004,6 +8204,10 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "completed_handoffs_cache_full_cases": [
                 {"name": "full_unexpired_rejects_cache_full", "input": cache_full_unexpired_in, "expected": cache_full_unexpired_out},
                 {"name": "ttl_expired_evicts_and_accepts", "input": cache_ttl_freed_in, "expected": cache_ttl_freed_out},
+            ],
+            "atomic_commit_skew_rejection_cases": [
+                {"name": "ledger_impact_tick_116_rejected_atomic", "input": atomic_skew_ledger_in, "expected": atomic_skew_ledger_out},
+                {"name": "event_dedupe_issued_tick_116_rejected_atomic", "input": atomic_skew_dedupe_in, "expected": atomic_skew_dedupe_out},
             ],
         },
     )

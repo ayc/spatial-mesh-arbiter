@@ -612,5 +612,91 @@
         "reject_reason": "None"
       }
     }
+  ],
+  "atomic_commit_skew_rejection_cases": [
+    {
+      "name": "ledger_impact_tick_116_rejected_atomic",
+      "input": {
+        "handoff_id": "55555555-6666-4777-8888-999999999941",
+        "handoff_seq": 4,
+        "entity_id": 99,
+        "receiver_tick": 100,
+        "commit_tick": 100,
+        "recent_ledger_keys": [
+          [
+            "12345678-0000-4000-8000-000000000010",
+            99,
+            100,
+            0
+          ],
+          [
+            "12345678-0000-4000-8000-000000000011",
+            99,
+            116,
+            0
+          ]
+        ],
+        "event_dedupe_entries": [
+          {
+            "event_id": "99999999-0000-4000-8000-000000009901",
+            "entity_id": 99,
+            "recorded_tick": 100,
+            "issued_tick": 100,
+            "outcome_code": 0
+          }
+        ],
+        "buffered_proposals": 2
+      },
+      "expected": {
+        "commit_ack_status": "NotCommitted",
+        "rejected_reason": "ClockSkewExceeded",
+        "shadow_purged": true,
+        "abort_tombstone_written": true,
+        "buffered_proposals_rejected_topology_changed": 2,
+        "receiver_owns_entity": false,
+        "ledger_entries_after": 0,
+        "dedupe_entries_after": 0,
+        "zero_state_mutation": true
+      }
+    },
+    {
+      "name": "event_dedupe_issued_tick_116_rejected_atomic",
+      "input": {
+        "handoff_id": "55555555-6666-4777-8888-999999999942",
+        "handoff_seq": 4,
+        "entity_id": 99,
+        "receiver_tick": 100,
+        "commit_tick": 100,
+        "recent_ledger_keys": [
+          [
+            "12345678-0000-4000-8000-000000000010",
+            99,
+            100,
+            0
+          ]
+        ],
+        "event_dedupe_entries": [
+          {
+            "event_id": "99999999-0000-4000-8000-000000009902",
+            "entity_id": 99,
+            "recorded_tick": 100,
+            "issued_tick": 116,
+            "outcome_code": 0
+          }
+        ],
+        "buffered_proposals": 3
+      },
+      "expected": {
+        "commit_ack_status": "NotCommitted",
+        "rejected_reason": "ClockSkewExceeded",
+        "shadow_purged": true,
+        "abort_tombstone_written": true,
+        "buffered_proposals_rejected_topology_changed": 3,
+        "receiver_owns_entity": false,
+        "ledger_entries_after": 0,
+        "dedupe_entries_after": 0,
+        "zero_state_mutation": true
+      }
+    }
   ]
 }

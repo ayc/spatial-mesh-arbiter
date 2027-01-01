@@ -530,6 +530,20 @@
     "receiver_unrelated_entity_99_at_105": "Inserted",
     "receiver_retry_entity_3_after_expiry_160": "Inserted"
   },
+  "export_entity_snapshot_65_keys_cap_and_live_sat_isolation": {
+    "default_max_keys": 64,
+    "submitted_keys_for_entity_701": 65,
+    "exported_key_count": 64,
+    "omission_latch_expiry": 160,
+    "live_saturated_bucket_unrelated_entity_99_latch": null
+  },
+  "dlq_poison_event_id_derivation": {
+    "namespace": "d1a00001-5ea1-4000-8000-000000000001",
+    "source_topic": "sma.stack.1.hard_state",
+    "source_partition": 3,
+    "source_offset": 42,
+    "expected_event_id": "a0d9c808-bd55-5059-b781-7101e3570479"
+  },
   "clock_jump_prunes_deferred_index": {
     "bucket_capacity": 1,
     "initial_tick": 100,

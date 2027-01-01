@@ -531,13 +531,49 @@ def test_ledger_future_skew_and_merge_mutants() -> None:
     cmo_l.on_tick_start(160)
     assert cmo_l.try_record(160, 160, "12345678-0000-4000-8000-0000000000b4", 4) == "Inserted"
 
-    # Phase 5.12 (Astra P0): Merge overflow -> entity handoff projects merge_overflow_latch_expires_at_tick onto receiver!
+    # Phase 5.12/5.13 (Astra P0/P1-1 / Opus P2-4): Merge overflow -> entity handoff projects merge_overflow_latch_expires_at_tick onto receiver!
     moh = data["merge_overflow_handoff_projects_latch"]
     assert moh["projected_latch_expiry"] == 160
     assert moh["receiver_import_report"]["global_latch"] is False
     assert moh["receiver_retry_entity_3_at_105"] == "Overflow"
     assert moh["receiver_unrelated_entity_99_at_105"] == "Inserted"
     assert moh["receiver_retry_entity_3_after_expiry_160"] == "Inserted"
+    # Mutant proof: removing merge_overflow_latch_expires_at_tick genuinely stops projection (NOT masked by bucket.saturated_fail_closed)!
+    moh_mut = oracle.IdempotencyLedger(horizon=60, bucket_capacity=2)
+    assert moh_mut.try_record(100, 100, "12345678-0000-4000-8000-0000000000c1", 1, 0) == "Inserted"
+    moh_mut.merge_bucket_snapshot(
+        100, 100,
+        [("12345678-0000-4000-8000-0000000000c2", 2, 0), ("12345678-0000-4000-8000-0000000000c3", 3, 0)],
+        source_saturated=False, latch_on_overflow=True,
+    )
+    assert moh_mut.export_entity_snapshot_keys(104, 3)[1] == 160
+    moh_mut.merge_overflow_latch_expires_at_tick = None
+    assert moh_mut.export_entity_snapshot_keys(104, 3)[1] is None, "bucket.saturated_fail_closed must NOT mask merge_overflow_latch_expires_at_tick!"
+
+    # Phase 5.13: default max_keys=64 cap (65-key export -> 64 + omission latch) & live single-bucket sat does NOT latch unrelated entity 99!
+    exp65 = data["export_entity_snapshot_65_keys_cap_and_live_sat_isolation"]
+    assert exp65["default_max_keys"] == 64 and exp65["exported_key_count"] == 64 and exp65["omission_latch_expiry"] == 160
+    assert exp65["live_saturated_bucket_unrelated_entity_99_latch"] is None
+
+    # Phase 5.13 (Opus P2-6): DLQ_POISON_NS UUIDv5 golden derivation
+    dpv = data["dlq_poison_event_id_derivation"]
+    assert dpv["namespace"] == oracle.DLQ_POISON_NS
+    assert dpv["expected_event_id"] == oracle.derive_dlq_poison_event_id(
+        dpv["source_topic"], dpv["source_partition"], dpv["source_offset"]
+    )
+
+    # Phase 5.13 (Astra P2-5): EventDedupeRing pre-mutation future-skew rejection (zero mutation!)
+    ed_skew = oracle.EventDedupeRing(capacity=16, ttl_ticks=oracle.EVENT_DEDUPE_TTL_TICKS)
+    ed_skew_rep = ed_skew.import_entity_entries(
+        99,
+        [
+            {"event_id": "99999999-0000-4000-8000-000000099901", "entity_id": 99, "recorded_tick": 100, "issued_tick": 100, "outcome_code": 0},
+            {"event_id": "99999999-0000-4000-8000-000000099902", "entity_id": 99, "recorded_tick": 100, "issued_tick": 116, "outcome_code": 0},
+        ],
+        current_tick=100,
+    )
+    assert ed_skew_rep["status"] == "ClockSkewExceeded" and len(ed_skew.entries) == 0
+
     # Boot-time bucket capacity guard [1, 8192]
     for bad_cap in (0, -1, 8193):
         rejected = False
@@ -1155,10 +1191,34 @@ def test_handoff_and_split_merge_mutants() -> None:
         **dict(fsp_pause["input"], warm_pool_ready_ids=[1 << 31])
     )
     assert bad_id_pool["cell_state"] == "Unassigned" and bad_id_pool["replacement_arbiter_id"] == 0
+    # Phase 5.13 (Astra P2-2 / Opus P2-7): FIFO warm-pool replacement allows pre-registered Ready node ID 9 replacing child 20,
+    # and invalid child_arbiter_id (<1 or >=2^31) is rejected!
+    fifo_pool = oracle.SplitMergeSimulator.simulate_finalize_split_freshness_gate(
+        **dict(fsp_pause["input"], child_arbiter_id=20, warm_pool_ready_ids=[9, 25])
+    )
+    assert fifo_pool["cell_state"] == "Reassigned" and fifo_pool["replacement_arbiter_id"] == 9
+    for bad_child in (0, 1 << 31):
+        raised = False
+        try:
+            oracle.SplitMergeSimulator.simulate_finalize_split_freshness_gate(
+                **dict(fsp_pause["input"], child_arbiter_id=bad_child)
+            )
+        except ValueError:
+            raised = True
+        assert raised, f"expected ValueError for child_arbiter_id={bad_child}"
     stranded_mutant = oracle.SplitMergeSimulator.simulate_finalize_split_freshness_gate(
         **dict(fsp_pause["input"], execute_crash_recovery=False)
     )
     assert stranded_mutant["permanently_stranded"] is True and stranded_mutant["stranded_split"] is True
+
+    # Phase 5.13 (Astra P2-5): Combined atomic Commit skew-rejection golden vectors in protocol_handoff.json
+    ph_data = json.loads((VECTORS_DIR / "protocol_handoff.json").read_text(encoding="utf-8"))
+    assert len(ph_data["atomic_commit_skew_rejection_cases"]) == 2
+    for ac in ph_data["atomic_commit_skew_rejection_cases"]:
+        got = oracle.simulate_handoff_commit_atomic_skew_check(**ac["input"])
+        assert got == ac["expected"]
+        assert got["commit_ack_status"] == "NotCommitted" and got["zero_state_mutation"] is True
+        assert got["shadow_purged"] is True and got["abort_tombstone_written"] is True
 
     # Phase 5.11/5.12: 240-tick PreFreeze settlement budget split case (pre_freeze_start_tick=100, cutover_tick=340)
     sp240 = psm["split_240_tick_prefreeze_budget_case"]
@@ -1169,17 +1229,53 @@ def test_handoff_and_split_merge_mutants() -> None:
     assert sp240["expected"]["raft_outcome"] == "Committed"
     assert sp240["expected"]["dual_ownership_ticks"] == 0
 
-    # Phase 5.12 (Astra P2): immediate claim arbitration suppresses duplicate remote (event_id, target_entity_id)!
+    # Phase 5.12/5.13 (Astra P1-7 / Opus P2-7): immediate claim arbitration:
+    # (1) suppresses duplicate remote (event_id, target_entity_id),
+    # (2) replays exact cached terminal outcome on duplicate local (proposal_event_id, entity_id),
+    # (3) handles >256 claims without silent drop, and
+    # (4) emits RejectReason::LedgerSaturated (code 6) on genuine bucket overflow!
     dup_claim_res = oracle.simulate_immediate_claim_arbitration(
         current_tick=100,
         target_entity_id=801,
-        local_claims=[],
+        local_claims=[
+            {"proposal_event_id": "22222222-0000-4000-8000-000000000001", "entity_id": 20, "client_seq": 1, "target_entity_id": 801, "claim_tick": 100},
+            {"proposal_event_id": "22222222-0000-4000-8000-000000000001", "entity_id": 20, "client_seq": 2, "target_entity_id": 801, "claim_tick": 100},
+        ],
         remote_claims=[
             {"event_id": "11111111-0000-4000-8000-000000000099", "source_arbiter_id": 2, "target_entity_id": 801, "claimant_entity_id": 10, "claim_tick": 41},
             {"event_id": "11111111-0000-4000-8000-000000000099", "source_arbiter_id": 2, "target_entity_id": 801, "claimant_entity_id": 10, "claim_tick": 41},
         ],
     )
     assert len(dup_claim_res["remote_relay_results"]) == 1 and dup_claim_res["remote_relay_results"][0]["won"] is True
+    assert len(dup_claim_res["local_rejections"]) == 2 and all(r["reason_code"] == oracle.ARPG_REJECT_CONFLICT for r in dup_claim_res["local_rejections"])
+    # Duplicate local WINNER replays ActionAck (outcome_code=0)!
+    dup_win_res = oracle.simulate_immediate_claim_arbitration(
+        current_tick=100,
+        target_entity_id=802,
+        local_claims=[
+            {"proposal_event_id": "22222222-0000-4000-8000-000000000002", "entity_id": 21, "client_seq": 1, "target_entity_id": 802, "claim_tick": 100},
+            {"proposal_event_id": "22222222-0000-4000-8000-000000000002", "entity_id": 21, "client_seq": 2, "target_entity_id": 802, "claim_tick": 100},
+        ],
+        remote_claims=[],
+    )
+    assert len(dup_win_res["local_acks"]) == 2 and len(dup_win_res["local_rejections"]) == 0
+    # 260 local claims: zero silent drops!
+    big_claims = [
+        {"proposal_event_id": f"22222222-0000-4000-8000-00000001{i:04d}", "entity_id": 100 + i, "client_seq": 1, "target_entity_id": 803, "claim_tick": 100}
+        for i in range(260)
+    ]
+    big_res = oracle.simulate_immediate_claim_arbitration(current_tick=100, target_entity_id=803, local_claims=big_claims, remote_claims=[])
+    assert len(big_res["local_acks"]) == 1 and len(big_res["local_rejections"]) == 259
+    # Genuine bucket overflow -> RejectReason::LedgerSaturated (code 6)
+    ovf_res = oracle.simulate_immediate_claim_arbitration(
+        current_tick=100, target_entity_id=804,
+        local_claims=[
+            {"proposal_event_id": "22222222-0000-4000-8000-000000000010", "entity_id": 30, "client_seq": 1, "target_entity_id": 804, "claim_tick": 100},
+            {"proposal_event_id": "22222222-0000-4000-8000-000000000011", "entity_id": 31, "client_seq": 1, "target_entity_id": 804, "claim_tick": 100},
+        ],
+        remote_claims=[], bucket_capacity=1,
+    )
+    assert len(ovf_res["local_acks"]) == 1 and len(ovf_res["local_rejections"]) == 1 and ovf_res["local_rejections"][0]["reason_code"] == 6
     ex10 = psm["arbiter_exact_10000ms_ack_fences_first"]
     assert oracle.SplitMergeSimulator.run_heartbeat_lease_fence(**ex10["input"]) == ex10["expected"]
     assert ex10["expected"]["arbiter_self_fenced_at_ms"] == 10000 and ex10["expected"]["final_lease_fenced"] is True
@@ -2345,7 +2441,7 @@ sim_composition = _load_module("sim_composition", REPO_ROOT / "tools" / "spec-or
 
 def test_composition_fuzz_regression() -> None:
     caught = sim_composition.reproduce_5_8_bugs()
-    assert len(caught) == 14, f"expected 14/14 Phase 5.8–5.12 bugs caught, got {len(caught)}: {sorted(caught)}"
+    assert len(caught) == 17, f"expected 17/17 Phase 5.8–5.12 bugs caught, got {len(caught)}: {sorted(caught)}"
     sim_composition.run_spec_timing_window_check()
     sim_composition.run_option_a_plus_fuzz(num_traces=100, ticks_per_trace=260)
     sim_composition.run_no_crash_conservation_fuzz(num_traces=100, ticks_per_trace=260)
