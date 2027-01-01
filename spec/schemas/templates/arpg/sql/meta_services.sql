@@ -75,8 +75,8 @@ CREATE TABLE lifecycle.save_zones (
 
 -- Item instances: every non-stackable item in the game.
 CREATE TABLE inventory.item_instances (
-    instance_id         BIGINT PRIMARY KEY CHECK (instance_id >= 0),     -- Snowflake ID or sequence
-    base_item_id    INTEGER NOT NULL,      -- References items.json
+    instance_id         BIGINT PRIMARY KEY CHECK (instance_id > 0),     -- Snowflake ID or sequence (wire 0 = NULL)
+    base_item_id    BIGINT NOT NULL CHECK (base_item_id >= 0 AND base_item_id <= 4294967295),      -- u32 wire parity; references items.json
     quality_tier    INTEGER NOT NULL DEFAULT 0, -- 0=Common, 1=Uncommon, 2=Rare, 3=Epic, 4=Legendary
     durability      INTEGER CHECK (durability IS NULL OR (durability >= 0 AND durability <= 65535)),     -- NULL for non-degradable items (u16 parity with DurabilityInfo)
     max_durability  INTEGER CHECK (max_durability IS NULL OR (max_durability >= 0 AND max_durability <= 65535)), -- NULL for non-degradable items (u16 parity with DurabilityInfo)
@@ -86,7 +86,7 @@ CREATE TABLE inventory.item_instances (
 
 -- Rolled affixes on item instances. Uniques store fixed_affixes with slot_type = 'fixed'.
 CREATE TABLE inventory.item_affixes (
-    instance_id         BIGINT NOT NULL CHECK (instance_id >= 0) REFERENCES inventory.item_instances ON DELETE CASCADE,
+    instance_id         BIGINT NOT NULL CHECK (instance_id > 0) REFERENCES inventory.item_instances ON DELETE CASCADE,
     affix_id        INTEGER NOT NULL CHECK (affix_id >= 0 AND affix_id <= 65535), -- Matches wire ResolvedAffix.affix_id (u16)
     tier            SMALLINT NOT NULL,
     slot_type       TEXT NOT NULL,          -- 'prefix', 'suffix', 'implicit', 'fixed'
@@ -100,8 +100,8 @@ CREATE TABLE inventory.item_affixes (
 CREATE TABLE inventory.bags (
     character_id    UUID NOT NULL,
     slot            INTEGER NOT NULL,
-    base_item_id    INTEGER NOT NULL,
-    instance_id     BIGINT REFERENCES inventory.item_instances,
+    base_item_id    BIGINT NOT NULL CHECK (base_item_id >= 0 AND base_item_id <= 4294967295),
+    instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id > 0) REFERENCES inventory.item_instances,
     quantity        INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (character_id, slot),
     CONSTRAINT valid_quantity CHECK (
@@ -114,7 +114,7 @@ CREATE TABLE inventory.bags (
 CREATE TABLE inventory.equipment (
     character_id    UUID NOT NULL,
     slot_name       TEXT NOT NULL,          -- 'head', 'chest', 'main_hand', etc.
-    instance_id         BIGINT NOT NULL CHECK (instance_id >= 0) REFERENCES inventory.item_instances,
+    instance_id         BIGINT NOT NULL CHECK (instance_id > 0) REFERENCES inventory.item_instances,
     PRIMARY KEY (character_id, slot_name)
 );
 
@@ -147,35 +147,37 @@ CREATE INDEX idx_item_affixes_instance ON inventory.item_affixes (instance_id);
 
 -- Runtime loot tracking (state machine).
 CREATE TABLE loot.drops (
-    drop_id             UUID PRIMARY KEY,
-    table_id            TEXT NOT NULL,      -- Which drop table produced this
-    monster_type_id     INTEGER NOT NULL,
-    instance_id         BIGINT CHECK (instance_id IS NULL OR instance_id >= 0),    -- NULL for stackables; references inventory.item_instances for equipment
-    base_item_id        INTEGER NOT NULL,  -- Denormalized for quick queries
-    quality_tier        INTEGER NOT NULL,
-    quantity            INTEGER NOT NULL DEFAULT 1,
-    location_x          BIGINT NOT NULL,    -- Vec2F.x as Q32.32 raw i64 bits
-    location_y          BIGINT NOT NULL,    -- Vec2F.y as Q32.32 raw i64 bits
-    arbiter_id          INTEGER NOT NULL,
-    status              TEXT NOT NULL DEFAULT 'ROLLED',
+    drop_id                    UUID PRIMARY KEY,
+    table_id                   TEXT NOT NULL,      -- Which drop table produced this
+    monster_type_id            BIGINT NOT NULL CHECK (monster_type_id >= 0 AND monster_type_id <= 4294967295), -- u32 wire parity
+    instance_id                BIGINT CHECK (instance_id IS NULL OR instance_id > 0),    -- NULL for stackables (wire 0); references inventory.item_instances for equipment
+    base_item_id               BIGINT NOT NULL CHECK (base_item_id >= 0 AND base_item_id <= 4294967295),  -- u32 wire parity
+    quality_tier               INTEGER NOT NULL,
+    quantity                   INTEGER NOT NULL DEFAULT 1,
+    location_x                 BIGINT NOT NULL,    -- Vec2F.x as Q32.32 raw i64 bits
+    location_y                 BIGINT NOT NULL,    -- Vec2F.y as Q32.32 raw i64 bits
+    cell_id                    BIGINT NOT NULL CHECK (cell_id >= 0 AND cell_id <= 4294967295), -- Updated with arbiter_id on SplitPromoted/MergePromoted/OwnershipEpochFence
+    arbiter_id                 INTEGER NOT NULL,
+    status                     TEXT NOT NULL DEFAULT 'ROLLED',
     -- ROLLED -> SPAWNED -> CLAIMED (normal)
     -- ROLLED -> SPAWNED -> DEFERRED -> CLAIMED (crash recovery)
     -- ROLLED -> SPAWNED -> DEFERRED -> EXPIRED (unclaimed)
-    eligible_entities   JSONB NOT NULL,     -- participating_entities from MonsterDied
-    party_loot_mode     TEXT,               -- Loot mode at time of drop
-    assigned_to         UUID,               -- character_id for RoundRobin/MasterLoot
-    claimed_by          UUID,               -- character_id on claim
-    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
-    despawn_at          TIMESTAMPTZ NOT NULL,
-    deferred_at         TIMESTAMPTZ,
-    expires_at          TIMESTAMPTZ
+    eligible_entities          JSONB NOT NULL,     -- eligible entity IDs from MonsterDied participants
+    distribution_mode          TEXT NOT NULL DEFAULT 'FreeForAll' CHECK (distribution_mode IN ('FreeForAll', 'RoundRobin', 'MasterLoot', 'NeedGreed')), -- LootDistributionMode
+    assigned_character_id      UUID,               -- character_id for RoundRobin/MasterLoot/NeedGreed winner (NULL = any eligible)
+    assignment_expires_at_tick BIGINT NOT NULL DEFAULT 0 CHECK (assignment_expires_at_tick >= 0),
+    claimed_by                 UUID,               -- character_id on claim
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    despawn_at                 TIMESTAMPTZ NOT NULL,
+    deferred_at                TIMESTAMPTZ,
+    expires_at                 TIMESTAMPTZ
 );
 
 -- Bad luck protection counters (per character, per drop table, per unique item).
 CREATE TABLE loot.pity_counters (
     character_id        UUID NOT NULL,
     table_id            TEXT NOT NULL,
-    item_id             INTEGER NOT NULL,
+    item_id             BIGINT NOT NULL CHECK (item_id >= 0 AND item_id <= 4294967295),
     kill_count          INTEGER NOT NULL DEFAULT 0,
     last_drop_at        TIMESTAMPTZ,
     PRIMARY KEY (character_id, table_id, item_id)
@@ -184,13 +186,14 @@ CREATE TABLE loot.pity_counters (
 -- World boss lockouts (prevents kill-cycling for loot).
 CREATE TABLE loot.boss_lockouts (
     character_id        UUID NOT NULL,
-    monster_type_id     INTEGER NOT NULL,
+    monster_type_id     BIGINT NOT NULL CHECK (monster_type_id >= 0 AND monster_type_id <= 4294967295),
     locked_until        TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (character_id, monster_type_id)
 );
 
 CREATE INDEX idx_drops_status ON loot.drops (status) WHERE status IN ('SPAWNED', 'DEFERRED');
 CREATE INDEX idx_drops_arbiter ON loot.drops (arbiter_id, status);
+CREATE INDEX idx_drops_cell ON loot.drops (cell_id, status);
 CREATE INDEX idx_drops_eligible ON loot.drops USING gin (eligible_entities);
 CREATE INDEX idx_pity_character ON loot.pity_counters (character_id);
 CREATE INDEX idx_lockouts_character ON loot.boss_lockouts (character_id);
@@ -210,8 +213,8 @@ CREATE TABLE currency.wallets (
 CREATE TABLE currency.auction_listings (
     listing_id      UUID PRIMARY KEY,
     seller_id       UUID NOT NULL,
-    item_id         INTEGER NOT NULL,
-    instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id >= 0), -- Preserves rolled item affixes for listed equipment
+    item_id         BIGINT NOT NULL CHECK (item_id >= 0 AND item_id <= 4294967295),
+    instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id > 0), -- Preserves rolled item affixes for listed equipment (wire 0 = NULL)
     quantity        INTEGER NOT NULL,
     buyout_price    BIGINT NOT NULL,
     currency_id     TEXT NOT NULL DEFAULT 'gold',
@@ -228,11 +231,12 @@ CREATE TABLE transactions.pending (
     tx_id           UUID PRIMARY KEY,
     character_id    UUID NOT NULL,
     tx_type         TEXT NOT NULL,          -- e.g., 'ConsumeItem'
-    item_id         INTEGER,
-    instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id >= 0), -- Preserves rolled item affixes on refunds
+    item_id         BIGINT CHECK (item_id IS NULL OR (item_id >= 0 AND item_id <= 4294967295)),
+    instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id > 0), -- Preserves rolled item affixes on refunds (wire 0 = NULL)
     quantity        INTEGER NOT NULL DEFAULT 1,
     arbiter_id      INTEGER NOT NULL,
-    status          TEXT NOT NULL DEFAULT 'PENDING', -- PENDING|CONFIRMED|REFUNDED
+    expires_at_tick BIGINT NOT NULL CHECK (expires_at_tick >= 0),
+    status          TEXT NOT NULL DEFAULT 'PENDING', -- PENDING|CONFIRMED|REFUNDED (terminal transitions only)
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     resolved_at     TIMESTAMPTZ
 );
@@ -240,8 +244,8 @@ CREATE TABLE transactions.pending (
 CREATE TABLE transactions.recovery_inbox (
     entry_id        UUID PRIMARY KEY,
     character_id    UUID NOT NULL,
-    item_id         INTEGER NOT NULL,
-    instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id >= 0), -- Preserves rolled item affixes on full-bag claims
+    item_id         BIGINT NOT NULL CHECK (item_id >= 0 AND item_id <= 4294967295),
+    instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id > 0), -- Preserves rolled item affixes on full-bag claims (wire 0 = NULL)
     quantity        INTEGER NOT NULL DEFAULT 1,
     reason          TEXT NOT NULL,          -- Maps to InboxReason enum
     source_tx_id    UUID,                   -- Links back to pending transaction
@@ -489,9 +493,9 @@ CREATE TABLE social.guild_bank_items (
     guild_id        UUID NOT NULL,
     tab_index       INTEGER NOT NULL CHECK (tab_index >= 0 AND tab_index <= 65535),
     slot_index      INTEGER NOT NULL CHECK (slot_index >= 0 AND slot_index <= 65535),
-    base_item_id    INTEGER NOT NULL,
+    base_item_id    BIGINT NOT NULL CHECK (base_item_id >= 0 AND base_item_id <= 4294967295),
     quantity        INT NOT NULL DEFAULT 1,
-    instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id >= 0),
+    instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id > 0),
     PRIMARY KEY (guild_id, tab_index, slot_index),
     FOREIGN KEY (guild_id, tab_index) REFERENCES social.guild_bank_tabs (guild_id, tab_index)
 );
@@ -501,9 +505,9 @@ CREATE TABLE social.guild_bank_log (
     guild_id        UUID NOT NULL,
     character_id    UUID NOT NULL,
     action          TEXT NOT NULL,          -- 'deposit', 'withdraw'
-    base_item_id    INTEGER NOT NULL,
+    base_item_id    BIGINT NOT NULL CHECK (base_item_id >= 0 AND base_item_id <= 4294967295),
     quantity        INT NOT NULL,
-    instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id >= 0),
+    instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id > 0),
     tab_index       INTEGER NOT NULL CHECK (tab_index >= 0 AND tab_index <= 65535),
     slot_index      INTEGER NOT NULL CHECK (slot_index >= 0 AND slot_index <= 65535),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -541,3 +545,17 @@ CREATE TABLE social.guild_invites (
     expires_at      TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (guild_id, invited_id)
 );
+
+CREATE TABLE social.instance_transfers (
+    transfer_id              UUID PRIMARY KEY,
+    character_id             UUID NOT NULL REFERENCES identity.characters,
+    entity_id                BIGINT NOT NULL,
+    source_arbiter_id        BIGINT NOT NULL CHECK (source_arbiter_id >= 0 AND source_arbiter_id <= 4294967295),
+    destination_instance_id  BIGINT NOT NULL CHECK (destination_instance_id >= 0 AND destination_instance_id <= 4294967295),
+    destination_arbiter_id   BIGINT NOT NULL CHECK (destination_arbiter_id >= 0 AND destination_arbiter_id <= 4294967295),
+    status                   TEXT NOT NULL CHECK (status IN ('Pending', 'Retired', 'Confirmed', 'Failed')),
+    failure_reason           TEXT,
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at               TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_instance_transfers_char ON social.instance_transfers (character_id, status);

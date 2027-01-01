@@ -672,47 +672,69 @@ def test_wire_codec_and_frame_integrity() -> None:
     except oracle.WireDecodeError as exc:
         assert exc.code == "MalformedFrame", exc.code
 
-    # Verify arpg_frames.json covers game_schema_version=4, 4/4 ArpgMetaCommand, 10/10 ArpgHardEvent, new seam records & v3 rejection
+    # Verify arpg_frames.json covers game_schema_version=5, 5/5 ArpgMetaCommand, 10/10 ArpgHardEvent, 6/6 ArpgRelayPayload, new seam records & v4 rejection
     af = json.loads((VECTORS_DIR / "wire_frames" / "arpg_frames.json").read_text(encoding="utf-8"))
-    assert af["game_schema_version"] == 4
+    assert af["game_schema_version"] == 5
     arpg_types = {r["type"] for r in af["valid_records"]}
     assert {
+        "ArpgEntityExt",
+        "ArpgNpcExt",
+        "ArpgInteractableExt",
+        "ArpgSpawnMetadata",
+        "ParticipantContribution",
+        "DamageComponent",
+        "CombatContext",
         "ArpgCrossSeamHitPayload",
         "ArpgWorldLootExt",
         "PendingClaimEntry",
         "ArpgArbiterMetaRequest",
         "ArpgClaimRelayPayload",
         "ArpgClaimResultRelayPayload",
+        "ArpgStatusSpreadRelayPayload",
+        "ArpgLeechHealRelayPayload",
+        "ArpgReactiveProcRelayPayload",
+        "ArpgRelayPayload",
+        "LootDistributionMode",
         "ThreatEntry",
         "NpcThreatState",
     } <= arpg_types
     arpg_ext = next(r for r in af["valid_records"] if r["type"] == "ArpgEntityExt")
     assert "logout_fuse_ticks" not in arpg_ext["value"]
+    assert "npc_threat" not in arpg_ext["value"]
     for req_field in (
         "character_id",
         "monster_type_id",
         "barrier_hp",
         "base_move_speed",
         "base_weight",
+        "base_hp_regen_per_tick",
+        "base_resource_regen_per_tick",
+        "base_attack_damage",
+        "cast_seq",
         "active_cast",
         "procs_this_tick",
         "procs_last_tick",
-        "npc_threat",
     ):
         assert req_field in arpg_ext["value"], req_field
     assert "data_epoch" in arpg_ext["value"]["active_cast"]
-    # Verify 17-participant SpawnWorldLoot + ArpgWorldLootExt and MonsterDied(u32=65536 + location)
+    npc_ext = next(r for r in af["valid_records"] if r["type"] == "ArpgNpcExt")["value"]
+    assert len(npc_ext["participants"]) == 17 and "npc_threat" in npc_ext
+    # Verify 17-participant SpawnWorldLoot + ArpgWorldLootExt and MonsterDied(u32=65536 + location + participants)
     wle = next(r for r in af["valid_records"] if r["type"] == "ArpgWorldLootExt")["value"]
     assert len(wle["eligible_entity_ids"]) == 17 and wle["pending_claim_resolve_tick"] == 1207 and len(wle["pending_claims"]) == 1
+    assert "proposal_event_id" in wle["pending_claims"][0]
+    assert {"loot_distribution_mode", "assigned_character_id", "assignment_expires_at_tick"} <= set(wle.keys())
     swl = next(r for r in af["valid_records"] if r["type"] == "ArpgMetaCommand" and r["value"]["variant"] == "SpawnWorldLoot")["value"]
     assert swl["entity_id"] != 0 and len(swl["eligible_entity_ids"]) == 17
     ubs = next(r for r in af["valid_records"] if r["type"] == "ArpgMetaCommand" and r["value"]["variant"] == "UpdateBaseStats")["value"]
-    assert {"base_move_speed", "base_weight", "level"} <= set(ubs.keys())
+    assert {"base_move_speed", "base_weight", "base_hp_regen_per_tick", "base_resource_regen_per_tick", "base_attack_damage", "cast_seq", "level"} <= set(ubs.keys())
     apc = next(r for r in af["valid_records"] if r["type"] == "ArpgMetaCommand" and r["value"]["variant"] == "ApplyConsumable")["value"]
-    assert "expires_at_tick" in apc
+    assert "expires_at_tick" in apc and "character_id" in apc
     md_evt = next(r for r in af["valid_records"] if r["type"] == "ArpgHardEvent" and r["value"]["variant"] == "MonsterDied")["value"]
-    assert md_evt["monster_type_id"] == 65536 and "location" in md_evt and len(md_evt["participating_entities"]) == 17
-    for aenum in ("ArpgMetaCommand", "ArpgHardEvent", "ArpgArbiterMetaRequest", "FalloffCurve"):
+    assert md_evt["monster_type_id"] == 65536 and "location" in md_evt and len(md_evt["participants"]) == 17
+    bs_evt = next(r for r in af["valid_records"] if r["type"] == "ArpgHardEvent" and r["value"]["variant"] == "BossSpawned")["value"]
+    assert bs_evt["boss_type_id"] == 70001
+    for aenum in ("ArpgMetaCommand", "ArpgHardEvent", "ArpgArbiterMetaRequest", "ArpgRelayPayload", "LootDistributionMode", "FalloffCurve"):
         covered = {
             r["value"] if isinstance(r["value"], str) else r["value"]["variant"]
             for r in af["valid_records"]
@@ -722,10 +744,10 @@ def test_wire_codec_and_frame_integrity() -> None:
         assert covered == expected, f"missing {aenum} vectors: {expected - covered}"
 
     vp = af["versioned_payloads"]
-    for ok_key in ("versioned_entity_ext_v4", "versioned_meta_command_v4"):
+    for ok_key in ("versioned_entity_ext_v5", "versioned_meta_command_v5", "versioned_relay_payload_v5"):
         item = vp[ok_key]
         assert oracle.decode_arpg_versioned(codec, item["type"], bytes.fromhex(item["hex"])) == item["expected_value"]
-    for bad_key in ("versioned_entity_ext_v3_rejected", "versioned_meta_command_v3_rejected"):
+    for bad_key in ("versioned_entity_ext_v4_rejected", "versioned_meta_command_v4_rejected", "versioned_relay_payload_v4_rejected"):
         item = vp[bad_key]
         try:
             oracle.decode_arpg_versioned(codec, item["type"], bytes.fromhex(item["hex"]))
@@ -946,8 +968,9 @@ def test_rudp_window_mutants() -> None:
 
 
 def test_arpg_combat_math_mutants() -> None:
+    codec = oracle.SchemaCodec()
     acm = json.loads((VECTORS_DIR / "arpg_combat_math.json").read_text(encoding="utf-8"))
-    assert acm["game_schema_version"] == 4
+    assert acm["game_schema_version"] == 5
     assert acm["claim_window_ticks"] == 2
 
     # Evasion rating -> probability conversion (catches legacy direct-clamp 60%-at-1-agility bug!)
@@ -971,10 +994,17 @@ def test_arpg_combat_math_mutants() -> None:
     ) == base_s["expected"]
     # Mutant: ignoring level_mult gives max_hp=720 instead of floor(720 * 1.18)=849!
     assert base_s["expected"]["max_hp"] == 849 and base_s["expected"]["max_hp"] != 720
+    # thorns_damage MUST be raw integer HP (20 for attunement=20, NOT 85899345920!)
+    assert base_s["expected"]["thorns_damage"] == 20
     # Mutant: linear 0.02*agility above 100 gives ~8.0 m/s instead of ~7.25 m/s!
     linear_move_mutant = oracle.fx_add_sat(oracle.fx_from_i32(5), 150 * oracle.fx_parse_decimal("0.02"))
     assert base_s["expected"]["move_speed"] < linear_move_mutant
     assert abs(base_s["expected"]["move_speed"] - oracle.fx_parse_decimal("7.25")) < 1000
+
+    # 200M Endurance full i64 max_hp (MUST NOT saturate at i32::MAX = 2,147,483,647!)
+    big_end = next(c for c in acm["stat_compilation_cases"] if c["name"] == "endurance_200m_full_i64_max_hp")
+    assert big_end["expected"]["max_hp"] == 2_832_000_354 and big_end["expected"]["max_hp"] > (1 << 31) - 1
+    assert big_end["expected"]["thorns_damage"] == 20
 
     pass4 = acm["stat_compilation_cases"][1]
     assert oracle.compile_arpg_stats(
@@ -1027,16 +1057,22 @@ def test_arpg_combat_math_mutants() -> None:
     assert abs(all_mod_stats["curse_resistance"] - oracle.fx_parse_decimal("0.20")) < 1000
     assert abs(all_mod_stats["counter_attack_chance"] - oracle.fx_parse_decimal("0.095")) < 1000
     assert all_mod_stats["global_damage_multiplier"] == oracle.fx_parse_decimal("1.25")
+    assert all_mod_stats["thorns_damage"] == 20  # raw integer HP: 10 (attunement) + 10 (FlatAdd)
     assert all(f"resistance_{i}" in all_mod_stats for i in range(16))
 
     for fc in acm["falloff_curve_cases"]:
         assert oracle.compute_falloff_multiplier(fc["curve"], fc["dist"], fc["norm_radius"]) == fc["expected_multiplier"]
 
-    # Phase 1 pre-roll vector (no victim_id dependency; conversion total clamped <= 1.0)
+    # Phase 1 pre-roll vectors: complete wire-encodable CombatContext round-trip + slot 9 ignored!
     pr = acm["preroll_cases"][0]
     assert oracle.preroll_arpg_combat_context(**pr["input"]) == pr["expected"]
+    assert oracle.decode_arpg_versioned(codec, "CombatContext", bytes.fromhex(pr["wire_hex"])) == pr["expected"]
     assert pr["expected"]["impact_distance"] == 0
-    assert sum(pr["expected"]["damage_breakdown"].values()) == pr["expected"]["base_damage"]
+    assert sum(c["amount"] for c in pr["expected"]["damage_breakdown"]) == pr["expected"]["base_damage"]
+    pr9 = acm["preroll_cases"][1]
+    assert oracle.preroll_arpg_combat_context(**pr9["input"]) == pr9["expected"]
+    assert pr9["expected"]["base_damage"] == oracle.fx_from_i32(100)
+    assert pr9["expected"]["damage_breakdown"] == [{"damage_type": "Slashing", "amount": oracle.fx_from_i32(100)}]
 
     by_hit = {h["name"]: h for h in acm["hit_pipeline_cases"]}
     for hc in acm["hit_pipeline_cases"]:
@@ -1050,6 +1086,24 @@ def test_arpg_combat_math_mutants() -> None:
     # Full i64 HP > i32::MAX works cleanly without asserting!
     big_hp = by_hit["i64_hp_exceeding_i32_max"]["expected"]
     assert big_hp["hp_loss"] == 400 and big_hp["hp_after"] == 4_999_999_600 and big_hp["leech_hp"] == 40
+    # 5-trillion-HP boss 10%-max-HP conditional hit produces exact Q32.32 wide-scaled 500_000_000_465 HP (no i32/i64 saturation!)
+    boss_pct = by_hit["boss_5_trillion_hp_10pct_max_hp_conditional"]["expected"]
+    assert boss_pct["hp_loss"] == 500_000_000_465
+    assert boss_pct["hp_loss"] == (5_000_000_000_000 * oracle.fx_parse_decimal("0.1")) >> 32
+    # TrueDamage excludes BOTH lifesteal and spell vamp!
+    td_leech = by_hit["true_damage_excludes_lifesteal_and_spell_vamp"]["expected"]
+    assert td_leech["hp_loss"] == 200 and td_leech["leech_hp"] == 0 and td_leech["lifesteal_hp"] == 0 and td_leech["spell_vamp_hp"] == 0
+    # Multi-component damage_breakdown mitigates Slashing (50% res) & Fire (0% res) independently!
+    mc_hit = by_hit["multi_component_damage_breakdown_independent_mitigation"]["expected"]
+    assert mc_hit["hp_loss"] == 75
+    assert mc_hit["lifesteal_hp"] == (25 * oracle.fx_parse_decimal("0.2")) >> 32
+    assert mc_hit["spell_vamp_hp"] == (50 * oracle.fx_parse_decimal("0.2")) >> 32
+    assert mc_hit["leech_hp"] == mc_hit["lifesteal_hp"] + mc_hit["spell_vamp_hp"]
+    # Remote attacker emits LeechHeal + ReactiveProcRequest without consuming attacker budget on victim's Arbiter!
+    rem_hit = by_hit["remote_attacker_leech_and_reactive_proc_relay"]["expected"]
+    assert rem_hit["fired_procs"] == ["Thorns"]
+    assert rem_hit["attacker_procs_this_tick_after"] == 4
+    assert [r["relay_payload"]["variant"] for r in rem_hit["outgoing_relays"]] == ["LeechHeal", "ReactiveProcRequest"]
     # Spell vamp + independent attacker vs victim proc budgets + concrete follow-up procs & knockback
     sv_proc = by_hit["spell_vamp_and_independent_proc_budgets"]["expected"]
     assert sv_proc["spell_vamp_hp"] == 19 and sv_proc["leech_hp"] == 19  # floor(100 * fx(0.2)=858993459 / 2^32) == 19
@@ -1057,11 +1111,12 @@ def test_arpg_combat_math_mutants() -> None:
     assert sv_proc["fired_procs"] == ["OnHit"]
     assert sv_proc["victim_procs_this_tick_after"] == 4 and sv_proc["attacker_procs_this_tick_after"] == 1
     assert sv_proc["follow_up_procs"][0]["damage"] == oracle.fx_from_i32(20) and sv_proc["follow_up_procs"][0]["proc_depth"] == 1
-    # Monster death hard event carries u32 monster_type_id=65536 + location
+    # Monster death hard event carries u32 monster_type_id=65536 + location + participants
     md_hit = by_hit["monster_death_emits_u32_monster_type_and_location"]["expected"]
     assert md_hit["emitted_hard_events"][0]["variant"] == "MonsterDied"
     assert md_hit["emitted_hard_events"][0]["monster_type_id"] == 65536
     assert md_hit["emitted_hard_events"][0]["location"] == {"x": oracle.fx_from_i32(15), "y": oracle.fx_from_i32(-8)}
+    assert len(md_hit["emitted_hard_events"][0]["participants"]) == 17
     assert by_hit["barrier_full_absorption_suppresses_step11_procs_and_leech"]["expected"]["hp_loss"] == 0
     assert by_hit["barrier_full_absorption_suppresses_step11_procs_and_leech"]["expected"]["procs_fired"] == 0
     assert by_hit["barrier_partial_overflow_fires_step11_procs_on_actual_hp_loss"]["expected"]["hp_loss"] == 70
@@ -1081,7 +1136,7 @@ def test_arpg_combat_math_mutants() -> None:
     # Overkill 1 HP with 25% lifesteal MUST yield hp_loss=1 and leech_hp=0 (never 25!)
     overkill = by_hit["overkill_1hp_lifesteal_uses_actual_hp_loss"]["expected"]
     assert overkill["hp_loss"] == 1 and overkill["leech_hp"] == 0 and overkill["killed"] is True
-    # Active deterministic SHA-256 RNG rolls for evasion, block, crit, counter-attack
+    # Active deterministic SHA-256 RNG rolls for evasion, block, counter-attack (Phase 1 crit!)
     assert by_hit["active_evasion_rng_roll_dodges"]["expected"]["dodged"] is True
     assert by_hit["active_block_rng_roll_halves_damage"]["expected"]["blocked"] is True
     assert by_hit["active_block_rng_roll_halves_damage"]["expected"]["hp_loss"] == 50
@@ -1102,6 +1157,15 @@ def test_arpg_combat_math_mutants() -> None:
     no_fo_params = dict(by_hit["active_crit_conditionals_falloff_amp_armor_pen_threshold_status"]["params"], falloff_curve="None")
     assert oracle.resolve_arpg_hit_pipeline(**no_fo_params)["hp_loss"] != full13["hp_loss"]
 
+    # Remote relay wire round-trip & source-arbiter budget check
+    rr = acm["remote_relay_behavioral_case"]
+    for vname, hx in rr["relay_payload_hex_by_variant"].items():
+        dec = oracle.decode_arpg_versioned(codec, "ArpgRelayPayload", bytes.fromhex(hx))
+        assert dec["variant"] == vname
+    assert rr["attacker_budget_accepts_3_of_4"]["accepted"] is True
+    assert rr["attacker_budget_rejects_4_of_4"]["accepted"] is False
+    assert rr["attacker_budget_resets_next_tick"]["accepted"] is True
+
     # Chunked 257-entity persistent global event (chunk 1 MUST be no-op; wide zone sets local_clipped_only; pulse=0 -> instant)
     for gc in acm["chunked_global_event_cases"]:
         assert oracle.execute_global_event_chunk(**gc["input"]) == gc["expected"], gc["name"]
@@ -1117,13 +1181,14 @@ def test_arpg_combat_math_mutants() -> None:
     assert wz_split["local_clipped_only"] is True and wz_split["merge_single_owner_zone_pulse"] is True
     assert wz_split["pulsed_on_parent"] == [100] and wz_split["pulsed_on_child"] == [200]
 
-    # Cross-seam claim arbitration: bounded CLAIM_WINDOW_TICKS=2 window + T+1 relay win + late Conflict rejection
+    # Cross-seam claim arbitration: bounded window, proposal_rejections (0x0103), strict causality, Step 4 before Step 5!
     cc = acm["claim_arbitration_cases"][0]
     assert oracle.resolve_claim_contention(**cc["input"]) == cc["expected"]
     assert cc["expected"]["winner"]["claimant_entity_id"] == 10
     assert cc["expected"]["winner"]["source"] == "remote"
     assert cc["expected"]["despawn_entity_ids"] == [500]
     assert [r["claimant_entity_id"] for r in cc["expected"]["local_rejections"]] == [20, 30]
+    assert [p["reason_code"] for p in cc["expected"]["proposal_rejections"]] == [259, 259]
     assert [r["won"] for r in cc["expected"]["remote_relay_results"]] == [True, False]
     assert cc["input"]["local_claims"][0]["claimant_entity_id"] != cc["expected"]["winner"]["claimant_entity_id"]
 
@@ -1133,10 +1198,27 @@ def test_arpg_combat_math_mutants() -> None:
     assert cw["expected"]["winner"]["claimant_entity_id"] == 10 and cw["expected"]["winner"]["source"] == "remote"
     assert cw["expected"]["despawn_entity_ids"] == [600]
     assert [r["claimant_entity_id"] for r in cw["expected"]["local_rejections"]] == [20]
-    assert [r["claimant_entity_id"] for r in cw["expected"]["late_local_rejections"]] == [1]
-    assert cw["expected"]["late_local_rejections"][0]["reject_reason_code"] == 3
+    # Strict causality: tick-13 late claim MUST NOT appear in tick-12 evaluation!
+    assert cw["expected"]["late_local_rejections"] == []
+    assert cw["expected"]["late_proposal_rejections"] == []
 
-    # Recovery inbox pagination (101 entries -> 100 + 1; survives claiming page-1 last entry & filters expired!)
+    cw13 = acm["claim_arbitration_cases"][2]
+    assert oracle.resolve_claim_contention(**cw13["input"]) == cw13["expected"]
+    assert [r["claimant_entity_id"] for r in cw13["expected"]["late_local_rejections"]] == [1]
+    assert cw13["expected"]["late_local_rejections"][0]["reject_reason_code"] == 259
+
+    cs4 = acm["claim_arbitration_cases"][3]
+    assert oracle.resolve_claim_contention(**cs4["input"]) == cs4["expected"]
+    assert cs4["expected"]["winner"]["source"] == "remote"
+    assert [r["claimant_entity_id"] for r in cs4["expected"]["local_rejections"]] == [1]
+    assert cs4["expected"]["proposal_rejections"][0]["reason_code"] == 259
+
+    # Recovery inbox pagination (101 entries -> 100 + 1; survives claiming page-1 last entry & mandatory now_unix_s!)
+    try:
+        oracle.paginate_recovery_inbox([])  # type: ignore[call-arg]
+        raise AssertionError("paginate_recovery_inbox must require now_unix_s")
+    except TypeError:
+        pass
     ip = acm["recovery_inbox_pagination_case"]
     assert ip["total_input_entries"] == 101
     assert ip["page_1_count"] == 100 and ip["page_1_next_cursor"] is not None
@@ -1146,11 +1228,18 @@ def test_arpg_combat_math_mutants() -> None:
     assert ip["page_2_total_unclaimed"] == 100
     assert ip["page_2_entry"]["entry_id"] == "55555555-0000-4000-8000-000000000101"
 
-    # ArpgEntityExt exact worst-case byte size proof
+    # All 4 ARPG entity extension exact worst-case byte size proofs <= 4096
     sz = acm["arpg_entity_ext_byte_size_proof"]
-    assert sz["raw_payload_max_bytes"] == 3926
-    assert sz["total_versioned_max_bytes"] == 3928
+    assert sz["raw_payload_max_bytes"] == 3735
+    assert sz["total_versioned_max_bytes"] == 3737
     assert sz["total_versioned_max_bytes"] <= sz["container_cap_bytes"]
+    ext_proofs = acm["entity_ext_byte_size_proofs"]
+    assert set(ext_proofs.keys()) == {"ArpgEntityExt", "ArpgNpcExt", "ArpgWorldLootExt", "ArpgInteractableExt"}
+    assert ext_proofs["ArpgNpcExt"]["total_versioned_max_bytes"] == 3674
+    assert ext_proofs["ArpgWorldLootExt"]["total_versioned_max_bytes"] == 3118
+    assert ext_proofs["ArpgInteractableExt"]["total_versioned_max_bytes"] == 1010
+    for ep in ext_proofs.values():
+        assert ep["total_versioned_max_bytes"] <= 4096
 
     # Verify oracle.verify_all rejects unexpected stray vector files on disk!
     with tempfile.TemporaryDirectory() as td:
@@ -1235,7 +1324,7 @@ def test_spec_check_catches_injected_violations() -> None:
     real_errs: list[str] = []
     idx, arpg_ver = spec_check.check_schemas(real_errs)
     assert not real_errs, real_errs
-    assert arpg_ver == 4
+    assert arpg_ver == 5
 
     # 1d. Pass 5.5a CI false-negative injection suite (all 6 rules!)
     # FN-1: Snapshot ledger_buckets.max_len < 80 rejected
@@ -1277,7 +1366,7 @@ def test_spec_check_catches_injected_violations() -> None:
 
     # FN-4: missing scenarios_a_to_t.json fails + timeout_ms < 1000 fails
     miss_errs: list[str] = []
-    spec_check.check_extra_artifacts(idx, miss_errs, expected_arpg_schema_version=4, scenarios_path=pathlib.Path("/tmp/nonexistent_scenarios_xyz.json"))
+    spec_check.check_extra_artifacts(idx, miss_errs, expected_arpg_schema_version=5, scenarios_path=pathlib.Path("/tmp/nonexistent_scenarios_xyz.json"))
     assert any("missing" in e for e in miss_errs), miss_errs
     low_to_errs: list[str] = []
     spec_check.validate_scenarios_text(
@@ -1362,16 +1451,16 @@ def test_spec_check_catches_injected_violations() -> None:
         assert any("KiDi table for count=301" in e for e in k_errs), k_errs
         assert any("missing canonical `max_len: 8`" in e for e in k_errs), k_errs
 
-    # FN-6: sample_abilities.json game_schema_version mismatch against spec/VERSION (v3 != v4)
+    # FN-6: sample_abilities.json game_schema_version mismatch against spec/VERSION (v4 != v5)
     gsv_errs: list[str] = []
     spec_check.validate_sample_abilities_text(
         "sample_abilities.json",
-        json.dumps({"game_schema_version": 3, "abilities": [{"ability_id": 1, "geometry": {"type": "Circle"}, "falloff_curve": "None"}], "status_effects": [{"effect_id": 1}]}),
+        json.dumps({"game_schema_version": 4, "abilities": [{"ability_id": 1, "geometry": {"type": "Circle"}, "falloff_curve": "None"}], "status_effects": [{"effect_id": 1}]}),
         {"T0CombatCritical"},
         gsv_errs,
-        expected_game_schema_version=4,
+        expected_game_schema_version=5,
     )
-    assert any("game_schema_version 3 != spec/VERSION ARPG game_schema_version 4" in e for e in gsv_errs), gsv_errs
+    assert any("game_schema_version 4 != spec/VERSION ARPG game_schema_version 5" in e for e in gsv_errs), gsv_errs
 
     # FN-7: ArpgEntityExt byte size doc mismatch, stale ArpgMetaRequest/Intent/HardEvent counts, stale 11-step ref
     with tempfile.TemporaryDirectory() as td:
@@ -1380,7 +1469,7 @@ def test_spec_check_catches_injected_violations() -> None:
         (droot / "spec" / "templates" / "arpg" / "rules").mkdir(parents=True)
         (droot / "spec" / "templates" / "arpg" / "meta").mkdir(parents=True)
         (droot / "spec" / "schemas" / "templates" / "arpg" / "stats.yaml").write_text("doc: 1234 bytes\n", encoding="utf-8")
-        (droot / "spec" / "templates" / "arpg" / "rules" / "attributes-and-stats.md").write_text("size is `3908` bytes\n", encoding="utf-8")
+        (droot / "spec" / "templates" / "arpg" / "rules" / "attributes-and-stats.md").write_text("size is `3928` bytes\n", encoding="utf-8")
         (droot / "spec" / "templates" / "arpg" / "meta" / "character-and-progression.md").write_text("from the 37 in-world\n", encoding="utf-8")
         (droot / "spec" / "templates" / "arpg" / "rules" / "global-events.md").write_text("uses the 11-step pipeline\n", encoding="utf-8")
         (droot / "spec" / "MIGRATION_LEDGER.md").write_text(
@@ -1389,15 +1478,15 @@ def test_spec_check_catches_injected_violations() -> None:
         )
         ad_errs: list[str] = []
         spec_check.validate_arpg_doc_consistency(idx, ad_errs, root=droot)
-        assert any("stats.yaml" in e and "3928 bytes" in e for e in ad_errs), ad_errs
-        assert any("stale ArpgEntityExt size '3908'" in e for e in ad_errs), ad_errs
+        assert any("stats.yaml" in e and "3737 bytes" in e for e in ad_errs), ad_errs
+        assert any("stale ArpgEntityExt size '3928'" in e for e in ad_errs), ad_errs
         assert any("ArpgMetaRequest count 37 != schema count 40" in e for e in ad_errs), ad_errs
         assert any("stale '11-step'" in e for e in ad_errs), ad_errs
         assert any("ARPG intent count/max" in e and "48 (0x03A1)" in e for e in ad_errs), ad_errs
         assert any("ArpgHardEvent count 9 != schema count 10" in e for e in ad_errs), ad_errs
         assert any("ArpgMetaRequest/Response count" in e and "40/27" in e for e in ad_errs), ad_errs
 
-    # FN-8: Critical enum discriminant renumbering & WORLD_LOOT_ARCHETYPE_ID == 0
+    # FN-8: Critical enum discriminant renumbering, WORLD_LOOT_ARCHETYPE_ID == 0, CombatContext.damage_breakdown, ArpgRelayPayload, ArpgRejectReason
     for mut_fn, expect_sub in (
         (
             lambda x: next(v for v in x.types["RejectReason"]["variants"] if v["name"] == "TopologyChanged").__setitem__("id", 99),
@@ -1410,6 +1499,18 @@ def test_spec_check_catches_injected_violations() -> None:
         (
             lambda x: next(v for v in x.types["ArpgArchetypeConstants"]["values"] if v["name"] == "WORLD_LOOT_ARCHETYPE_ID").__setitem__("value", 0),
             "WORLD_LOOT_ARCHETYPE_ID",
+        ),
+        (
+            lambda x: x.record_fields["CombatContext"].pop("damage_breakdown"),
+            "CombatContext missing required field 'damage_breakdown'",
+        ),
+        (
+            lambda x: x.enum_variants["ArpgRelayPayload"].pop("LeechHeal"),
+            "ArpgRelayPayload missing required variants",
+        ),
+        (
+            lambda x: next(v for v in x.types["ArpgRejectReason"]["values"] if v["name"] == "CONFLICT").__setitem__("value", 3),
+            "0x0100..=0xFFFF",
         ),
     ):
         cloned = _fn_copy.deepcopy(idx)
@@ -1498,22 +1599,38 @@ def test_spec_check_catches_injected_violations() -> None:
     assert any("DET-01" in e for e in sql_errs)
     assert any("trailing comma" in e for e in sql_errs)
 
-    # 3b. ARPG SQL parity contracts: dropping instance_id, NOT NULL loot.drops, TEXT affix_id
+    # 3b. ARPG SQL parity contracts: dropping instance_id, NOT NULL loot.drops, TEXT affix_id, missing idempotency_keys PK, missing expires_at_tick, missing social.instance_transfers, INTEGER base_item_id, missing instance_id > 0 check
     arpg_sql_errs: list[str] = []
     spec_check.validate_arpg_sql_contracts(
         "meta_services.sql",
         "CREATE TABLE inventory.item_affixes (instance_id BIGINT, affix_id TEXT NOT NULL);\n"
-        "CREATE TABLE loot.drops (drop_id UUID, instance_id BIGINT NOT NULL);\n"
-        "CREATE TABLE transactions.recovery_inbox (entry_id UUID);\n"
+        "CREATE TABLE inventory.item_instances (instance_id BIGINT, base_item_id INTEGER NOT NULL);\n"
+        "CREATE TABLE loot.drops (drop_id UUID, instance_id BIGINT NOT NULL, base_item_id INTEGER NOT NULL, monster_type_id INTEGER NOT NULL);\n"
+        "CREATE TABLE transactions.idempotency_keys (event_id UUID NOT NULL, consumer_group TEXT NOT NULL);\n"
+        "CREATE TABLE transactions.recovery_inbox (entry_id UUID, instance_id BIGINT CHECK (instance_id IS NULL OR instance_id >= 0));\n"
         "CREATE TABLE transactions.pending (tx_id UUID);\n"
         "CREATE TABLE currency.auction_listings (listing_id UUID);\n",
         arpg_sql_errs,
     )
     assert any("inventory.item_affixes.affix_id must be INTEGER" in e for e in arpg_sql_errs), arpg_sql_errs
     assert any("loot.drops.instance_id must be nullable BIGINT" in e for e in arpg_sql_errs), arpg_sql_errs
-    assert any("transactions.recovery_inbox.instance_id" in e for e in arpg_sql_errs), arpg_sql_errs
+    assert any("transactions.recovery_inbox.instance_id must enforce CHECK" in e for e in arpg_sql_errs), arpg_sql_errs
     assert any("transactions.pending.instance_id" in e for e in arpg_sql_errs), arpg_sql_errs
+    assert any("transactions.pending.expires_at_tick" in e for e in arpg_sql_errs), arpg_sql_errs
+    assert any("transactions.idempotency_keys must exist and declare a PRIMARY KEY" in e for e in arpg_sql_errs), arpg_sql_errs
+    assert any("social.instance_transfers" in e for e in arpg_sql_errs), arpg_sql_errs
+    assert any("inventory.item_instances.base_item_id must be BIGINT" in e for e in arpg_sql_errs), arpg_sql_errs
+    assert any("loot.drops.base_item_id must be BIGINT" in e for e in arpg_sql_errs), arpg_sql_errs
+    assert any("loot.drops.monster_type_id must be BIGINT" in e for e in arpg_sql_errs), arpg_sql_errs
     assert any("currency.auction_listings.instance_id" in e for e in arpg_sql_errs), arpg_sql_errs
+
+    # 3c. Real meta_services.sql mutant deleting PRIMARY KEY from transactions.idempotency_keys MUST fail!
+    real_sql = (REPO_ROOT / "spec" / "schemas" / "templates" / "arpg" / "sql" / "meta_services.sql").read_text(encoding="utf-8")
+    mut_sql = real_sql.replace("PRIMARY KEY (event_id, consumer_group)", "-- PRIMARY KEY REMOVED")
+    assert mut_sql != real_sql
+    pk_errs: list[str] = []
+    spec_check.validate_arpg_sql_contracts("meta_services.sql", mut_sql, pk_errs)
+    assert any("transactions.idempotency_keys must exist and declare a PRIMARY KEY" in e for e in pk_errs), pk_errs
 
     # 4. sample_abilities.json: float, NaN, duplicate ability_id, invalid DamageType, zero-speed projectile, undefined refs
     json_errs: list[str] = []
@@ -1597,7 +1714,7 @@ def test_spec_check_catches_injected_violations() -> None:
     spec_check.validate_sample_abilities_text(
         "astra6.json",
         json.dumps({
-            "game_schema_version": 4,
+            "game_schema_version": 5,
             "abilities": [
                 {
                     "ability_id": 1,
@@ -1622,7 +1739,7 @@ def test_spec_check_catches_injected_violations() -> None:
         astra6_errs,
         valid_damage_types=set(dmg_pairs.keys()),
         valid_damage_type_ids=set(dmg_pairs.values()),
-        expected_game_schema_version=4,
+        expected_game_schema_version=5,
         valid_target_filter_tags=valid_tf,
         valid_damage_type_pairs=dmg_pairs,
         valid_falloff_curves={"Linear", "InverseSquare", "Step", "None"},

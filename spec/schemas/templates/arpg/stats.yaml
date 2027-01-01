@@ -174,7 +174,7 @@ types:
       - { name: debuff_bonus_damage, type: q32_32, default: "0.0" }
       - { name: ambush_damage_multiplier, type: q32_32, default: "1.0" }
       - { name: counter_attack_chance, type: q32_32, default: "0.0" }
-      - { name: conversion_table, type: "array<q32_32, 16>", doc: "Elemental damage conversion fractions indexed by DamageType discriminant 0..=15. DamageType::TrueDamage (99) and DamageType::Healing (100) bypass conversion and MUST NOT index this array." }
+      - { name: conversion_table, type: "array<q32_32, 16>", doc: "Elemental damage conversion fractions indexed by regular DamageType discriminant 0..=8 (Slashing..Shadow). Non-zero entries in slots 9..=15 are forbidden and MUST be ignored so slot 9 can never destroy damage. DamageType::TrueDamage (99) and DamageType::Healing (100) bypass conversion and MUST NOT index this array." }
       - { name: conditionals, type: "vec<OffensiveCondition>", max_len: 8 }
 
   DefensiveStats:
@@ -185,7 +185,7 @@ types:
       - { name: evasion_rating, type: q32_32, default: "0.0" }
       - { name: block_chance, type: q32_32, default: "0.0" }
       - { name: block_effectiveness, type: q32_32, default: "0.5" }
-      - { name: thorns_damage, type: i64, default: 0 }
+      - { name: thorns_damage, type: i64, default: 0, doc: "Flat raw integer HP reflected on hit (NOT Q32.32 fixed-point)." }
       - { name: damage_reduction_pct, type: q32_32, default: "0.0" }
       - { name: damage_threshold, type: q32_32, default: "0.0", doc: "Flat post-mitigation damage soak (floor 0)." }
       - { name: incoming_damage_amp, type: q32_32, default: "1.0", doc: "Victim-side incoming damage amplification multiplier (default 1.0 Q32.32)." }
@@ -255,6 +255,46 @@ types:
     doc: "Reserved ARPG entity archetype IDs passed in SpawnEntityDirective.archetype_id and EntityCore.archetype_id."
     values:
       - { name: WORLD_LOOT_ARCHETYPE_ID, value: 100001 }
+      - { name: WORLD_INTERACTABLE_ARCHETYPE_ID, value: 100002 }
+      - { name: COMBAT_NPC_ARCHETYPE_ID, value: 100003 }
+
+  ArpgRejectReason:
+    kind: const_group
+    type: u16
+    doc: "Canonical ARPG plugin rejection reason codes strictly inside 0x0100..=0xFFFF, matching engine injective outcome_code encoding (handoffs.yaml)."
+    values:
+      - { name: COOLDOWN, value: 257, doc: "0x0101 - Ability still on cooldown." }
+      - { name: INSUFFICIENT_RESOURCE, value: 258, doc: "0x0102 - Not enough resource to cast." }
+      - { name: CONFLICT, value: 259, doc: "0x0103 - Contention lock lost or queue full." }
+      - { name: OUT_OF_RANGE, value: 260, doc: "0x0104 - Target exceeds maximum range." }
+      - { name: INVALID_TARGET, value: 261, doc: "0x0105 - Target missing, wrong faction, or non-interactable." }
+      - { name: NOT_ELIGIBLE, value: 262, doc: "0x0106 - Claimant not in eligible_entity_ids or assignment mismatch." }
+      - { name: ENTITY_DEAD, value: 263, doc: "0x0107 - Actor or target is dead." }
+      - { name: EXPIRED, value: 264, doc: "0x0108 - Loot drop or consumable window expired." }
+
+  LootDistributionMode:
+    kind: enum
+    tag_type: u8
+    doc: "Authoritative world-drop distribution mode carried in SpawnWorldLoot and ArpgWorldLootExt (discriminants match PartyLootMode identically: FreeForAll=0, RoundRobin=1, NeedGreed=2, MasterLoot=3)."
+    variants:
+      - { id: 0, name: FreeForAll }
+      - { id: 1, name: RoundRobin }
+      - { id: 2, name: NeedGreed }
+      - { id: 3, name: MasterLoot }
+
+  ParticipantContribution:
+    kind: record
+    doc: "Per-entity damage contribution tracked on ArpgNpcExt and emitted in ArpgHardEvent::MonsterDied (capped at 64, evicting lowest damage_dealt tie-broken by highest entity_id)."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: damage_dealt, type: i64 }
+
+  ArpgSpawnMetadata:
+    kind: record
+    doc: "Optional ARPG spawn metadata encoded inside engine SpawnEntity.spawn_metadata (game_schema_version = 5; 21 B + 2B prefix = 23 B <= 256 B)."
+    fields:
+      - { name: transfer_id, type: "option<uuid>" }
+      - { name: destination_instance_id, type: u32 }
 
   ArpgClaimConstants:
     kind: const_group
@@ -268,10 +308,11 @@ types:
     doc: "Buffered local or remote claim request participating in a target's bounded claim arbitration window."
     fields:
       - { name: claim_id, type: uuid }
+      - { name: proposal_event_id, type: uuid, doc: "Original local ActionProposal.event_id (or zero UUID for remote claims) used to emit ActionOutcome.proposal_rejections for local losers." }
       - { name: claimant_entity_id, type: EntityId }
       - { name: claimant_character_id, type: uuid }
       - { name: is_remote, type: bool }
-      - { name: source_arbiter_id, type: u32 }
+      - { name: source_arbiter_id, type: u32, doc: "Populated from engine OpaqueRelay.source_arbiter_id for remote claims." }
 
   ArpgMetaCommandType:
     kind: const_group
@@ -282,11 +323,12 @@ types:
       - { name: SPAWN_WORLD_LOOT, value: 1 }
       - { name: APPLY_CONSUMABLE, value: 2 }
       - { name: RETIRE_FOR_INSTANCE_TRANSFER, value: 3 }
+      - { name: UPDATE_WORLD_LOOT_ELIGIBILITY, value: 4 }
 
   ArpgMetaCommand:
     kind: enum
     tag_type: u16
-    doc: "ARPG Meta-to-Arbiter opaque command payload (game_schema_version = 4) unified via GameMetaCommand (<= 4096 B incl. 2B version prefix)."
+    doc: "ARPG Meta-to-Arbiter opaque command payload (game_schema_version = 5) unified via GameMetaCommand (<= 4096 B incl. 2B version prefix)."
     variants:
       - id: 0
         name: UpdateBaseStats
@@ -298,13 +340,17 @@ types:
           - { name: max_resource, type: i64 }
           - { name: base_move_speed, type: q32_32 }
           - { name: base_weight, type: q32_32 }
+          - { name: base_hp_regen_per_tick, type: q32_32 }
+          - { name: base_resource_regen_per_tick, type: q32_32 }
+          - { name: base_attack_damage, type: q32_32 }
+          - { name: cast_seq, type: u64 }
           - { name: level, type: u16 }
       - id: 1
         name: SpawnWorldLoot
         fields:
           - { name: entity_id, type: EntityId, doc: "Meta-minted EntityId used directly in SpawnEntityDirective (zero Arbiter ID minting)." }
           - { name: drop_id, type: uuid }
-          - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID (0 for stackables / SQL NULL) matching PostgreSQL BIGINT CHECK (instance_id IS NULL OR instance_id >= 0)." }
+          - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID (0 for stackables / SQL NULL) matching PostgreSQL BIGINT CHECK (instance_id IS NULL OR instance_id > 0)." }
           - { name: base_item_id, type: u32 }
           - { name: quality_tier, type: u8 }
           - { name: quantity, type: u32 }
@@ -312,21 +358,33 @@ types:
           - { name: source_monster_id, type: EntityId, doc: "0 when not dropped by a monster; mapped to option<EntityId> on LootSpawned." }
           - { name: eligible_entity_ids, type: "vec<EntityId>", max_len: 256 }
           - { name: despawn_tick, type: u64 }
+          - { name: loot_distribution_mode, type: LootDistributionMode }
+          - { name: assigned_character_id, type: "option<uuid>" }
+          - { name: assignment_expires_at_tick, type: u64 }
       - id: 2
         name: ApplyConsumable
         fields:
           - { name: tx_id, type: uuid }
+          - { name: character_id, type: uuid, doc: "Used to emit PendingTransactionResult::Refunded even when the target entity is absent." }
           - { name: item_id, type: u32 }
           - { name: restore_hp, type: i64 }
           - { name: restore_resource, type: i64 }
           - { name: apply_effect_id, type: "option<u16>" }
-          - { name: expires_at_tick, type: u64, doc: "Arbiter rejects if current_tick >= expires_at_tick and emits PendingTransactionResult::Refunded; Meta waits strictly past expires_at_tick before timeout refund." }
+          - { name: expires_at_tick, type: u64, doc: "Arbiter rejects if current_tick >= expires_at_tick and emits PendingTransactionResult::Refunded; Meta waits strictly past expires_at_tick and Event Bus drain watermark before timeout refund." }
       - id: 3
         name: RetireForInstanceTransfer
         fields:
           - { name: transfer_id, type: uuid }
           - { name: destination_instance_id, type: u32 }
           - { name: destination_arbiter_id, type: u32 }
+      - id: 4
+        name: UpdateWorldLootEligibility
+        doc: "Updates world drop assignment/eligibility after Need/Greed vote resolution, Master Loot assignment, or assignment timeout; targets the drop entity_id in GameMetaCommand."
+        fields:
+          - { name: drop_id, type: uuid }
+          - { name: assigned_character_id, type: "option<uuid>" }
+          - { name: eligible_entity_ids, type: "vec<EntityId>", max_len: 256 }
+          - { name: despawn_now, type: bool }
 
   ArpgArbiterMetaRequestType:
     kind: const_group
@@ -338,7 +396,7 @@ types:
   ArpgArbiterMetaRequest:
     kind: enum
     tag_type: u16
-    doc: "ARPG Arbiter-to-Meta request payload (game_schema_version = 4) carried inside PluginMetaRequest.payload over WireMessageType::PLUGIN_META_REQUEST (15) (<= 1024 B incl. 2B version prefix)."
+    doc: "ARPG Arbiter-to-Meta request payload (game_schema_version = 5) carried inside PluginMetaRequest.payload over WireMessageType::PLUGIN_META_REQUEST (15) (<= 1024 B incl. 2B version prefix)."
     variants:
       - id: 0
         name: DebitConsumable
@@ -351,7 +409,7 @@ types:
 
   ArpgWorldLootExt:
     kind: record
-    doc: "Canonical world-drop extension payload encoded inside SpawnEntityDirective.ext_payload and EntityRecord.game_ext when EntityCore.archetype_id == WORLD_LOOT_ARCHETYPE_ID (game_schema_version = 4; 2834 B + 2B prefix = 2836 B <= 4096 B). Claim/despawn expiry removes the entity via ActionOutcome.despawn_entities."
+    doc: "Canonical world-drop extension payload encoded inside SpawnEntityDirective.ext_payload and EntityRecord.game_ext when EntityCore.archetype_id == WORLD_LOOT_ARCHETYPE_ID (game_schema_version = 5; 3116 B + 2B prefix = 3118 B <= 4096 B). Claim/despawn expiry removes the entity via ActionOutcome.despawn_entities."
     fields:
       - { name: drop_id, type: uuid }
       - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID (0 for stackables / SQL NULL)." }
@@ -361,12 +419,25 @@ types:
       - { name: source_monster_id, type: EntityId }
       - { name: eligible_entity_ids, type: "vec<EntityId>", max_len: 256 }
       - { name: despawn_tick, type: u64 }
+      - { name: loot_distribution_mode, type: LootDistributionMode }
+      - { name: assigned_character_id, type: "option<uuid>" }
+      - { name: assignment_expires_at_tick, type: u64 }
       - { name: pending_claim_resolve_tick, type: "option<u64>", doc: "Tick (first_claim_tick + CLAIM_WINDOW_TICKS) when buffered claims arbitrate inside tick_entity." }
       - { name: pending_claims, type: "vec<PendingClaimEntry>", max_len: 16, doc: "Buffered local and remote claims for bounded deterministic arbitration." }
 
+  ArpgInteractableExt:
+    kind: record
+    doc: "Canonical interactable world object (chest/shrine/door) extension payload when EntityCore.archetype_id == WORLD_INTERACTABLE_ARCHETYPE_ID (game_schema_version = 5; 1008 B + 2B prefix = 1010 B <= 4096 B)."
+    fields:
+      - { name: interactable_id, type: uuid }
+      - { name: interactable_kind, type: u16 }
+      - { name: is_consumed, type: bool }
+      - { name: pending_claim_resolve_tick, type: "option<u64>" }
+      - { name: pending_claims, type: "vec<PendingClaimEntry>", max_len: 16 }
+
   ArpgClaimRelayPayload:
     kind: record
-    doc: "Cross-seam claim request carried inside OpaqueRelay.payload (game_schema_version = 4; 57 B + 2B prefix = 59 B <= 4096 B)."
+    doc: "Cross-seam claim request wrapped in ArpgRelayPayload::ClaimRequest inside OpaqueRelay.payload (game_schema_version = 5; 57 B raw payload)."
     fields:
       - { name: claim_id, type: uuid }
       - { name: target_entity_id, type: EntityId }
@@ -377,7 +448,7 @@ types:
 
   ArpgClaimResultRelayPayload:
     kind: record
-    doc: "Cross-seam claim outcome returned via OpaqueRelay.payload to the claimant's owning Arbiter (game_schema_version = 4; 35 B + 2B prefix = 37 B <= 4096 B)."
+    doc: "Cross-seam claim outcome wrapped in ArpgRelayPayload::ClaimResult inside OpaqueRelay.payload (game_schema_version = 5; 35 B raw payload). reject_reason_code is 0 on win or an ArpgRejectReason code (0x0100..=0xFFFF) on loss."
     fields:
       - { name: claim_id, type: uuid }
       - { name: target_entity_id, type: EntityId }
@@ -395,19 +466,47 @@ types:
 
   NpcThreatState:
     kind: record
-    doc: "Transferable NPC aggro, leash, and bounded threat table state stored on ArpgEntityExt.npc_threat (None for players)."
+    doc: "Transferable NPC aggro, leash, and bounded threat table state stored on ArpgNpcExt.npc_threat."
     fields:
       - { name: spawn_origin, type: Vec2F }
       - { name: current_aggro_target, type: "option<EntityId>" }
       - { name: is_leashing, type: bool }
       - { name: threat_table, type: "vec<ThreatEntry>", max_len: 8 }
 
+  ArpgNpcExt:
+    kind: record
+    doc: "Canonical combat NPC/boss extension payload encoded inside EntityRecord.game_ext when EntityCore.archetype_id == COMBAT_NPC_ARCHETYPE_ID (game_schema_version = 5; 3672 B + 2B prefix = 3674 B <= 4096 B). Tracks up to 64 damage participants sorted by (damage_dealt DESC, entity_id ASC)."
+    fields:
+      - { name: monster_type_id, type: u32 }
+      - { name: hp, type: i64 }
+      - { name: max_hp, type: i64 }
+      - { name: barrier_hp, type: i64, default: 0 }
+      - { name: resource, type: i64 }
+      - { name: max_resource, type: i64 }
+      - { name: level, type: u16 }
+      - { name: faction_id, type: u16 }
+      - { name: is_dead, type: bool }
+      - { name: base_move_speed, type: q32_32 }
+      - { name: base_weight, type: q32_32 }
+      - { name: base_attack_damage, type: q32_32, doc: "Canonical defender_base_attack used for CounterAttack reactive procs." }
+      - { name: cast_seq, type: u64, default: 0, doc: "Monotonic per-entity cast sequence for Phase 1 RNG; preserved across handoffs, splits, and merges." }
+      - { name: offensive, type: OffensiveStats }
+      - { name: defensive, type: DefensiveStats }
+      - { name: active_effects, type: "vec<ActiveStatusEffect>", max_len: 8 }
+      - { name: cooldowns, type: "ordered_map<u32, u64>", max_len: 8 }
+      - { name: is_invulnerable, type: bool, default: false }
+      - { name: active_cast, type: "option<ActiveCastState>" }
+      - { name: procs_this_tick, type: u8, default: 0 }
+      - { name: procs_last_tick, type: u64, default: 0 }
+      - { name: npc_threat, type: NpcThreatState }
+      - { name: participants, type: "vec<ParticipantContribution>", max_len: 64 }
+
   ArpgEntityExt:
     kind: record
-    doc: "Opaque ARPG game extension carried inside engine EntityRecord.game_ext (ADR-0003 §6.1, game_schema_version = 4). Exact worst-case encoded size with 2-byte game_schema_version prefix is 3928 bytes <= 4096 bytes."
+    doc: "Opaque ARPG player extension carried inside engine EntityRecord.game_ext (ADR-0003 §6.1, game_schema_version = 5). Exact worst-case encoded size with 2-byte game_schema_version prefix is 3737 bytes <= 4096 bytes."
     fields:
-      - { name: character_id, type: uuid, doc: "Real character UUID for players; zero UUID for NPCs and world drops." }
-      - { name: monster_type_id, type: u32, doc: "0 for players; non-zero NPC archetype ID for monsters/bosses." }
+      - { name: character_id, type: uuid, doc: "Real character UUID for players." }
+      - { name: monster_type_id, type: u32, doc: "0 for players (combat NPCs use ArpgNpcExt under COMBAT_NPC_ARCHETYPE_ID = 100003)." }
       - { name: hp, type: i64 }
       - { name: max_hp, type: i64 }
       - { name: barrier_hp, type: i64, default: 0, doc: "Absorptive barrier/shield pool drained before hp during Phase 2 resolution (T1-03)." }
@@ -418,6 +517,10 @@ types:
       - { name: is_dead, type: bool }
       - { name: base_move_speed, type: q32_32, doc: "Immutable base movement speed restored when temporary slows/buffs expire." }
       - { name: base_weight, type: q32_32, doc: "Immutable base weight restored when temporary modifiers expire." }
+      - { name: base_hp_regen_per_tick, type: q32_32, default: "0.0", doc: "Base HP regeneration per 60Hz tick compiled off-tick by Meta." }
+      - { name: base_resource_regen_per_tick, type: q32_32, default: "0.0", doc: "Base resource regeneration per 60Hz tick compiled off-tick by Meta." }
+      - { name: base_attack_damage, type: q32_32, default: "0.0", doc: "Canonical defender_base_attack used for CounterAttack reactive procs." }
+      - { name: cast_seq, type: u64, default: 0, doc: "Monotonic per-entity cast sequence for Phase 1 RNG; preserved across handoffs, splits, and merges." }
       - { name: offensive, type: OffensiveStats }
       - { name: defensive, type: DefensiveStats }
       - { name: active_effects, type: "vec<ActiveStatusEffect>", max_len: 12 }
@@ -428,11 +531,10 @@ types:
       - { name: active_cast, type: "option<ActiveCastState>" }
       - { name: procs_this_tick, type: u8, default: 0, doc: "Reactive/on-hit procs emitted during procs_last_tick (capped at MAX_PROCS_PER_ENTITY_PER_TICK = 4)." }
       - { name: procs_last_tick, type: u64, default: 0, doc: "Tick associated with procs_this_tick; resets counter to 0 when current_tick != procs_last_tick." }
-      - { name: npc_threat, type: "option<NpcThreatState>", doc: "None for players; Some for combat NPCs." }
 
   ArpgEntityDelta:
     kind: record
-    doc: "Compact observer-replicated ARPG state projection returned by filter_ext_for_observer for remote observers (exact worst-case 68 bytes incl. 2B version prefix; self-view may send full ArpgEntityExt <= 3928 B inside 4096 B EntityDeltaSnapshot.game_ext_delta)."
+    doc: "Compact observer-replicated ARPG state projection returned by filter_ext_for_observer for remote observers (exact worst-case 68 bytes incl. 2B version prefix; self-view may send full ArpgEntityExt <= 3737 B inside 4096 B EntityDeltaSnapshot.game_ext_delta)."
     fields:
       - { name: hp, type: i64 }
       - { name: max_hp, type: i64 }

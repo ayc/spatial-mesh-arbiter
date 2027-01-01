@@ -101,6 +101,13 @@ types:
       - { name: falloff_radius, type: q32_32 }
       - { name: target_filters, type: "vec<u16>", max_len: 16 }
 
+  DamageComponent:
+    kind: record
+    doc: "Single regular damage-type share (DamageType 0..=8) produced by Phase 1 conversion for independent per-type Phase 2 mitigation."
+    fields:
+      - { name: damage_type, type: DamageType }
+      - { name: amount, type: q32_32 }
+
   CombatContext:
     kind: record
     doc: "Epoch-pinned cross-boundary combat payload finalized at Phase 1 Pre-Roll for Phase 2 target mitigation."
@@ -111,6 +118,7 @@ types:
       - { name: offensive_snapshot, type: OffensiveStats }
       - { name: base_damage, type: q32_32 }
       - { name: damage_type, type: DamageType }
+      - { name: damage_breakdown, type: "vec<DamageComponent>", max_len: 9, doc: "Post-conversion regular DamageType (0..=8) shares. When non-empty, Phase 2 mitigates each component independently against matching resistance/armor/penetration and sums post-mitigation values." }
       - { name: crit_roll_seed, type: u64 }
       - { name: knockback_force, type: q32_32 }
       - { name: armor_penetration_pct, type: q32_32 }
@@ -170,7 +178,7 @@ types:
 
   ArpgCrossSeamHitPayload:
     kind: record
-    doc: "Canonical ARPG OpaqueRelay payload emitted by on_projectile_hit when striking a neighbor-owned Ghost (<= 4096 B cap)."
+    doc: "Canonical ARPG cross-seam hit payload wrapped inside ArpgRelayPayload::CrossSeamHit (<= 4096 B cap)."
     fields:
       - { name: projectile_id, type: EntityId }
       - { name: owner_id, type: EntityId }
@@ -179,6 +187,62 @@ types:
       - { name: context, type: CombatContext }
       - { name: cascade_ability_id, type: "option<u32>" }
       - { name: target_filters, type: "vec<u16>", max_len: 16 }
+
+  ArpgStatusSpreadRelayPayload:
+    kind: record
+    doc: "Cross-seam status effect spread carried inside ArpgRelayPayload::StatusSpread."
+    fields:
+      - { name: source_entity_id, type: EntityId }
+      - { name: effect, type: ActiveStatusEffect }
+
+  ArpgLeechHealRelayPayload:
+    kind: record
+    doc: "Cross-seam authoritative lifesteal/spell-vamp heal emitted by victim Arbiter back to attacker's source_arbiter_id inside ArpgRelayPayload::LeechHeal."
+    fields:
+      - { name: attacker_id, type: EntityId }
+      - { name: source_victim_id, type: EntityId }
+      - { name: heal_hp, type: i64 }
+
+  ArpgReactiveProcRelayPayload:
+    kind: record
+    doc: "Cross-seam attacker OnHit proc request emitted by victim Arbiter back to source_arbiter_id so the attacker's owning Arbiter enforces its own procs_this_tick < 4 budget."
+    fields:
+      - { name: attacker_id, type: EntityId }
+      - { name: victim_id, type: EntityId }
+      - { name: proc_ability_id, type: u32 }
+      - { name: damage_origin, type: DamageOrigin }
+      - { name: proc_depth, type: u8 }
+      - { name: impact_position, type: Vec2F }
+
+  ArpgRelayPayload:
+    kind: enum
+    tag_type: u8
+    doc: "Single canonical discriminated wrapper for ALL ARPG OpaqueRelay.payload messages (game_schema_version = 5; <= 4096 B incl. 2B version prefix)."
+    variants:
+      - id: 0
+        name: CrossSeamHit
+        fields:
+          - { name: payload, type: ArpgCrossSeamHitPayload }
+      - id: 1
+        name: ClaimRequest
+        fields:
+          - { name: payload, type: ArpgClaimRelayPayload }
+      - id: 2
+        name: ClaimResult
+        fields:
+          - { name: payload, type: ArpgClaimResultRelayPayload }
+      - id: 3
+        name: StatusSpread
+        fields:
+          - { name: payload, type: ArpgStatusSpreadRelayPayload }
+      - id: 4
+        name: LeechHeal
+        fields:
+          - { name: payload, type: ArpgLeechHealRelayPayload }
+      - id: 5
+        name: ReactiveProcRequest
+        fields:
+          - { name: payload, type: ArpgReactiveProcRelayPayload }
 
   ArpgZonePayload:
     kind: record

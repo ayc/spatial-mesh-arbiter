@@ -30,7 +30,7 @@ Designers do not mark spells as "global" manually. Whenever a cast ability's `Sp
 
 On `current_tick >= event.execute_at_tick`, after the engine resolves `event.data_epoch` (against the active or retained `previous_active_epoch` handle per [`data-epoch.md`](../../../engine/mesh-controller/data-epoch.md) §5) and gathers matching active local entities in **strictly ascending `EntityId` order** (`DET-02`), the Arbiter invokes `on_global_event(ctx, event, affected_entities, chunk_index, total_chunks, world, recorded_rng)` in deterministic contiguous chunks of up to `256` entities per invocation (always calling `chunk_index = 0` once even if `affected_entities` is empty):
 
-1. **Decode & verify payload:** Parse `ArpgGlobalEventPayload` from `event.payload` strictly (verifying `game_schema_version == 4`); reject malformed frames without partial mutation (`NET-04`). Confirm `payload.context.data_epoch == event.data_epoch`.
+1. **Decode & verify payload:** Parse `ArpgGlobalEventPayload` from `event.payload` strictly (verifying `game_schema_version == 5`); reject malformed frames without partial mutation (`NET-04`). Confirm `payload.context.data_epoch == event.data_epoch`.
 2. **Persistent zone-spawning branch (`duration_ticks > 0` and `pulse_interval_ticks > 0`):** Branch FIRST on `if duration_ticks is Some(d) and d > 0 and pulse_interval_ticks is Some(p) and p > 0`:
    - **Chunk 0 (`chunk_index == 0`):** Emit **exactly one** local `ZoneActor` descriptor in `ActionOutcome.spawn_zones` carrying `ArpgZonePayload` (`payload.context`, `apply_on_enter`, `refresh_effect`, `target_filters`). Never run instantaneous victim hits on persistent events.
    - **Subsequent chunks (`chunk_index >= 1`):** Return an **empty no-op `ActionOutcome`** (NEVER fall through into the instantaneous-hit branch below, preventing duplicate hits on `> 256`-entity cells).
@@ -52,9 +52,9 @@ Global events and encounter scripts emit committed domain events from [`hard_eve
 | Variant | Tag | Emission Trigger |
 | :--- | ---: | :--- |
 | `PlayerDied` | `0` | Player HP reaches `0` during Phase 2 resolution (`killer: option<EntityId>`, `victim`). |
-| `MonsterDied` | `4` | Monster or world boss HP reaches `0` (`killer`, `monster_id`, `monster_type_id: u32`, `location: Vec2F`, `participating_entities` capped at `256`). |
+| `MonsterDied` | `4` | Monster or world boss HP reaches `0` (`killer`, `monster_id`, `monster_type_id: u32`, `location: Vec2F`, `participants: vec<ParticipantContribution>` capped at `64`). |
 | `ZoneCaptured` | `3` | Objective global/encounter event completes faction ownership transfer (`faction: FactionId`, `region: ObjectiveRegionId`, `captured_by`). |
-| `BossSpawned` | `5` | World event or script instantiates a boss entity (`boss_id`, `boss_type_id`, `location: Vec2F`, `spawn_tick`). |
+| `BossSpawned` | `5` | World event or script instantiates a boss entity (`boss_id`, `boss_type_id: u32`, `location: Vec2F`, `spawn_tick`). |
 
 The Meta Event Bus consumer handles these durably via `GamePlugin::handle_hard_event` outside the 60Hz loop.
 

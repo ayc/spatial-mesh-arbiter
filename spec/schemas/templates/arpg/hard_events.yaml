@@ -2,6 +2,7 @@ schema_version: 1
 namespace: templates.arpg.hard_events
 imports:
   - ../../engine/primitives.yaml
+  - ./stats.yaml
 
 types:
   FactionId:
@@ -62,12 +63,12 @@ types:
           - { name: monster_id, type: EntityId }
           - { name: monster_type_id, type: u32 }
           - { name: location, type: Vec2F }
-          - { name: participating_entities, type: "vec<EntityId>", max_len: 256 }
+          - { name: participants, type: "vec<ParticipantContribution>", max_len: 64 }
       - id: 5
         name: BossSpawned
         fields:
           - { name: boss_id, type: EntityId }
-          - { name: boss_type_id, type: u16 }
+          - { name: boss_type_id, type: u32 }
           - { name: location, type: Vec2F }
           - { name: spawn_tick, type: u64 }
       - id: 6

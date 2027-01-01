@@ -1052,11 +1052,47 @@ def validate_critical_enum_ids_and_arpg_constants(
         if inv_id != 5:
             errors.append(f"Canonical enum discriminant drift: ArpgMetaErrorCode::InventoryFull = {inv_id!r}, expected 5.")
     if "ArpgArchetypeConstants" in index.types:
-        wl_id = _const_val("ArpgArchetypeConstants", "WORLD_LOOT_ARCHETYPE_ID")
-        if not _is_strict_int(wl_id) or wl_id == 0:
+        wl_vals = {}
+        for entry in index.types["ArpgArchetypeConstants"].get("values") or []:
+            wl_vals[entry.get("name")] = entry.get("value")
+        for arch_name in ("WORLD_LOOT_ARCHETYPE_ID", "WORLD_INTERACTABLE_ARCHETYPE_ID", "COMBAT_NPC_ARCHETYPE_ID"):
+            aval = wl_vals.get(arch_name)
+            if not _is_strict_int(aval) or aval == 0:
+                errors.append(
+                    f"Canonical constant drift: ArpgArchetypeConstants::{arch_name} = {aval!r} must be a non-zero integer."
+                )
+        if len(set(wl_vals.values())) != len(wl_vals):
+            errors.append(f"Canonical constant drift: duplicate values in ArpgArchetypeConstants: {wl_vals!r}.")
+    if "ArpgRejectReason" in index.types:
+        r_vals = index.types["ArpgRejectReason"].get("values") or []
+        if not r_vals:
+            errors.append("ARPG schema error: ArpgRejectReason must declare at least one reason code.")
+        for entry in r_vals:
+            rname, rval = entry.get("name"), entry.get("value")
+            if not _is_strict_int(rval) or not (0x0100 <= rval <= 0xFFFF):
+                errors.append(
+                    f"ArpgRejectReason::{rname} = {rval!r} must lie strictly inside 0x0100..=0xFFFF (injective outcome_code contract)."
+                )
+    if "CombatContext" in index.record_fields:
+        if "damage_breakdown" not in index.record_fields["CombatContext"]:
+            errors.append("ARPG schema error: CombatContext missing required field 'damage_breakdown'.")
+    if "ArpgRelayPayload" in index.enum_variants:
+        required_relay_variants = {
+            "CrossSeamHit",
+            "ClaimRequest",
+            "ClaimResult",
+            "StatusSpread",
+            "LeechHeal",
+            "ReactiveProcRequest",
+        }
+        actual_relay_variants = set(index.enum_variants["ArpgRelayPayload"].keys())
+        missing_rv = required_relay_variants - actual_relay_variants
+        if missing_rv:
             errors.append(
-                f"Canonical constant drift: ArpgArchetypeConstants::WORLD_LOOT_ARCHETYPE_ID = {wl_id!r} must be a non-zero integer."
+                f"ARPG schema error: ArpgRelayPayload missing required variants {sorted(missing_rv)}."
             )
+    else:
+        errors.append("ARPG schema error: missing required discriminated enum 'ArpgRelayPayload'.")
     if "ArpgClaimConstants" in index.types:
         cw = _const_val("ArpgClaimConstants", "CLAIM_WINDOW_TICKS")
         if cw != 2:
@@ -1247,11 +1283,16 @@ def validate_arpg_doc_consistency(
                 errors.append(
                     f"spec/templates/arpg/rules/attributes-and-stats.md: missing exact ArpgEntityExt worst-case size '`{worst}` bytes'."
                 )
-            for stale in ("3662", "3622", "3660", "3906", "3908"):
+            for stale in ("3662", "3622", "3660", "3906", "3908", "3928"):
                 if stale in atext:
                     errors.append(
                         f"spec/templates/arpg/rules/attributes-and-stats.md: contains stale ArpgEntityExt size '{stale}'."
                     )
+    for ext_type in ("ArpgNpcExt", "ArpgWorldLootExt", "ArpgInteractableExt"):
+        if ext_type in index.types:
+            ext_worst = compute_max_wire_bytes(ext_type, index) + 2
+            if ext_worst > 4096:
+                errors.append(f"MEM-01: {ext_type} (+2B prefix) = {ext_worst}B exceeds 4096B.")
     if "ArpgMetaRequest" in index.types:
         expected_cnt = len(index.types["ArpgMetaRequest"].get("variants") or [])
         char_md = root / "spec" / "templates" / "arpg" / "meta" / "character-and-progression.md"
@@ -1365,15 +1406,19 @@ def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
             )
 
     # Entity extension caps (storage + downstream + client self-view)
-    check_record_field("ArpgEntityExt", "EntityRecord", "game_ext", extra_prefix_bytes=2)
+    for ext_type in ("ArpgEntityExt", "ArpgNpcExt", "ArpgWorldLootExt", "ArpgInteractableExt"):
+        check_record_field(ext_type, "EntityRecord", "game_ext", extra_prefix_bytes=2)
     check_variant_field("ArpgEntityExt", "DownstreamPayload", "EntityDelta", "game_ext_delta", extra_prefix_bytes=2)
     check_record_field("ArpgEntityExt", "EntityDeltaSnapshot", "game_ext_delta", extra_prefix_bytes=2)
     check_record_field("ArpgEntityDelta", "EntityDeltaSnapshot", "game_ext_delta", extra_prefix_bytes=2)
+    # Spawn metadata cap
+    check_variant_field("ArpgSpawnMetadata", "MeshInternalEvent", "SpawnEntity", "spawn_metadata", extra_prefix_bytes=2)
     # Compact DoT pulse payload inside ActiveStatusEffect.pulse_payload (48B exact cap)
     check_record_field("ArpgDotPulsePayload", "ActiveStatusEffect", "pulse_payload", extra_prefix_bytes=2)
-    # World loot extension, Arbiter-to-Meta request, and cross-seam claim relay caps
+    # World loot extension, Arbiter-to-Meta request, and discriminated relay caps
     check_record_field("ArpgWorldLootExt", "SpawnEntityDirective", "ext_payload", extra_prefix_bytes=2)
     check_record_field("ArpgArbiterMetaRequest", "PluginMetaRequest", "payload", extra_prefix_bytes=2)
+    check_record_field("ArpgRelayPayload", "OpaqueRelay", "payload", extra_prefix_bytes=2)
     check_record_field("ArpgClaimRelayPayload", "OpaqueRelay", "payload", extra_prefix_bytes=2)
     check_record_field("ArpgClaimResultRelayPayload", "OpaqueRelay", "payload", extra_prefix_bytes=2)
     # Projectile, Zone, GlobalEvent, Cross-Seam Relay, Cast, HardEvent payload caps
@@ -2006,6 +2051,7 @@ def validate_arpg_sql_contracts(rel_str: str, text: str, errors: list[str]) -> N
         return cols
 
     tables: dict[str, dict[str, str]] = {}
+    table_bodies: dict[str, str] = {}
     for stmt in joined.split(";"):
         s = stmt.strip()
         ct_m = re.match(
@@ -2016,7 +2062,10 @@ def validate_arpg_sql_contracts(rel_str: str, text: str, errors: list[str]) -> N
         if ct_m:
             oi, ci = s.find("("), s.rfind(")")
             if oi != -1 and ci > oi:
-                tables[ct_m.group(1).lower()] = _split_cols(s[oi + 1 : ci])
+                tname = ct_m.group(1).lower()
+                body = s[oi + 1 : ci]
+                table_bodies[tname] = body
+                tables[tname] = _split_cols(body)
 
     affix_def = tables.get("inventory.item_affixes", {}).get("affix_id")
     if not affix_def or not re.match(r"^INTEGER\b", affix_def, re.IGNORECASE):
@@ -2030,6 +2079,40 @@ def validate_arpg_sql_contracts(rel_str: str, text: str, errors: list[str]) -> N
         inst_def = tables.get(tbl, {}).get("instance_id")
         if not inst_def or not re.match(r"^BIGINT\b", inst_def, re.IGNORECASE):
             errors.append(f"{rel_str}: {tbl}.instance_id must exist as BIGINT (got {inst_def!r}).")
+
+    # Pass 5.7b ARPG SQL parity contracts:
+    idem_body = table_bodies.get("transactions.idempotency_keys", "")
+    if not idem_body or not re.search(r"\bPRIMARY\s+KEY\b", idem_body, re.IGNORECASE):
+        errors.append(f"{rel_str}: transactions.idempotency_keys must exist and declare a PRIMARY KEY.")
+
+    pend_exp = tables.get("transactions.pending", {}).get("expires_at_tick")
+    if not pend_exp or not re.match(r"^BIGINT\b", pend_exp, re.IGNORECASE) or not re.search(r"\bNOT\s+NULL\b", pend_exp, re.IGNORECASE):
+        errors.append(f"{rel_str}: transactions.pending.expires_at_tick must exist as BIGINT NOT NULL (got {pend_exp!r}).")
+
+    pend_inst = tables.get("transactions.pending", {}).get("instance_id")
+    if pend_inst and re.search(r"\bNOT\s+NULL\b", pend_inst, re.IGNORECASE):
+        errors.append(f"{rel_str}: transactions.pending.instance_id must be nullable BIGINT (got {pend_inst!r}).")
+
+    if "social.instance_transfers" not in tables:
+        errors.append(f"{rel_str}: missing required durable table 'social.instance_transfers'.")
+
+    for tbl, col in (
+        ("inventory.item_instances", "base_item_id"),
+        ("inventory.bags", "base_item_id"),
+        ("loot.drops", "base_item_id"),
+        ("loot.drops", "monster_type_id"),
+        ("loot.boss_lockouts", "monster_type_id"),
+        ("social.guild_bank_items", "base_item_id"),
+        ("social.guild_bank_log", "base_item_id"),
+    ):
+        cdef = tables.get(tbl, {}).get(col)
+        if not cdef or not re.match(r"^BIGINT\b", cdef, re.IGNORECASE):
+            errors.append(f"{rel_str}: {tbl}.{col} must be BIGINT to hold full u32 range up to 4294967295 (got {cdef!r}).")
+
+    for tbl in ("loot.drops", "transactions.pending", "transactions.recovery_inbox", "currency.auction_listings"):
+        cdef = tables.get(tbl, {}).get("instance_id")
+        if cdef and not re.search(r"instance_id\s*>\s*0", cdef, re.IGNORECASE):
+            errors.append(f"{rel_str}: {tbl}.instance_id must enforce CHECK (instance_id IS NULL OR instance_id > 0) (got {cdef!r}).")
 
 
 def validate_sample_abilities_text(

@@ -31,7 +31,7 @@ During the engine Spawn Handshake ([`spawn-handshake.md`](../../../engine/meta-p
 
 1. **Coordinate Resolution:** Resolve spawn `(x, y)` from `identity.characters.last_save_zone`, falling back to the `is_default = true` row in `lifecycle.save_zones` (stored as Q32.32 `BIGINT` raw `i64` bits, filtered by `required_level`).
 2. **Attribute & Stat Compilation:** Load `inventory.attribute_allocations`, `inventory.equipment`, `progression.talent_allocations`, and `quests.character_achievements`, then execute the Inventory stat compilation pipeline ([`inventory-and-loot.md`](inventory-and-loot.md) §1.3) to produce `OffensiveStats`, `DefensiveStats`, `SecondaryAttributes`, `max_hp`, `max_resource`, and `move_speed`.
-3. **Extension Encoding:** Return `(EntityCore, game_ext: bytes)` where `EntityCore` initializes `logout_fuse_ticks = None` (engine-owned) and `game_ext` encodes [`ArpgEntityExt`](../../../schemas/templates/arpg/stats.yaml) (`game_schema_version = 4`) initialized with `character_id`, `monster_type_id = 0`, `hp = max_hp`, `barrier_hp = 0`, `resource = max_resource`, `level`, `faction_id`, `is_dead = false`, `base_move_speed`, `base_weight`, compiled `offensive` / `defensive` / `secondary`, empty `active_effects`, empty `cooldowns`, `is_invulnerable = false`, `resurrect_window_ticks = None`, `active_cast = None`, `procs_this_tick = 0`, `procs_last_tick = 0`, and `npc_threat = None`.
+3. **Extension Encoding:** Return `(EntityCore, game_ext: bytes)` where `EntityCore` initializes `logout_fuse_ticks = None` (engine-owned) and `game_ext` encodes [`ArpgEntityExt`](../../../schemas/templates/arpg/stats.yaml) (`game_schema_version = 5`) initialized with `character_id`, `monster_type_id = 0`, `hp = max_hp`, `barrier_hp = 0`, `resource = max_resource`, `level`, `faction_id`, `is_dead = false`, `base_move_speed`, `base_weight`, `base_hp_regen_per_tick`, `base_resource_regen_per_tick`, `base_attack_damage`, `cast_seq = 0`, compiled `offensive` / `defensive` / `secondary`, empty `active_effects`, empty `cooldowns`, `is_invulnerable = false`, `resurrect_window_ticks = None`, `active_cast = None`, `procs_this_tick = 0`, and `procs_last_tick = 0`.
 
 ### 2.3 Save Boundary, Death/Respawn & Crash Reconciliation
 
@@ -48,7 +48,7 @@ Meta Progression and Quest services subscribe to `hard_state.arbiter.{arbiter_id
 
 | `ArpgHardEvent` Variant | Progression Service Action | Quest & Achievement Action |
 | :--- | :--- | :--- |
-| `MonsterDied` | Awards contribution-weighted PvE XP to `participating_entities` | Advances `KillMonster` objectives & achievement counters |
+| `MonsterDied` | Awards contribution-weighted PvE XP to `participants` (`damage_dealt`, cap `64`) | Advances `KillMonster` objectives & achievement counters |
 | `PlayerDied` | Awards PvP kill XP to `killer` subject to `progression.pvp_diminishing` | Advances `KillPlayer` objectives & achievement counters |
 | `ZoneCaptured` | Awards flat objective XP to participating `faction` members | Advances `CaptureObjective` objectives & achievement counters |
 | `LootClaimed` | — | Advances `CollectItem` objectives |
