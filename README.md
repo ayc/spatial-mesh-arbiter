@@ -1,0 +1,80 @@
+# Spatial Mesh Arbiter
+
+A language-agnostic, lock-free, deterministic 60Hz distributed multiplayer networking and spatial simulation engine specification, executable conformance oracle, protocol composition verifier, and reference implementation workspace.
+
+Designed for massive-scale (4,000+ player) real-time environments, Spatial Mesh Arbiter solves the "Blackhole" density problem — extreme player concentration in a single area — using dynamic R-Tree spatial partitioning, deterministic kinematic dilation, and a strict single-authority actor model without distributed locks or rollback/time-travel buffers.
+
+---
+
+## Current Versions
+
+- **Wire Protocol Version:** `11` ([`spec/VERSION`](spec/VERSION))
+- **ARPG Template Schema Version:** `7` ([`spec/VERSION`](spec/VERSION))
+- **Frozen Wire Layout Digests:** [`spec/schemas/WIRE_LAYOUT_DIGESTS.json`](spec/schemas/WIRE_LAYOUT_DIGESTS.json)
+
+---
+
+## Authority Order
+
+When two sources disagree, the higher-ranked source wins (see [`AGENTS.md`](AGENTS.md)):
+
+1. **`spec/schemas/**/*.yaml`** (+ `ai_node.proto`, `sql/*.sql`) — Canonical binary data contracts (machine-validated by `tools/spec-check`).
+2. **`conformance/vectors/**`** — Canonical byte-exact golden outputs (generated and verified by `tools/spec-oracle`).
+3. **`spec/decisions/NNNN-*.md`** — Locked Architectural Decision Records (`ADR-0001`–`ADR-0007`).
+4. **`spec/engine/**`, `spec/protocols/**`, `spec/templates/**`, `spec/ops/**`** — Normative engine behavior, cross-process protocols, game templates, and operations.
+5. **`spec/gaps/**`** — Open unresolved questions (currently empty; legacy `docs/` reached 100% migration coverage in [`spec/MIGRATION_LEDGER.md`](spec/MIGRATION_LEDGER.md) and is preserved on the `docs` and `engine_docs` branches).
+
+---
+
+## Hard Engineering Invariants
+
+- **Deterministic Fixed-Point Math (`DET-01`):** No `f32`/`f64` anywhere in simulation logic, schemas, or wire frames. All spatial math uses saturating `q32_32` (`i64` raw bits) per [`ADR-0001`](spec/decisions/0001-deterministic-fixed-point-math.md).
+- **Pure 60Hz Tick (`NO-IO-01`):** The Spatial Arbiter `tick()` loop never blocks on I/O, acquires shared locks, reads wall clocks directly, or draws unrecorded entropy.
+- **Ordered Authority (`DET-02`):** Authoritative entity, projectile, zone, and mutation iteration strictly uses ascending key order.
+- **Bounded Memory & Fail-Closed (`MEM-01`):** Every ingress queue, replay cache, idempotency ring ledger, and off-loop Event Bus publisher channel enforces explicit hard capacity caps and fail-closed / explicit-reject semantics (zero silent drops).
+- **Game-Blind Engine (`BOUND-01`):** `spec/engine/**` and `spec/schemas/engine/**` never reference game-specific concepts. Games plug in strictly through the locked 14-callback `GamePlugin` seam ([`spec/engine/game-plugin/interface.md`](spec/engine/game-plugin/interface.md), [`ADR-0003`](spec/decisions/0003-engine-game-boundary.md)).
+
+---
+
+## Repository Map
+
+| Path | Purpose |
+| :--- | :--- |
+| [`spec/schemas/`](spec/schemas/) | Machine-checked YAML wire/data contracts (`META.md` defines grammar & binary layout), `ai_node.proto`, and PostgreSQL DDL |
+| [`spec/engine/`](spec/engine/) | Game-agnostic engine specs (`spatial-arbiter`, `mesh-controller`, `edge-node`, `ai-node`, `meta-platform`, `game-plugin`) |
+| [`spec/protocols/`](spec/protocols/) | Cross-process state machines (`entity-handoff`, `split`, `merge`, `arbiter-crash`, `edge-crash`, `spawn-and-logout`, `data-epoch-rollout`) |
+| [`spec/decisions/`](spec/decisions/) | Locked Architectural Decision Records (`ADR-0001`–`ADR-0007`) |
+| [`spec/templates/`](spec/templates/) | Reference game templates built on `GamePlugin` (`boids-benchmark`, `arpg`) |
+| [`spec/ops/`](spec/ops/) | Deployment, Blue/Green stack orchestration, and observability specs |
+| [`conformance/`](conformance/) | Language-agnostic byte-exact golden vectors (`vectors/`) and integration scenarios A–T (`scenarios/`) |
+| [`tools/`](tools/) | Spec linter (`spec-check/check.py`), reference math/wire oracle (`spec-oracle/oracle.py`), protocol composition simulator (`sim_composition.py`), and mutation proof suite (`test_mutants.py`) |
+| [`reference/`](reference/) | Reference implementation workspaces (`rust/`, `blood/`), each with a language `PROFILE.md` and task cards |
+| [`AGENTS.md`](AGENTS.md) | Canonical entrypoint and workflow rules for human and AI contributors |
+
+---
+
+## Verification & Tooling
+
+All specification and conformance checks run locally with Python 3 (zero external service dependencies):
+
+```bash
+# 1. Validate all YAML schemas, proto, SQL, wire budgets, prose symbols & cross-references
+PYTHONDONTWRITEBYTECODE=1 python3 tools/spec-check/check.py
+
+# 2. Verify all 16 golden conformance vector suites match the reference oracle byte-for-byte
+PYTHONDONTWRITEBYTECODE=1 python3 tools/spec-oracle/oracle.py verify
+
+# 3. Run the protocol composition simulator (30 historical bug proofs, 39 timing cases,
+#    1,000 interleaved traces & 1,000 strict conservation traces)
+PYTHONDONTWRITEBYTECODE=1 python3 tools/spec-oracle/sim_composition.py --mode all --traces 1000 --ticks 260
+
+# 4. Run the behavioral mutant & validator negative-injection proof suite
+PYTHONDONTWRITEBYTECODE=1 python3 tools/spec-oracle/test_mutants.py
+```
+
+---
+
+## Reference Implementations
+
+- **Rust:** [`reference/rust/`](reference/rust/) — see [`reference/rust/PROFILE.md`](reference/rust/PROFILE.md) and [`reference/rust/tasks/`](reference/rust/tasks/)
+- **Blood:** [`reference/blood/`](reference/blood/) — see [`reference/blood/PROFILE.md`](reference/blood/PROFILE.md) and [`reference/blood/tasks/`](reference/blood/tasks/)
