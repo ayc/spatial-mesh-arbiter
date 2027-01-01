@@ -1,6 +1,6 @@
 {
-  "schema_version": 5,
-  "game_schema_version": 5,
+  "schema_version": 6,
+  "game_schema_version": 6,
   "data_epoch": 1,
   "fixed_point_format": "q32_32_raw_i64_round_half_away_from_zero",
   "q32_32_scale": 4294967296,

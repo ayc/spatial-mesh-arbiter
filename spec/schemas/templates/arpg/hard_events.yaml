@@ -43,7 +43,7 @@ types:
         name: LootSpawned
         fields:
           - { name: drop_id, type: uuid }
-          - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID (0 for stackables / SQL NULL) matching PostgreSQL BIGINT CHECK (instance_id IS NULL OR instance_id >= 0)." }
+          - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID (0 for stackables / SQL NULL) matching PostgreSQL BIGINT CHECK (instance_id IS NULL OR instance_id > 0)." }
           - { name: base_item_id, type: u32, doc: "Unsigned 32-bit item catalog ID (matching ArpgMetaCommand::SpawnWorldLoot and ArpgWorldLootExt)." }
           - { name: quality_tier, type: u8 }
           - { name: location, type: Vec2F }
@@ -76,7 +76,7 @@ types:
         fields:
           - { name: drop_id, type: uuid }
           - { name: character_id, type: uuid }
-          - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID (0 for stackables / SQL NULL) matching PostgreSQL BIGINT CHECK (instance_id IS NULL OR instance_id >= 0)." }
+          - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID (0 for stackables / SQL NULL) matching PostgreSQL BIGINT CHECK (instance_id IS NULL OR instance_id > 0)." }
       - id: 7
         name: PendingTransactionResult
         fields:

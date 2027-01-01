@@ -2,7 +2,7 @@
   "schema_version": 1,
   "profile": "arpg",
   "generated_by": "tools/spec-oracle/oracle.py",
-  "game_schema_version": 5,
+  "game_schema_version": 6,
   "max_proc_depth": 1,
   "max_procs_per_entity_per_tick": 4,
   "evasion_formula_cases": [
@@ -610,10 +610,11 @@
         "attacker_id": 1,
         "cast_seq": 7
       },
-      "wire_hex": "0500010000000100000000000000e90300003333333301000000000000800100000000000000010000000000000001000000000000c00000000000000000020000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001000000000000000100000000000000010000000000000001000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000333333b300000000333333b3000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c4ffffff67010000000200000003e2ffffffb300000004e2ffffffb3000000010000000000000000000000000000000000000000000000000000000000000001000000030000000000000000000000000000000000000000",
+      "wire_hex": "060001000000010000000000000000000000e90300003333333301000000000000800100000000000000010000000000000001000000000000c00000000000000000020000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001000000000000000100000000000000010000000000000001000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000333333b300000000333333b3000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c4ffffff67010000000200000003e2ffffffb300000004e2ffffffb3000000010000000000000000000000000000000000000000000000000000000000000001000000030000000000000000000000000000000000000000",
       "expected": {
         "data_epoch": 1,
         "attacker_id": 1,
+        "attacker_arbiter_id": 0,
         "ability_id": 1001,
         "offensive_snapshot": {
           "global_damage_multiplier": 5153960755,
@@ -714,10 +715,11 @@
         "attacker_id": 1,
         "cast_seq": 2
       },
-      "wire_hex": "0500010000000100000000000000e9030000000000000100000000000000010000000000000001000000000000000100000000000000000000000000008001000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000100000000000000010000000000000001000000000000000100000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000640000000001000000000000000064000000010000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000000000000000000",
+      "wire_hex": "060001000000010000000000000000000000e9030000000000000100000000000000010000000000000001000000000000000100000000000000000000000000008001000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000100000000000000010000000000000001000000000000000100000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000640000000001000000000000000064000000010000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000000000000000000",
       "expected": {
         "data_epoch": 1,
         "attacker_id": 1,
+        "attacker_arbiter_id": 0,
         "ability_id": 1001,
         "offensive_snapshot": {
           "global_damage_multiplier": 4294967296,
@@ -772,6 +774,113 @@
         "armor_penetration_pct": 0,
         "armor_penetration_flat": 0,
         "is_critical_strike": false,
+        "status_effect_id": null,
+        "damage_origin": "DirectCast",
+        "proc_depth": 0,
+        "falloff_curve": "None",
+        "falloff_radius": 0,
+        "impact_distance": 0,
+        "conditionals": []
+      }
+    },
+    {
+      "name": "phase1_preroll_1b_damage_50pct_conv_3x_crit_saturates_i64",
+      "input": {
+        "base_damage": 4294967296000000000,
+        "damage_type": "Slashing",
+        "offensive": {
+          "global_damage_multiplier": 4294967296,
+          "physical_damage_multiplier": 4294967296,
+          "crit_chance": 3221225472,
+          "crit_multiplier": 12884901888
+        },
+        "conversion_table": [
+          0,
+          0,
+          0,
+          2147483648,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "tick_seed": 100,
+        "crit_roll_seed": 0,
+        "attacker_id": 1,
+        "attacker_arbiter_id": 9,
+        "cast_seq": 0
+      },
+      "wire_hex": "060001000000010000000000000009000000e90300000000000001000000000000000100000000000000010000000000000001000000000000c00000000000000000030000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001000000000000000100000000000000010000000000000001000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffff7f00020000000000000000002f68590300000000002f6859000000000000000000000000000000000000000000000000000000000000000001000000030000000000000000000000000000000000000000",
+      "expected": {
+        "data_epoch": 1,
+        "attacker_id": 1,
+        "attacker_arbiter_id": 9,
+        "ability_id": 1001,
+        "offensive_snapshot": {
+          "global_damage_multiplier": 4294967296,
+          "physical_damage_multiplier": 4294967296,
+          "spell_damage_multiplier": 4294967296,
+          "elemental_damage_multiplier": 4294967296,
+          "crit_chance": 3221225472,
+          "crit_multiplier": 12884901888,
+          "armor_penetration_pct": 0,
+          "armor_penetration_flat": 0,
+          "attack_speed": 4294967296,
+          "cooldown_reduction": 0,
+          "lifesteal_pct": 0,
+          "spell_vamp_pct": 0,
+          "status_effect_duration": 4294967296,
+          "aoe_radius_multiplier": 4294967296,
+          "projectile_speed_multiplier": 4294967296,
+          "proc_chance_multiplier": 4294967296,
+          "debuff_bonus_damage": 0,
+          "ambush_damage_multiplier": 4294967296,
+          "counter_attack_chance": 0,
+          "conversion_table": [
+            0,
+            0,
+            0,
+            2147483648,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "conditionals": []
+        },
+        "base_damage": 9223372036854775807,
+        "damage_type": "Slashing",
+        "damage_breakdown": [
+          {
+            "damage_type": "Slashing",
+            "amount": 6442450944000000000
+          },
+          {
+            "damage_type": "Fire",
+            "amount": 6442450944000000000
+          }
+        ],
+        "crit_roll_seed": 0,
+        "knockback_force": 0,
+        "armor_penetration_pct": 0,
+        "armor_penetration_flat": 0,
+        "is_critical_strike": true,
         "status_effect_id": null,
         "damage_origin": "DirectCast",
         "proc_depth": 0,
@@ -1111,6 +1220,128 @@
       }
     },
     {
+      "name": "mixed_breakdown_single_dr_after_sum",
+      "params": {
+        "base_damage": 8589934592,
+        "damage_type": "Slashing",
+        "damage_breakdown": [
+          {
+            "damage_type": "Slashing",
+            "amount": 4294967295
+          },
+          {
+            "damage_type": "Fire",
+            "amount": 4294967297
+          }
+        ],
+        "resistances": {
+          "Slashing": 0,
+          "Fire": 0
+        },
+        "damage_reduction_pct": 2147483648,
+        "victim_hp": 100
+      },
+      "expected": {
+        "incoming_q32": 4294967296,
+        "incoming_int": 1,
+        "absorbed": 0,
+        "hp_loss": 1,
+        "hp_after": 99,
+        "barrier_after": 0,
+        "leech_hp": 0,
+        "lifesteal_hp": 0,
+        "spell_vamp_hp": 0,
+        "healed": 0,
+        "knockback_applied": 0,
+        "immune": false,
+        "dodged": false,
+        "blocked": false,
+        "is_critical_strike": false,
+        "fired_procs": [],
+        "follow_up_procs": [],
+        "outgoing_relays": [],
+        "procs_fired": 0,
+        "reactive_proc_enqueued": false,
+        "procs_this_tick_after": 0,
+        "procs_last_tick_after": 1,
+        "victim_procs_this_tick_after": 0,
+        "victim_procs_last_tick_after": 1,
+        "attacker_procs_this_tick_after": 0,
+        "attacker_procs_last_tick_after": 1,
+        "status_applied": false,
+        "status_duration_ticks": 0,
+        "killed": false,
+        "is_dead_after": false,
+        "emitted_hard_events": []
+      }
+    },
+    {
+      "name": "mixed_type_add_damage_target_max_hp_pct",
+      "params": {
+        "base_damage": 429496729600,
+        "damage_type": "Slashing",
+        "damage_breakdown": [
+          {
+            "damage_type": "Slashing",
+            "amount": 429496729600
+          }
+        ],
+        "resistances": {
+          "Slashing": 214748364800,
+          "Fire": 85899345920
+        },
+        "conditionals": [
+          {
+            "variant": "AddDamageTargetMaxHpPct",
+            "pct_as_damage": 429496730,
+            "damage_type": 3
+          },
+          {
+            "variant": "AddDamageTargetMaxHpPct",
+            "pct_as_damage": 214748365,
+            "damage_type": 99
+          }
+        ],
+        "lifesteal_pct": 858993459,
+        "spell_vamp_pct": 858993459,
+        "victim_hp": 1000,
+        "victim_max_hp": 1000
+      },
+      "expected": {
+        "incoming_q32": 773094113820,
+        "incoming_int": 180,
+        "absorbed": 0,
+        "hp_loss": 180,
+        "hp_after": 820,
+        "barrier_after": 0,
+        "leech_hp": 24,
+        "lifesteal_hp": 9,
+        "spell_vamp_hp": 15,
+        "healed": 0,
+        "knockback_applied": 0,
+        "immune": false,
+        "dodged": false,
+        "blocked": false,
+        "is_critical_strike": false,
+        "fired_procs": [],
+        "follow_up_procs": [],
+        "outgoing_relays": [],
+        "procs_fired": 0,
+        "reactive_proc_enqueued": false,
+        "procs_this_tick_after": 0,
+        "procs_last_tick_after": 1,
+        "victim_procs_this_tick_after": 0,
+        "victim_procs_last_tick_after": 1,
+        "attacker_procs_this_tick_after": 0,
+        "attacker_procs_last_tick_after": 1,
+        "status_applied": false,
+        "status_duration_ticks": 0,
+        "killed": false,
+        "is_dead_after": false,
+        "emitted_hard_events": []
+      }
+    },
+    {
       "name": "remote_attacker_leech_and_reactive_proc_relay",
       "params": {
         "base_damage": 429496729600,
@@ -1123,6 +1354,7 @@
         "on_hit_ability_id": 1001,
         "attacker_is_remote": true,
         "source_arbiter_id": 7,
+        "attacker_arbiter_id": 9,
         "current_tick": 10,
         "procs_this_tick": 0,
         "procs_last_tick": 10,
@@ -1166,7 +1398,7 @@
         "outgoing_relays": [
           {
             "source_arbiter_id": 0,
-            "target_arbiter_id": 7,
+            "target_arbiter_id": 9,
             "relay_payload": {
               "variant": "LeechHeal",
               "payload": {
@@ -1178,7 +1410,7 @@
           },
           {
             "source_arbiter_id": 0,
-            "target_arbiter_id": 7,
+            "target_arbiter_id": 9,
             "relay_payload": {
               "variant": "ReactiveProcRequest",
               "payload": {
@@ -1289,71 +1521,88 @@
         "participants": [
           {
             "entity_id": 10,
-            "damage_dealt": 990
+            "damage_dealt": 990,
+            "healing_done": 0
           },
           {
             "entity_id": 11,
-            "damage_dealt": 989
+            "damage_dealt": 989,
+            "healing_done": 0
           },
           {
             "entity_id": 12,
-            "damage_dealt": 988
+            "damage_dealt": 988,
+            "healing_done": 0
           },
           {
             "entity_id": 13,
-            "damage_dealt": 987
+            "damage_dealt": 987,
+            "healing_done": 0
           },
           {
             "entity_id": 14,
-            "damage_dealt": 986
+            "damage_dealt": 986,
+            "healing_done": 0
           },
           {
             "entity_id": 15,
-            "damage_dealt": 985
+            "damage_dealt": 985,
+            "healing_done": 0
           },
           {
             "entity_id": 16,
-            "damage_dealt": 984
+            "damage_dealt": 984,
+            "healing_done": 0
           },
           {
             "entity_id": 17,
-            "damage_dealt": 983
+            "damage_dealt": 983,
+            "healing_done": 0
           },
           {
             "entity_id": 18,
-            "damage_dealt": 982
+            "damage_dealt": 982,
+            "healing_done": 0
           },
           {
             "entity_id": 19,
-            "damage_dealt": 981
+            "damage_dealt": 981,
+            "healing_done": 0
           },
           {
             "entity_id": 20,
-            "damage_dealt": 980
+            "damage_dealt": 980,
+            "healing_done": 0
           },
           {
             "entity_id": 21,
-            "damage_dealt": 979
+            "damage_dealt": 979,
+            "healing_done": 0
           },
           {
             "entity_id": 22,
-            "damage_dealt": 978
+            "damage_dealt": 978,
+            "healing_done": 0
           },
           {
             "entity_id": 23,
-            "damage_dealt": 977
+            "damage_dealt": 977,
+            "healing_done": 0
           },
           {
             "entity_id": 24,
-            "damage_dealt": 976
+            "damage_dealt": 976,
+            "healing_done": 0
           },
           {
             "entity_id": 25,
-            "damage_dealt": 975
+            "damage_dealt": 975,
+            "healing_done": 0
           },
           {
-            "entity_id": 26,
-            "damage_dealt": 974
+            "entity_id": 99,
+            "damage_dealt": 0,
+            "healing_done": 2000
           }
         ]
       },
@@ -1400,72 +1649,89 @@
             },
             "participants": [
               {
+                "entity_id": 99,
+                "damage_dealt": 0,
+                "healing_done": 2000
+              },
+              {
                 "entity_id": 10,
-                "damage_dealt": 990
+                "damage_dealt": 990,
+                "healing_done": 0
               },
               {
                 "entity_id": 11,
-                "damage_dealt": 989
+                "damage_dealt": 989,
+                "healing_done": 0
               },
               {
                 "entity_id": 12,
-                "damage_dealt": 988
+                "damage_dealt": 988,
+                "healing_done": 0
               },
               {
                 "entity_id": 13,
-                "damage_dealt": 987
+                "damage_dealt": 987,
+                "healing_done": 0
               },
               {
                 "entity_id": 14,
-                "damage_dealt": 986
+                "damage_dealt": 986,
+                "healing_done": 0
               },
               {
                 "entity_id": 15,
-                "damage_dealt": 985
+                "damage_dealt": 985,
+                "healing_done": 0
               },
               {
                 "entity_id": 16,
-                "damage_dealt": 984
+                "damage_dealt": 984,
+                "healing_done": 0
               },
               {
                 "entity_id": 17,
-                "damage_dealt": 983
+                "damage_dealt": 983,
+                "healing_done": 0
               },
               {
                 "entity_id": 18,
-                "damage_dealt": 982
+                "damage_dealt": 982,
+                "healing_done": 0
               },
               {
                 "entity_id": 19,
-                "damage_dealt": 981
+                "damage_dealt": 981,
+                "healing_done": 0
               },
               {
                 "entity_id": 20,
-                "damage_dealt": 980
+                "damage_dealt": 980,
+                "healing_done": 0
               },
               {
                 "entity_id": 21,
-                "damage_dealt": 979
+                "damage_dealt": 979,
+                "healing_done": 0
               },
               {
                 "entity_id": 22,
-                "damage_dealt": 978
+                "damage_dealt": 978,
+                "healing_done": 0
               },
               {
                 "entity_id": 23,
-                "damage_dealt": 977
+                "damage_dealt": 977,
+                "healing_done": 0
               },
               {
                 "entity_id": 24,
-                "damage_dealt": 976
+                "damage_dealt": 976,
+                "healing_done": 0
               },
               {
                 "entity_id": 25,
-                "damage_dealt": 975
-              },
-              {
-                "entity_id": 26,
-                "damage_dealt": 974
+                "damage_dealt": 975,
+                "healing_done": 0
               }
             ]
           }
@@ -2112,12 +2378,12 @@
   "remote_relay_behavioral_case": {
     "name": "remote_attacker_proc_budget_enforced_on_source_arbiter",
     "relay_payload_hex_by_variant": {
-      "CrossSeamHit": "05000005000000010000800a000000000000000000004032000000000000001400000000000000010000000000000000000000020000000a00000000000000e90300000000000001000000000000400100000000000000010000000000000001000000666666260000000000000080010000000000000000000000000000000000000000000000010000009a99991900000000cdcccc0c000000000000000000000000000000000100000000000000010000000000000001000000000000000100000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000cdcccc4c00000000000000800100000000000000960000000301000000030000000096000000b25787020000000000000000040000009a99991900000000000000000500000001016500000000000000000a000000000000800200000000000000000200000001000400",
-      "ClaimRequest": "05000133333333444445558666777777777710f4010000000000000a0000000000000077777777888849998aaabbbbbbbbbbbbb50400000000000000",
-      "ClaimResult": "05000233333333444445558666777777777710f4010000000000000a00000000000000010000",
-      "StatusSpread": "0500030a000000000000006800020a00000000000000b4000000ec040000000000000200000001000000000000",
-      "LeechHeal": "0500040a0000000000000014000000000000002a00000000000000",
-      "ReactiveProcRequest": "0500050a000000000000001400000000000000e90300000101000000000f00000000000000f8ffffff"
+      "CrossSeamHit": "06000005000000010000800a000000000000000000004032000000000000001400000000000000010000000000000000000000020000000a0000000000000009000000e90300000000000001000000000000400100000000000000010000000000000001000000666666260000000000000080010000000000000000000000000000000000000000000000010000009a99991900000000cdcccc0c000000000000000000000000000000000100000000000000010000000000000001000000000000000100000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000cdcccc4c00000000000000800100000000000000960000000301000000030000000096000000b25787020000000000000000040000009a99991900000000000000000500000001016500000000000000000a000000000000800200000000000000000200000001000400",
+      "ClaimRequest": "06000133333333444445558666777777777710f4010000000000000a0000000000000077777777888849998aaabbbbbbbbbbbbb50400000000000000",
+      "ClaimResult": "06000233333333444445558666777777777710f4010000000000000a00000000000000010000",
+      "StatusSpread": "0600030a000000000000006800020a00000000000000b4000000ec040000000000000200000001000000000000",
+      "LeechHeal": "0600040a0000000000000014000000000000002a00000000000000",
+      "ReactiveProcRequest": "0600050a000000000000001400000000000000e90300000101000000000f00000000000000f8ffffff"
     },
     "attacker_budget_accepts_3_of_4": {
       "accepted": true,
@@ -2560,6 +2826,7 @@
         "despawn_entity_ids": [
           500
         ],
+        "proposal_accepts": [],
         "proposal_rejections": [
           {
             "event_id": "44444444-1111-4000-8000-000000000002",
@@ -2602,6 +2869,7 @@
             "reject_reason_code": 259
           }
         ],
+        "late_proposal_accepts": [],
         "late_proposal_rejections": [],
         "late_local_rejections": [],
         "late_remote_relay_results": []
@@ -2652,6 +2920,7 @@
         "despawn_entity_ids": [
           600
         ],
+        "proposal_accepts": [],
         "proposal_rejections": [
           {
             "event_id": "44444444-1111-4000-8000-000000000012",
@@ -2676,6 +2945,7 @@
             "reject_reason_code": 0
           }
         ],
+        "late_proposal_accepts": [],
         "late_proposal_rejections": [],
         "late_local_rejections": [],
         "late_remote_relay_results": []
@@ -2726,6 +2996,7 @@
         "despawn_entity_ids": [
           600
         ],
+        "proposal_accepts": [],
         "proposal_rejections": [
           {
             "event_id": "44444444-1111-4000-8000-000000000012",
@@ -2750,6 +3021,7 @@
             "reject_reason_code": 0
           }
         ],
+        "late_proposal_accepts": [],
         "late_proposal_rejections": [
           {
             "event_id": "44444444-1111-4000-8000-000000000019",
@@ -2910,6 +3182,7 @@
         "despawn_entity_ids": [
           700
         ],
+        "proposal_accepts": [],
         "proposal_rejections": [
           {
             "event_id": "44444444-1111-4000-8000-000000002001",
@@ -3039,6 +3312,85 @@
             "reject_reason_code": 259
           }
         ],
+        "late_proposal_accepts": [],
+        "late_proposal_rejections": [],
+        "late_local_rejections": [],
+        "late_remote_relay_results": []
+      }
+    },
+    {
+      "name": "local_winner_emits_proposal_accepts_and_losers_emit_rejections",
+      "input": {
+        "current_tick": 32,
+        "target_entity_id": 800,
+        "local_claims": [
+          {
+            "claim_id": "44444444-0000-4000-8000-000000003001",
+            "proposal_event_id": "44444444-1111-4000-8000-000000003001",
+            "target_entity_id": 800,
+            "claimant_entity_id": 5,
+            "claim_tick": 30
+          },
+          {
+            "claim_id": "44444444-0000-4000-8000-000000003002",
+            "proposal_event_id": "44444444-1111-4000-8000-000000003002",
+            "target_entity_id": 800,
+            "claimant_entity_id": 20,
+            "claim_tick": 30
+          }
+        ],
+        "remote_claims": [
+          {
+            "claim_id": "44444444-0000-4000-8000-000000003003",
+            "target_entity_id": 800,
+            "claimant_entity_id": 10,
+            "claim_tick": 30
+          }
+        ]
+      },
+      "expected": {
+        "resolved": true,
+        "window_open_tick": 30,
+        "pending_claim_resolve_tick": 32,
+        "winner": {
+          "claim_id": "44444444-0000-4000-8000-000000003001",
+          "claimant_entity_id": 5,
+          "source": "local"
+        },
+        "despawn_entity_ids": [
+          800
+        ],
+        "proposal_accepts": [
+          {
+            "event_id": "44444444-1111-4000-8000-000000003001",
+            "target_entity": 5
+          }
+        ],
+        "proposal_rejections": [
+          {
+            "event_id": "44444444-1111-4000-8000-000000003002",
+            "target_entity": 20,
+            "reason_code": 259,
+            "detail": "claim_conflict"
+          }
+        ],
+        "local_rejections": [
+          {
+            "claim_id": "44444444-0000-4000-8000-000000003002",
+            "claimant_entity_id": 20,
+            "reject_reason_code": 259
+          }
+        ],
+        "remote_relay_results": [
+          {
+            "claim_id": "44444444-0000-4000-8000-000000003003",
+            "target_entity_id": 800,
+            "claimant_entity_id": 10,
+            "won": false,
+            "reject_reason_code": 259
+          }
+        ],
+        "late_proposal_accepts": [],
         "late_proposal_rejections": [],
         "late_local_rejections": [],
         "late_remote_relay_results": []
@@ -3080,9 +3432,9 @@
       "container_cap_bytes": 4096
     },
     "ArpgNpcExt": {
-      "raw_payload_max_bytes": 3672,
+      "raw_payload_max_bytes": 3796,
       "version_prefix_bytes": 2,
-      "total_versioned_max_bytes": 3674,
+      "total_versioned_max_bytes": 3798,
       "container_cap_bytes": 4096
     },
     "ArpgWorldLootExt": {

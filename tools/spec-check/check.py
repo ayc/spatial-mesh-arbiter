@@ -1075,8 +1075,17 @@ def validate_critical_enum_ids_and_arpg_constants(
                     f"ArpgRejectReason::{rname} = {rval!r} must lie strictly inside 0x0100..=0xFFFF (injective outcome_code contract)."
                 )
     if "CombatContext" in index.record_fields:
-        if "damage_breakdown" not in index.record_fields["CombatContext"]:
-            errors.append("ARPG schema error: CombatContext missing required field 'damage_breakdown'.")
+        for req_cc_field in ("damage_breakdown", "attacker_arbiter_id"):
+            if req_cc_field not in index.record_fields["CombatContext"]:
+                errors.append(f"ARPG schema error: CombatContext missing required field '{req_cc_field}'.")
+    if "ParticipantContribution" in index.record_fields:
+        if "healing_done" not in index.record_fields["ParticipantContribution"]:
+            errors.append("ARPG schema error: ParticipantContribution missing required field 'healing_done'.")
+    if "ArpgMetaCommand" in index.enum_variants and "UpdateBaseStats" in index.enum_variants["ArpgMetaCommand"]:
+        if "cast_seq" in index.enum_variants["ArpgMetaCommand"]["UpdateBaseStats"]:
+            errors.append(
+                "ARPG schema error: ArpgMetaCommand::UpdateBaseStats MUST NOT contain Arbiter-owned 'cast_seq'."
+            )
     if "ArpgRelayPayload" in index.enum_variants:
         required_relay_variants = {
             "CrossSeamHit",
@@ -1100,6 +1109,8 @@ def validate_critical_enum_ids_and_arpg_constants(
             errors.append(
                 f"Canonical constant drift: ArpgClaimConstants::CLAIM_WINDOW_TICKS = {cw!r}, expected 2."
             )
+    else:
+        errors.append("ARPG schema error: missing required const_group 'ArpgClaimConstants'.")
 
 
 def _check_canonical_constants_and_defaults(
@@ -2114,6 +2125,48 @@ def validate_arpg_sql_contracts(rel_str: str, text: str, errors: list[str]) -> N
         cdef = tables.get(tbl, {}).get("instance_id")
         if cdef and not re.search(r"instance_id\s*>\s*0", cdef, re.IGNORECASE):
             errors.append(f"{rel_str}: {tbl}.instance_id must enforce CHECK (instance_id IS NULL OR instance_id > 0) (got {cdef!r}).")
+
+    # Pass 5.8b ARPG SQL parity & fence contracts:
+    wallet_body = table_bodies.get("currency.wallets", "")
+    if not wallet_body or not re.search(
+        r"\bCONSTRAINT\s+positive_balance\s+CHECK\s*\(\s*balance\s*>=\s*0\s*\)",
+        wallet_body,
+        re.IGNORECASE,
+    ):
+        errors.append(
+            f"{rel_str}: currency.wallets must enforce CONSTRAINT positive_balance CHECK (balance >= 0)."
+        )
+
+    rec_item_def = tables.get("transactions.recovery_inbox", {}).get("item_id")
+    if not rec_item_def or not re.match(r"^BIGINT\b", rec_item_def, re.IGNORECASE):
+        errors.append(
+            f"{rel_str}: transactions.recovery_inbox.item_id must be BIGINT to hold full u32 range up to 4294967295 (got {rec_item_def!r})."
+        )
+
+    for tbl in (
+        "loot.drops",
+        "inventory.bags",
+        "transactions.pending",
+        "transactions.recovery_inbox",
+        "social.guild_bank_items",
+        "social.guild_bank_log",
+        "currency.auction_listings",
+    ):
+        qdef = tables.get(tbl, {}).get("quantity")
+        if not qdef or not re.match(r"^BIGINT\b", qdef, re.IGNORECASE) or "4294967295" not in qdef:
+            errors.append(
+                f"{rel_str}: {tbl}.quantity must be BIGINT supporting full u32 max 4294967295 (got {qdef!r})."
+            )
+
+    fences_body = table_bodies.get("meta.ownership_epoch_fences", "")
+    if not fences_body or not re.search(
+        r"\bPRIMARY\s+KEY\s*\(\s*stack_id\s*,\s*cell_id\s*,\s*fenced_epoch\s*\)",
+        fences_body,
+        re.IGNORECASE,
+    ):
+        errors.append(
+            f"{rel_str}: meta.ownership_epoch_fences must exist and declare PRIMARY KEY (stack_id, cell_id, fenced_epoch)."
+        )
 
 
 def validate_sample_abilities_text(

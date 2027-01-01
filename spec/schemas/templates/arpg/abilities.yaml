@@ -114,6 +114,7 @@ types:
     fields:
       - { name: data_epoch, type: u32 }
       - { name: attacker_id, type: EntityId }
+      - { name: attacker_arbiter_id, type: u32, doc: "Owning Arbiter ID of attacker_id captured at Phase 1 cast time so LeechHeal and ReactiveProcRequest route back to the attacker even after projectile handoffs." }
       - { name: ability_id, type: u32 }
       - { name: offensive_snapshot, type: OffensiveStats }
       - { name: base_damage, type: q32_32 }
@@ -197,7 +198,7 @@ types:
 
   ArpgLeechHealRelayPayload:
     kind: record
-    doc: "Cross-seam authoritative lifesteal/spell-vamp heal emitted by victim Arbiter back to attacker's source_arbiter_id inside ArpgRelayPayload::LeechHeal."
+    doc: "Cross-seam authoritative lifesteal/spell-vamp heal emitted by victim Arbiter to context.attacker_arbiter_id inside ArpgRelayPayload::LeechHeal (with bounded max_forwards = 2 redirect forwarding if attacker handed off)."
     fields:
       - { name: attacker_id, type: EntityId }
       - { name: source_victim_id, type: EntityId }
@@ -205,7 +206,7 @@ types:
 
   ArpgReactiveProcRelayPayload:
     kind: record
-    doc: "Cross-seam attacker OnHit proc request emitted by victim Arbiter back to source_arbiter_id so the attacker's owning Arbiter enforces its own procs_this_tick < 4 budget."
+    doc: "Cross-seam attacker OnHit proc request emitted by victim Arbiter to context.attacker_arbiter_id (with bounded max_forwards = 2 redirect forwarding if attacker handed off) so the attacker's owning Arbiter enforces its own procs_this_tick < 4 budget."
     fields:
       - { name: attacker_id, type: EntityId }
       - { name: victim_id, type: EntityId }
@@ -217,7 +218,7 @@ types:
   ArpgRelayPayload:
     kind: enum
     tag_type: u8
-    doc: "Single canonical discriminated wrapper for ALL ARPG OpaqueRelay.payload messages (game_schema_version = 5; <= 4096 B incl. 2B version prefix)."
+    doc: "Single canonical discriminated wrapper for ALL ARPG OpaqueRelay.payload messages (game_schema_version = 6; <= 4096 B incl. 2B version prefix)."
     variants:
       - id: 0
         name: CrossSeamHit

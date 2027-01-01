@@ -8,6 +8,7 @@
 
 CREATE SCHEMA IF NOT EXISTS identity;
 CREATE SCHEMA IF NOT EXISTS lifecycle;
+CREATE SCHEMA IF NOT EXISTS meta;
 CREATE SCHEMA IF NOT EXISTS inventory;
 CREATE SCHEMA IF NOT EXISTS loot;
 CREATE SCHEMA IF NOT EXISTS currency;
@@ -102,7 +103,7 @@ CREATE TABLE inventory.bags (
     slot            INTEGER NOT NULL,
     base_item_id    BIGINT NOT NULL CHECK (base_item_id >= 0 AND base_item_id <= 4294967295),
     instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id > 0) REFERENCES inventory.item_instances,
-    quantity        INTEGER NOT NULL DEFAULT 1,
+    quantity        BIGINT NOT NULL DEFAULT 1 CHECK (quantity >= 0 AND quantity <= 4294967295),
     PRIMARY KEY (character_id, slot),
     CONSTRAINT valid_quantity CHECK (
         (instance_id IS NULL AND quantity >= 1) OR
@@ -153,7 +154,7 @@ CREATE TABLE loot.drops (
     instance_id                BIGINT CHECK (instance_id IS NULL OR instance_id > 0),    -- NULL for stackables (wire 0); references inventory.item_instances for equipment
     base_item_id               BIGINT NOT NULL CHECK (base_item_id >= 0 AND base_item_id <= 4294967295),  -- u32 wire parity
     quality_tier               INTEGER NOT NULL,
-    quantity                   INTEGER NOT NULL DEFAULT 1,
+    quantity                   BIGINT NOT NULL DEFAULT 1 CHECK (quantity >= 0 AND quantity <= 4294967295),
     location_x                 BIGINT NOT NULL,    -- Vec2F.x as Q32.32 raw i64 bits
     location_y                 BIGINT NOT NULL,    -- Vec2F.y as Q32.32 raw i64 bits
     cell_id                    BIGINT NOT NULL CHECK (cell_id >= 0 AND cell_id <= 4294967295), -- Updated with arbiter_id on SplitPromoted/MergePromoted/OwnershipEpochFence
@@ -215,7 +216,7 @@ CREATE TABLE currency.auction_listings (
     seller_id       UUID NOT NULL,
     item_id         BIGINT NOT NULL CHECK (item_id >= 0 AND item_id <= 4294967295),
     instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id > 0), -- Preserves rolled item affixes for listed equipment (wire 0 = NULL)
-    quantity        INTEGER NOT NULL,
+    quantity        BIGINT NOT NULL DEFAULT 1 CHECK (quantity >= 0 AND quantity <= 4294967295),
     buyout_price    BIGINT NOT NULL,
     currency_id     TEXT NOT NULL DEFAULT 'gold',
     listed_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -233,7 +234,7 @@ CREATE TABLE transactions.pending (
     tx_type         TEXT NOT NULL,          -- e.g., 'ConsumeItem'
     item_id         BIGINT CHECK (item_id IS NULL OR (item_id >= 0 AND item_id <= 4294967295)),
     instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id > 0), -- Preserves rolled item affixes on refunds (wire 0 = NULL)
-    quantity        INTEGER NOT NULL DEFAULT 1,
+    quantity        BIGINT NOT NULL DEFAULT 1 CHECK (quantity >= 0 AND quantity <= 4294967295),
     arbiter_id      INTEGER NOT NULL,
     expires_at_tick BIGINT NOT NULL CHECK (expires_at_tick >= 0),
     status          TEXT NOT NULL DEFAULT 'PENDING', -- PENDING|CONFIRMED|REFUNDED (terminal transitions only)
@@ -246,7 +247,7 @@ CREATE TABLE transactions.recovery_inbox (
     character_id    UUID NOT NULL,
     item_id         BIGINT NOT NULL CHECK (item_id >= 0 AND item_id <= 4294967295),
     instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id > 0), -- Preserves rolled item affixes on full-bag claims (wire 0 = NULL)
-    quantity        INTEGER NOT NULL DEFAULT 1,
+    quantity        BIGINT NOT NULL DEFAULT 1 CHECK (quantity >= 0 AND quantity <= 4294967295),
     reason          TEXT NOT NULL,          -- Maps to InboxReason enum
     source_tx_id    UUID,                   -- Links back to pending transaction
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -494,7 +495,7 @@ CREATE TABLE social.guild_bank_items (
     tab_index       INTEGER NOT NULL CHECK (tab_index >= 0 AND tab_index <= 65535),
     slot_index      INTEGER NOT NULL CHECK (slot_index >= 0 AND slot_index <= 65535),
     base_item_id    BIGINT NOT NULL CHECK (base_item_id >= 0 AND base_item_id <= 4294967295),
-    quantity        INT NOT NULL DEFAULT 1,
+    quantity        BIGINT NOT NULL DEFAULT 1 CHECK (quantity >= 0 AND quantity <= 4294967295),
     instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id > 0),
     PRIMARY KEY (guild_id, tab_index, slot_index),
     FOREIGN KEY (guild_id, tab_index) REFERENCES social.guild_bank_tabs (guild_id, tab_index)
@@ -506,7 +507,7 @@ CREATE TABLE social.guild_bank_log (
     character_id    UUID NOT NULL,
     action          TEXT NOT NULL,          -- 'deposit', 'withdraw'
     base_item_id    BIGINT NOT NULL CHECK (base_item_id >= 0 AND base_item_id <= 4294967295),
-    quantity        INT NOT NULL,
+    quantity        BIGINT NOT NULL DEFAULT 1 CHECK (quantity >= 0 AND quantity <= 4294967295),
     instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id > 0),
     tab_index       INTEGER NOT NULL CHECK (tab_index >= 0 AND tab_index <= 65535),
     slot_index      INTEGER NOT NULL CHECK (slot_index >= 0 AND slot_index <= 65535),
@@ -559,3 +560,18 @@ CREATE TABLE social.instance_transfers (
     updated_at               TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX idx_instance_transfers_char ON social.instance_transfers (character_id, status);
+
+-- ============================================================================
+-- META OWNERSHIP EPOCH FENCES (Pass 5.8a/b durable Event Bus cutoffs)
+-- ============================================================================
+
+CREATE TABLE meta.ownership_epoch_fences (
+    stack_id       BIGINT NOT NULL CHECK (stack_id >= 0 AND stack_id <= 4294967295),
+    cell_id        BIGINT NOT NULL CHECK (cell_id >= 0 AND cell_id <= 4294967295),
+    fenced_epoch   BIGINT NOT NULL CHECK (fenced_epoch >= 0),
+    new_epoch      BIGINT NOT NULL CHECK (new_epoch >= 0),
+    new_arbiter_id BIGINT NOT NULL CHECK (new_arbiter_id >= 0 AND new_arbiter_id <= 4294967295),
+    max_valid_tick BIGINT NOT NULL CHECK (max_valid_tick >= 0),
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (stack_id, cell_id, fenced_epoch)
+);
