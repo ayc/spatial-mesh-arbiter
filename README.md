@@ -78,5 +78,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/spec-oracle/test_mutants.py
 
 ## Reference Implementations
 
+> **Baseline status:** `spec/`, `conformance/vectors/`, and `tools/` are verified at **wire protocol v12 (`0.1.0-alpha.12`)**. Both `reference/rust/` and `reference/blood/` are Phase 3/4 **v1** reference slices (`WIRE_PROTOCOL_VERSION = 1`) queued for a dedicated v1→v12 catch-up PR.
+
 - **Rust:** [`reference/rust/`](reference/rust/) — see [`reference/rust/PROFILE.md`](reference/rust/PROFILE.md) and [`reference/rust/tasks/`](reference/rust/tasks/)
 - **Blood:** [`reference/blood/`](reference/blood/) — see [`reference/blood/PROFILE.md`](reference/blood/PROFILE.md) and [`reference/blood/tasks/`](reference/blood/tasks/)
