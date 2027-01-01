@@ -430,11 +430,20 @@ def test_ledger_future_skew_and_merge_mutants() -> None:
         rejected_low_code = True
     assert rejected_low_code, "encode_game_reject_outcome must reject raw code < 0x0100"
 
-    # Pass 5.8a: EventDedupeEntry issued_tick 40B wire roundtrip + max(recorded, issued) TTL
+    # Pass 5.8a / 5.9a: EventDedupeEntry issued_tick + outcome_code 42B wire roundtrip + max(recorded, issued) TTL
     eit = data["event_dedupe_entry_issued_tick_ttl_proof"]
-    assert eit["wire_bytes"] == 40
+    assert eit["wire_bytes"] == 42
     assert eit["replay_at_3700_expected"] == "Duplicate"
     assert eit["replay_at_3715_expected"] == "Expired"
+
+    # Pass 5.9a: merge-overflow -> entity handoff -> global ring latch preserved on receiver
+    mol = data["merge_overflow_handoff_preserves_ring_latch"]
+    assert mol["merge_report_on_a"]["queue_full"] == 1
+    assert mol["projected_entity_latch_601"] == 3700
+    assert mol["arbiter_b_import_601"]["global_ring_latched"] is False
+    assert mol["arbiter_b_601_new_cmd"] == "QueueFull"
+    assert mol["arbiter_b_unrelated_999_new_cmd"] == "Inserted"
+    assert mol["arbiter_c_snapshot_import"]["entity_event_dedupe_latches"] == {"601": 3700}
 
     # Pass 5.8a: 65-command entity handoff latches ONLY that entity; unrelated entities succeed & transfer cleanly to C
     pli = data["event_dedupe_per_entity_latch_isolation"]
@@ -445,13 +454,6 @@ def test_ledger_future_skew_and_merge_mutants() -> None:
     assert pli["arbiter_b_502_new_cmd"] == "Inserted"
     assert pli["entity_502_latch_expiry_b_to_c"] is None
     assert pli["arbiter_c_502_new_cmd"] == "Inserted"
-
-    # Pass 5.8a: Deferred terminal outcome lifecycle (0 premature acks, 1 ack winner, 1 reject loser, cached T+10 replay)
-    dto = data["deferred_terminal_outcome_lifecycle"]
-    assert dto["premature_acks_before_resolve"] == 0
-    assert dto["winner_acks"] == 1 and dto["loser_rejects"] == 1
-    assert dto["retry_winner_result"] == "CoalescedPending"
-    assert dto["retry_loser_result"] == "ReplayedReject:0x0103"
 
     # Pass 5.8a: Unified SMA-ZONE-HIT-V1 golden vector parity
     zvec = data["zone_hit_id_unified_vectors"]
@@ -706,9 +708,9 @@ def test_wire_codec_and_frame_integrity() -> None:
     except oracle.WireDecodeError as exc:
         assert exc.code == "MalformedFrame", exc.code
 
-    # Verify arpg_frames.json covers game_schema_version=5, 5/5 ArpgMetaCommand, 10/10 ArpgHardEvent, 6/6 ArpgRelayPayload, new seam records & v4 rejection
+    # Verify arpg_frames.json covers game_schema_version=7, 5/5 ArpgMetaCommand, 10/10 ArpgHardEvent, 6/6 ArpgRelayPayload, seam records & v6 rejection
     af = json.loads((VECTORS_DIR / "wire_frames" / "arpg_frames.json").read_text(encoding="utf-8"))
-    assert af["game_schema_version"] == 6
+    assert af["game_schema_version"] == 7
     arpg_types = {r["type"] for r in af["valid_records"]}
     assert {
         "ArpgEntityExt",
@@ -720,7 +722,6 @@ def test_wire_codec_and_frame_integrity() -> None:
         "CombatContext",
         "ArpgCrossSeamHitPayload",
         "ArpgWorldLootExt",
-        "PendingClaimEntry",
         "ArpgArbiterMetaRequest",
         "ArpgClaimRelayPayload",
         "ArpgClaimResultRelayPayload",
@@ -728,10 +729,12 @@ def test_wire_codec_and_frame_integrity() -> None:
         "ArpgLeechHealRelayPayload",
         "ArpgReactiveProcRelayPayload",
         "ArpgRelayPayload",
+        "ArpgDotPulsePayload",
         "LootDistributionMode",
         "ThreatEntry",
         "NpcThreatState",
     } <= arpg_types
+    assert "PendingClaimEntry" not in arpg_types
     arpg_ext = next(r for r in af["valid_records"] if r["type"] == "ArpgEntityExt")
     assert "logout_fuse_ticks" not in arpg_ext["value"]
     assert "npc_threat" not in arpg_ext["value"]
@@ -753,11 +756,20 @@ def test_wire_codec_and_frame_integrity() -> None:
     assert "data_epoch" in arpg_ext["value"]["active_cast"]
     npc_ext = next(r for r in af["valid_records"] if r["type"] == "ArpgNpcExt")["value"]
     assert len(npc_ext["participants"]) == 17 and "npc_threat" in npc_ext
-    # Verify 17-participant SpawnWorldLoot + ArpgWorldLootExt and MonsterDied(u32=65536 + location + participants)
+    expected_part_order = sorted(
+        npc_ext["participants"],
+        key=lambda p: (-(p["damage_dealt"] + p["healing_done"]), p["entity_id"]),
+    )
+    assert npc_ext["participants"] == expected_part_order and npc_ext["participants"][0]["entity_id"] == 11
+    # Verify 17-participant SpawnWorldLoot + ArpgWorldLootExt (no pending claim buffers) and MonsterDied(u32=65536 + sorted participants)
     wle = next(r for r in af["valid_records"] if r["type"] == "ArpgWorldLootExt")["value"]
-    assert len(wle["eligible_entity_ids"]) == 17 and wle["pending_claim_resolve_tick"] == 1207 and len(wle["pending_claims"]) == 1
-    assert "proposal_event_id" in wle["pending_claims"][0]
+    assert len(wle["eligible_entity_ids"]) == 17
+    assert "pending_claim_resolve_tick" not in wle and "pending_claims" not in wle
     assert {"loot_distribution_mode", "assigned_character_id", "assignment_expires_at_tick"} <= set(wle.keys())
+    ie_val = next(r for r in af["valid_records"] if r["type"] == "ArpgInteractableExt")["value"]
+    assert "pending_claim_resolve_tick" not in ie_val and "pending_claims" not in ie_val
+    dot_val = next(r for r in af["valid_records"] if r["type"] == "ArpgDotPulsePayload")["value"]
+    assert dot_val["caster_arbiter_id"] == 9
     swl = next(r for r in af["valid_records"] if r["type"] == "ArpgMetaCommand" and r["value"]["variant"] == "SpawnWorldLoot")["value"]
     assert swl["entity_id"] != 0 and len(swl["eligible_entity_ids"]) == 17
     ubs = next(r for r in af["valid_records"] if r["type"] == "ArpgMetaCommand" and r["value"]["variant"] == "UpdateBaseStats")["value"]
@@ -771,6 +783,7 @@ def test_wire_codec_and_frame_integrity() -> None:
     assert "expires_at_tick" in apc and "character_id" in apc
     md_evt = next(r for r in af["valid_records"] if r["type"] == "ArpgHardEvent" and r["value"]["variant"] == "MonsterDied")["value"]
     assert md_evt["monster_type_id"] == 65536 and "location" in md_evt and len(md_evt["participants"]) == 17
+    assert md_evt["participants"] == expected_part_order and md_evt["participants"][0]["entity_id"] == 11
     bs_evt = next(r for r in af["valid_records"] if r["type"] == "ArpgHardEvent" and r["value"]["variant"] == "BossSpawned")["value"]
     assert bs_evt["boss_type_id"] == 70001
     for aenum in ("ArpgMetaCommand", "ArpgHardEvent", "ArpgArbiterMetaRequest", "ArpgRelayPayload", "LootDistributionMode", "FalloffCurve"):
@@ -783,10 +796,10 @@ def test_wire_codec_and_frame_integrity() -> None:
         assert covered == expected, f"missing {aenum} vectors: {expected - covered}"
 
     vp = af["versioned_payloads"]
-    for ok_key in ("versioned_entity_ext_v6", "versioned_meta_command_v6", "versioned_relay_payload_v6"):
+    for ok_key in ("versioned_entity_ext_v7", "versioned_meta_command_v7", "versioned_relay_payload_v7"):
         item = vp[ok_key]
         assert oracle.decode_arpg_versioned(codec, item["type"], bytes.fromhex(item["hex"])) == item["expected_value"]
-    for bad_key in ("versioned_entity_ext_v5_rejected", "versioned_meta_command_v5_rejected", "versioned_relay_payload_v5_rejected"):
+    for bad_key in ("versioned_entity_ext_v6_rejected", "versioned_meta_command_v6_rejected", "versioned_relay_payload_v6_rejected"):
         item = vp[bad_key]
         try:
             oracle.decode_arpg_versioned(codec, item["type"], bytes.fromhex(item["hex"]))
@@ -820,6 +833,8 @@ def test_handoff_and_split_merge_mutants() -> None:
     assert by_name["commit_link_severed_controller_probe_committed"]["expected"]["final_owner"] == "Receiver"
     assert by_name["commit_link_severed_controller_probe_not_committed"]["expected"]["peer_status"] == "NotCommitted"
     assert by_name["commit_link_severed_controller_probe_not_committed"]["expected"]["final_owner"] == "Sender"
+    assert by_name["commit_probe_after_cache_ttl_returns_unknown"]["expected"]["peer_status"] == "Unknown"
+    assert by_name["commit_probe_after_cache_ttl_returns_unknown"]["expected"]["final_owner"] == "Discarded"
     for c in ph["cases"]:
         actual = oracle.simulate_handoff_lease(
             c["source_tick"],
@@ -840,7 +855,7 @@ def test_handoff_and_split_merge_mutants() -> None:
         bad_race = oracle.simulate_handoff_probe_commit_race(**dict(rc["input"], atomic_abort_tombstone=False))
         assert bad_race["dual_ownership"] is True, rc["name"]
 
-    # Pass 5.8a: Handoff + Merge / Warm-Pool Recycling composition assertions
+    # Pass 5.8a / 5.9a: Handoff + Merge ABA-free successor composition assertions
     for sc in ph["handoff_merge_successor_cases"]:
         sc_in = dict(
             sc["input"],
@@ -853,6 +868,11 @@ def test_handoff_and_split_merge_mutants() -> None:
     tp = ph["merge_source_frozen_third_party_case"]
     assert oracle.simulate_merge_source_frozen_rejects_third_party(**tp["input"]) == tp["expected"]
     assert tp["expected"]["commit_ack_accepted"] is False and tp["expected"]["lost_entity"] is False
+    assert tp["expected"]["dual_ownership"] is False
+    bad_tp = oracle.simulate_merge_source_frozen_rejects_third_party(
+        **tp["input"], prior_committed_to_retiring=True, check_cache_first_after_freeze=False
+    )
+    assert bad_tp["dual_ownership"] is True, "dynamic dual_ownership must catch missing cache-first check after freeze"
     for cf in ph["completed_handoffs_cache_full_cases"]:
         assert oracle.simulate_completed_handoffs_cache_full(**cf["input"]) == cf["expected"], cf["name"]
 
@@ -1008,12 +1028,17 @@ def test_handoff_and_split_merge_mutants() -> None:
     mcf = psm["merge_pre_commit_cache_full_aborts"]
     assert oracle.SplitMergeSimulator.run_merge(**mcf["input"]) == mcf["expected"]
     assert mcf["expected"]["raft_outcome"] == "Aborted" and mcf["expected"]["pre_commit_abort_reason"] == "CacheFull"
-    dr = psm["arbiter_delayed_readmit_grant_rejected"]
-    assert oracle.SplitMergeSimulator.run_heartbeat_lease_fence(**dr["input"]) == dr["expected"]
-    assert dr["expected"]["readmit_grant_accepted"] is False and dr["expected"]["dual_active_ticks"] == 0
-    fr = psm["arbiter_fresh_readmit_grant_accepted"]
-    assert oracle.SplitMergeSimulator.run_heartbeat_lease_fence(**fr["input"]) == fr["expected"]
-    assert fr["expected"]["readmit_grant_accepted"] is True and fr["expected"]["dual_active_ticks"] == 0
+    fsr = psm["arbiter_fail_stop_reregister_new_id"]
+    assert oracle.SplitMergeSimulator.run_heartbeat_lease_fence(**fsr["input"]) == fsr["expected"]
+    assert fsr["expected"]["fail_stop_wiped"] is True and fsr["expected"]["sockets_closed"] is True
+    assert fsr["expected"]["producer_revoked"] is True and fsr["expected"]["reregistered_arbiter_id"] == 42
+    assert fsr["expected"]["dual_active_ticks"] == 0
+    fsp_stale = psm["finalize_split_stale_heartbeat_aborts_pre_commit"]
+    assert oracle.SplitMergeSimulator.simulate_finalize_split_freshness_gate(**fsp_stale["input"]) == fsp_stale["expected"]
+    assert fsp_stale["expected"]["raft_outcome"] == "AbortedPreCommit" and fsp_stale["expected"]["stranded_split"] is False
+    fsp_ok = psm["finalize_split_fresh_heartbeat_commits"]
+    assert oracle.SplitMergeSimulator.simulate_finalize_split_freshness_gate(**fsp_ok["input"]) == fsp_ok["expected"]
+    assert fsp_ok["expected"]["raft_outcome"] == "Committed" and fsp_ok["expected"]["deadline_reset"] is True
     ex10 = psm["arbiter_exact_10000ms_ack_fences_first"]
     assert oracle.SplitMergeSimulator.run_heartbeat_lease_fence(**ex10["input"]) == ex10["expected"]
     assert ex10["expected"]["arbiter_self_fenced_at_ms"] == 10000 and ex10["expected"]["final_lease_fenced"] is True
@@ -1050,8 +1075,8 @@ def test_rudp_window_mutants() -> None:
 def test_arpg_combat_math_mutants() -> None:
     codec = oracle.SchemaCodec()
     acm = json.loads((VECTORS_DIR / "arpg_combat_math.json").read_text(encoding="utf-8"))
-    assert acm["game_schema_version"] == 6
-    assert acm["claim_window_ticks"] == 2
+    assert acm["game_schema_version"] == 7
+    assert "claim_window_ticks" not in acm
 
     # Evasion rating -> probability conversion (catches legacy direct-clamp 60%-at-1-agility bug!)
     ev_by_ag = {c["agility"]: c for c in acm["evasion_formula_cases"]}
@@ -1261,11 +1286,29 @@ def test_arpg_combat_math_mutants() -> None:
     no_fo_params = dict(by_hit["active_crit_conditionals_falloff_amp_armor_pen_threshold_status"]["params"], falloff_curve="None")
     assert oracle.resolve_arpg_hit_pipeline(**no_fo_params)["hp_loss"] != full13["hp_loss"]
 
-    # Remote relay wire round-trip & source-arbiter budget check
+    # Remote relay wire round-trip, single-hop best-effort delivery, distinct UUIDv5 domains, DoT caster_arbiter_id & budget checks
     rr = acm["remote_relay_behavioral_case"]
     for vname, hx in rr["relay_payload_hex_by_variant"].items():
         dec = oracle.decode_arpg_versioned(codec, "ArpgRelayPayload", bytes.fromhex(hx))
         assert dec["variant"] == vname
+    assert rr["local_first_no_relay"]["route"] == "Local"
+    assert rr["local_first_no_relay"]["emitted_relay_event_id"] is None
+    assert rr["local_first_no_relay"]["stale_remote_effect_drop_total"] == 0
+    leech_hop = rr["single_hop_leech_neighbor"]
+    proc_hop = rr["single_hop_proc_neighbor"]
+    assert leech_hop["route"] == "SingleHopNeighbor" and leech_hop["domain_tag"] == "SMA-LEECH-V1"
+    assert proc_hop["route"] == "SingleHopNeighbor" and proc_hop["domain_tag"] == "SMA-PROC-V1"
+    assert leech_hop["emitted_relay_event_id"] != proc_hop["emitted_relay_event_id"]
+    assert leech_hop["receiver_action"] == "Applied" and proc_hop["receiver_action"] == "Applied"
+    dot_rr = rr["dot_pulse_remote_leech_uses_caster_arbiter_id"]
+    dot_dec = oracle.decode_arpg_versioned(codec, "ArpgDotPulsePayload", bytes.fromhex(dot_rr["dot_pulse_hex"]))
+    assert dot_dec["caster_arbiter_id"] == 9 and dot_rr["outcome"]["target_arbiter_id"] == 9
+    assert dot_rr["outcome"]["domain_tag"] == "SMA-LEECH-V1" and dot_rr["outcome"]["receiver_action"] == "Applied"
+    assert rr["stale_owner_dropped_no_forward"]["receiver_action"] == "DroppedStaleOwner"
+    assert rr["stale_owner_dropped_no_forward"]["stale_remote_effect_drop_total"] == 1
+    assert rr["non_neighbor_dropped_no_relay"]["route"] == "DroppedNotNeighbor"
+    assert rr["non_neighbor_dropped_no_relay"]["emitted_relay_event_id"] is None
+    assert rr["non_neighbor_dropped_no_relay"]["stale_remote_effect_drop_total"] == 1
     assert rr["attacker_budget_accepts_3_of_4"]["accepted"] is True
     assert rr["attacker_budget_rejects_4_of_4"]["accepted"] is False
     assert rr["attacker_budget_resets_next_tick"]["accepted"] is True
@@ -1285,47 +1328,37 @@ def test_arpg_combat_math_mutants() -> None:
     assert wz_split["local_clipped_only"] is True and wz_split["merge_single_owner_zone_pulse"] is True
     assert wz_split["pulsed_on_parent"] == [100] and wz_split["pulsed_on_child"] == [200]
 
-    # Cross-seam claim arbitration: bounded window, proposal_rejections (0x0103), strict causality, Step 4 before Step 5!
-    cc = acm["claim_arbitration_cases"][0]
-    assert oracle.resolve_claim_contention(**cc["input"]) == cc["expected"]
-    assert cc["expected"]["winner"]["claimant_entity_id"] == 10
-    assert cc["expected"]["winner"]["source"] == "remote"
-    assert cc["expected"]["despawn_entity_ids"] == [500]
-    assert [r["claimant_entity_id"] for r in cc["expected"]["local_rejections"]] == [20, 30]
-    assert [p["reason_code"] for p in cc["expected"]["proposal_rejections"]] == [259, 259]
-    assert [r["won"] for r in cc["expected"]["remote_relay_results"]] == [True, False]
-    assert cc["input"]["local_claims"][0]["claimant_entity_id"] != cc["expected"]["winner"]["claimant_entity_id"]
+    # Immediate single-tick claim arbitration ("first processed wins": Step 4 remote before Step 5 local!)
+    assert "claim_window_ticks" not in acm
+    c_s4 = acm["claim_arbitration_cases"][0]
+    assert oracle.simulate_immediate_claim_arbitration(**c_s4["input"]) == c_s4["expected"]
+    assert c_s4["expected"]["winner"]["source"] == "remote"
+    assert c_s4["expected"]["winner"]["source_arbiter_id"] == 2
+    assert c_s4["expected"]["winner"]["claimant_entity_id"] == 20
+    assert c_s4["expected"]["despawn_entity_ids"] == [500]
+    assert c_s4["expected"]["inventory_sync_authoritative"] is True
+    assert [r["won"] for r in c_s4["expected"]["remote_relay_results"]] == [True, False, False]
+    assert [r["reject_reason_code"] for r in c_s4["expected"]["remote_relay_results"]] == [0, 259, 259]
+    assert [r["reason_code"] for r in c_s4["expected"]["local_rejections"]] == [259, 259]
 
-    cw = acm["claim_arbitration_cases"][1]
-    assert oracle.resolve_claim_contention(**cw["input"]) == cw["expected"]
-    assert cw["expected"]["window_open_tick"] == 10 and cw["expected"]["pending_claim_resolve_tick"] == 12
-    assert cw["expected"]["winner"]["claimant_entity_id"] == 10 and cw["expected"]["winner"]["source"] == "remote"
-    assert cw["expected"]["despawn_entity_ids"] == [600]
-    assert [r["claimant_entity_id"] for r in cw["expected"]["local_rejections"]] == [20]
-    # Strict causality: tick-13 late claim MUST NOT appear in tick-12 evaluation!
-    assert cw["expected"]["late_local_rejections"] == []
-    assert cw["expected"]["late_proposal_rejections"] == []
+    c_loc = acm["claim_arbitration_cases"][1]
+    assert oracle.simulate_immediate_claim_arbitration(**c_loc["input"]) == c_loc["expected"]
+    assert c_loc["expected"]["winner"]["source"] == "local"
+    assert c_loc["expected"]["winner"]["client_seq"] == 8
+    assert [a["outcome_code"] for a in c_loc["expected"]["local_acks"]] == [0]
+    assert [r["reason_code"] for r in c_loc["expected"]["local_rejections"]] == [259, 259]
 
-    cw13 = acm["claim_arbitration_cases"][2]
-    assert oracle.resolve_claim_contention(**cw13["input"]) == cw13["expected"]
-    assert [r["claimant_entity_id"] for r in cw13["expected"]["late_local_rejections"]] == [1]
-    assert cw13["expected"]["late_local_rejections"][0]["reject_reason_code"] == 259
+    c_late = acm["claim_arbitration_cases"][2]
+    assert oracle.simulate_immediate_claim_arbitration(**c_late["input"]) == c_late["expected"]
+    assert c_late["expected"]["winner"] is None and c_late["expected"]["despawn_entity_ids"] == []
+    assert c_late["expected"]["remote_relay_results"][0]["reject_reason_code"] == 259
+    assert c_late["expected"]["local_rejections"][0]["reason_code"] == 259
 
-    cs4 = acm["claim_arbitration_cases"][3]
-    assert oracle.resolve_claim_contention(**cs4["input"]) == cs4["expected"]
-    assert cs4["expected"]["winner"]["source"] == "remote"
-    assert [r["claimant_entity_id"] for r in cs4["expected"]["local_rejections"]] == [1]
-    assert cs4["expected"]["proposal_rejections"][0]["reason_code"] == 259
-    assert cs4["expected"]["proposal_accepts"] == []
-    clw = acm["claim_arbitration_cases"][4]
-    assert oracle.resolve_claim_contention(**clw["input"]) == clw["expected"]
-    assert clw["expected"]["winner"]["source"] == "local"
-    assert clw["expected"]["winner"]["claimant_entity_id"] == 5
-    assert clw["expected"]["proposal_accepts"] == [
-        {"event_id": "44444444-1111-4000-8000-000000003001", "target_entity": 5}
-    ]
-    assert [r["claimant_entity_id"] for r in clw["expected"]["local_rejections"]] == [20]
-    assert clw["expected"]["remote_relay_results"][0]["won"] is False
+    c_inel = acm["claim_arbitration_cases"][3]
+    assert oracle.simulate_immediate_claim_arbitration(**c_inel["input"]) == c_inel["expected"]
+    assert c_inel["expected"]["local_rejections"][0]["reason_code"] == 262
+    assert c_inel["expected"]["winner"]["claimant_entity_id"] == 2
+    assert c_inel["expected"]["local_acks"][0]["outcome_code"] == 0
 
     # Recovery inbox pagination (101 entries -> 100 + 1; survives claiming page-1 last entry & mandatory now_unix_s!)
     try:
@@ -1344,14 +1377,14 @@ def test_arpg_combat_math_mutants() -> None:
 
     # All 4 ARPG entity extension exact worst-case byte size proofs <= 4096
     sz = acm["arpg_entity_ext_byte_size_proof"]
-    assert sz["raw_payload_max_bytes"] == 3735
-    assert sz["total_versioned_max_bytes"] == 3737
+    assert sz["raw_payload_max_bytes"] == 3783
+    assert sz["total_versioned_max_bytes"] == 3785
     assert sz["total_versioned_max_bytes"] <= sz["container_cap_bytes"]
     ext_proofs = acm["entity_ext_byte_size_proofs"]
     assert set(ext_proofs.keys()) == {"ArpgEntityExt", "ArpgNpcExt", "ArpgWorldLootExt", "ArpgInteractableExt"}
-    assert ext_proofs["ArpgNpcExt"]["total_versioned_max_bytes"] == 3798
-    assert ext_proofs["ArpgWorldLootExt"]["total_versioned_max_bytes"] == 3118
-    assert ext_proofs["ArpgInteractableExt"]["total_versioned_max_bytes"] == 1010
+    assert ext_proofs["ArpgNpcExt"]["total_versioned_max_bytes"] == 3822
+    assert ext_proofs["ArpgWorldLootExt"]["total_versioned_max_bytes"] == 2129
+    assert ext_proofs["ArpgInteractableExt"]["total_versioned_max_bytes"] == 21
     for ep in ext_proofs.values():
         assert ep["total_versioned_max_bytes"] <= 4096
 
@@ -1438,7 +1471,7 @@ def test_spec_check_catches_injected_violations() -> None:
     real_errs: list[str] = []
     idx, arpg_ver = spec_check.check_schemas(real_errs)
     assert not real_errs, real_errs
-    assert arpg_ver == 6
+    assert arpg_ver == 7
 
     # 1d. Pass 5.5a CI false-negative injection suite (all 6 rules!)
     # FN-1: Snapshot ledger_buckets.max_len < 80 rejected
@@ -1480,7 +1513,7 @@ def test_spec_check_catches_injected_violations() -> None:
 
     # FN-4: missing scenarios_a_to_t.json fails + timeout_ms < 1000 fails
     miss_errs: list[str] = []
-    spec_check.check_extra_artifacts(idx, miss_errs, expected_arpg_schema_version=6, scenarios_path=pathlib.Path("/tmp/nonexistent_scenarios_xyz.json"))
+    spec_check.check_extra_artifacts(idx, miss_errs, expected_arpg_schema_version=7, scenarios_path=pathlib.Path("/tmp/nonexistent_scenarios_xyz.json"))
     assert any("missing" in e for e in miss_errs), miss_errs
     low_to_errs: list[str] = []
     spec_check.validate_scenarios_text(
@@ -1565,16 +1598,16 @@ def test_spec_check_catches_injected_violations() -> None:
         assert any("KiDi table for count=301" in e for e in k_errs), k_errs
         assert any("missing canonical `max_len: 8`" in e for e in k_errs), k_errs
 
-    # FN-6: sample_abilities.json game_schema_version mismatch against spec/VERSION (v4 != v5)
+    # FN-6: sample_abilities.json game_schema_version mismatch against spec/VERSION (v6 != v7)
     gsv_errs: list[str] = []
     spec_check.validate_sample_abilities_text(
         "sample_abilities.json",
-        json.dumps({"game_schema_version": 5, "abilities": [{"ability_id": 1, "geometry": {"type": "Circle"}, "falloff_curve": "None"}], "status_effects": [{"effect_id": 1}]}),
+        json.dumps({"game_schema_version": 6, "abilities": [{"ability_id": 1, "geometry": {"type": "Circle"}, "falloff_curve": "None"}], "status_effects": [{"effect_id": 1}]}),
         {"T0CombatCritical"},
         gsv_errs,
-        expected_game_schema_version=6,
+        expected_game_schema_version=7,
     )
-    assert any("game_schema_version 5 != spec/VERSION ARPG game_schema_version 6" in e for e in gsv_errs), gsv_errs
+    assert any("game_schema_version 6 != spec/VERSION ARPG game_schema_version 7" in e for e in gsv_errs), gsv_errs
 
     # FN-7: ArpgEntityExt byte size doc mismatch, stale ArpgMetaRequest/Intent/HardEvent counts, stale 11-step ref
     with tempfile.TemporaryDirectory() as td:
@@ -1592,7 +1625,7 @@ def test_spec_check_catches_injected_violations() -> None:
         )
         ad_errs: list[str] = []
         spec_check.validate_arpg_doc_consistency(idx, ad_errs, root=droot)
-        assert any("stats.yaml" in e and "3737 bytes" in e for e in ad_errs), ad_errs
+        assert any("stats.yaml" in e and "3785 bytes" in e for e in ad_errs), ad_errs
         assert any("stale ArpgEntityExt size '3928'" in e for e in ad_errs), ad_errs
         assert any("ArpgMetaRequest count 37 != schema count 40" in e for e in ad_errs), ad_errs
         assert any("stale '11-step'" in e for e in ad_errs), ad_errs
@@ -1629,10 +1662,6 @@ def test_spec_check_catches_injected_violations() -> None:
         (
             lambda x: x.enum_variants["ArpgMetaCommand"]["UpdateBaseStats"].__setitem__("cast_seq", {"name": "cast_seq", "type": "u64"}),
             "UpdateBaseStats MUST NOT contain Arbiter-owned 'cast_seq'",
-        ),
-        (
-            lambda x: x.types.pop("ArpgClaimConstants"),
-            "missing required const_group 'ArpgClaimConstants'",
         ),
         (
             lambda x: x.enum_variants["ArpgRelayPayload"].pop("LeechHeal"),
@@ -2096,6 +2125,70 @@ def test_spec_check_catches_injected_violations() -> None:
         )
         assert any("'arpg' schema layout digest mismatch" in e for e in arpg_dig_errs), arpg_dig_errs
 
+    # Mutant D (Pass 5.9a): changing a default value in engine YAML without bumping version/digest MUST FAIL!
+    with tempfile.TemporaryDirectory() as td:
+        import shutil
+        droot = pathlib.Path(td)
+        shutil.copytree(REPO_ROOT / "spec" / "schemas", droot / "schemas")
+        ec_yaml = droot / "schemas" / "engine" / "entity_core.yaml"
+        ec_txt = ec_yaml.read_text(encoding="utf-8")
+        assert "name: handoff_seq, type: u64, default: 0" in ec_txt
+        ec_yaml.write_text(ec_txt.replace("name: handoff_seq, type: u64, default: 0", "name: handoff_seq, type: u64, default: 1", 1), encoding="utf-8")
+        def_errs: list[str] = []
+        spec_check.validate_wire_layout_digests(
+            def_errs,
+            root=droot,
+            schemas_dir=droot / "schemas",
+            version_file=REPO_ROOT / "spec" / "VERSION",
+            digests_file=REPO_ROOT / "spec" / "schemas" / "WIRE_LAYOUT_DIGESTS.json",
+            enforce_historical_immutability=False,
+        )
+        assert any("engine schema layout digest mismatch" in e for e in def_errs), def_errs
+
+    # Mutant E (Pass 5.9a): changing ai_node.proto bytes without bumping version/digest MUST FAIL!
+    with tempfile.TemporaryDirectory() as td:
+        import shutil
+        proot = pathlib.Path(td)
+        shutil.copytree(REPO_ROOT / "spec" / "schemas", proot / "schemas")
+        pf = proot / "schemas" / "engine" / "ai_node.proto"
+        pf.write_text(pf.read_text(encoding="utf-8") + "\n// layout drift mutant\n", encoding="utf-8")
+        proto_errs: list[str] = []
+        spec_check.validate_wire_layout_digests(
+            proto_errs,
+            root=proot,
+            schemas_dir=proot / "schemas",
+            version_file=REPO_ROOT / "spec" / "VERSION",
+            digests_file=REPO_ROOT / "spec" / "schemas" / "WIRE_LAYOUT_DIGESTS.json",
+            enforce_historical_immutability=False,
+        )
+        assert any("engine schema layout digest mismatch" in e for e in proto_errs), proto_errs
+
+    # Mutant F (Pass 5.9a): mutating or deleting a frozen historical digest MUST FAIL!
+    with tempfile.TemporaryDirectory() as td:
+        bad_manifest = json.loads((REPO_ROOT / "spec" / "schemas" / "WIRE_LAYOUT_DIGESTS.json").read_text(encoding="utf-8"))
+        bad_manifest["engine"]["8"] = "0" * 64
+        del bad_manifest["games"]["arpg"]["5"]
+        bm_file = pathlib.Path(td) / "WIRE_LAYOUT_DIGESTS.json"
+        bm_file.write_text(json.dumps(bad_manifest), encoding="utf-8")
+        hist_errs: list[str] = []
+        spec_check.validate_wire_layout_digests(
+            hist_errs,
+            digests_file=bm_file,
+            enforce_historical_immutability=True,
+        )
+        assert any("historical engine['8']" in e for e in hist_errs), hist_errs
+        assert any("historical games.arpg['5']" in e for e in hist_errs), hist_errs
+
+
+sim_composition = _load_module("sim_composition", REPO_ROOT / "tools" / "spec-oracle" / "sim_composition.py")
+
+
+def test_composition_fuzz_regression() -> None:
+    caught = sim_composition.reproduce_5_8_bugs()
+    assert len(caught) == 8, f"expected 8/8 Phase 5.8 bugs caught, got {len(caught)}: {sorted(caught)}"
+    sim_composition.run_option_a_plus_fuzz(num_traces=200)
+    sim_composition.run_no_crash_conservation_fuzz(num_traces=100)
+
 
 def main() -> int:
     test_rounding_and_trig_mutants()
@@ -2111,7 +2204,8 @@ def main() -> int:
     test_rudp_window_mutants()
     test_arpg_combat_math_mutants()
     test_spec_check_catches_injected_violations()
-    print("test_mutants PASSED (all simulation mutants & hardened spec-check negative injections caught).")
+    test_composition_fuzz_regression()
+    print("test_mutants PASSED (all simulation mutants, hardened spec-check negative injections & Option A+ composition fuzz caught).")
     return 0
 
 

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "profile": "arpg",
   "generated_by": "tools/spec-oracle/oracle.py",
-  "game_schema_version": 6,
+  "game_schema_version": 7,
   "max_proc_depth": 1,
   "max_procs_per_entity_per_tick": 4,
   "evasion_formula_cases": [
@@ -610,7 +610,7 @@
         "attacker_id": 1,
         "cast_seq": 7
       },
-      "wire_hex": "060001000000010000000000000000000000e90300003333333301000000000000800100000000000000010000000000000001000000000000c00000000000000000020000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001000000000000000100000000000000010000000000000001000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000333333b300000000333333b3000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c4ffffff67010000000200000003e2ffffffb300000004e2ffffffb3000000010000000000000000000000000000000000000000000000000000000000000001000000030000000000000000000000000000000000000000",
+      "wire_hex": "070001000000010000000000000000000000e90300003333333301000000000000800100000000000000010000000000000001000000000000c00000000000000000020000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001000000000000000100000000000000010000000000000001000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000333333b300000000333333b3000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c4ffffff67010000000200000003e2ffffffb300000004e2ffffffb3000000010000000000000000000000000000000000000000000000000000000000000001000000030000000000000000000000000000000000000000",
       "expected": {
         "data_epoch": 1,
         "attacker_id": 1,
@@ -715,7 +715,7 @@
         "attacker_id": 1,
         "cast_seq": 2
       },
-      "wire_hex": "060001000000010000000000000000000000e9030000000000000100000000000000010000000000000001000000000000000100000000000000000000000000008001000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000100000000000000010000000000000001000000000000000100000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000640000000001000000000000000064000000010000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000000000000000000",
+      "wire_hex": "070001000000010000000000000000000000e9030000000000000100000000000000010000000000000001000000000000000100000000000000000000000000008001000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000100000000000000010000000000000001000000000000000100000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000640000000001000000000000000064000000010000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000000000000000000",
       "expected": {
         "data_epoch": 1,
         "attacker_id": 1,
@@ -818,7 +818,7 @@
         "attacker_arbiter_id": 9,
         "cast_seq": 0
       },
-      "wire_hex": "060001000000010000000000000009000000e90300000000000001000000000000000100000000000000010000000000000001000000000000c00000000000000000030000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001000000000000000100000000000000010000000000000001000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffff7f00020000000000000000002f68590300000000002f6859000000000000000000000000000000000000000000000000000000000000000001000000030000000000000000000000000000000000000000",
+      "wire_hex": "070001000000010000000000000009000000e90300000000000001000000000000000100000000000000010000000000000001000000000000c00000000000000000030000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001000000000000000100000000000000010000000000000001000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffff7f00020000000000000000002f68590300000000002f6859000000000000000000000000000000000000000000000000000000000000000001000000030000000000000000000000000000000000000000",
       "expected": {
         "data_epoch": 1,
         "attacker_id": 1,
@@ -2376,14 +2376,70 @@
     }
   ],
   "remote_relay_behavioral_case": {
-    "name": "remote_attacker_proc_budget_enforced_on_source_arbiter",
+    "name": "single_hop_best_effort_remote_leech_and_procs",
     "relay_payload_hex_by_variant": {
-      "CrossSeamHit": "06000005000000010000800a000000000000000000004032000000000000001400000000000000010000000000000000000000020000000a0000000000000009000000e90300000000000001000000000000400100000000000000010000000000000001000000666666260000000000000080010000000000000000000000000000000000000000000000010000009a99991900000000cdcccc0c000000000000000000000000000000000100000000000000010000000000000001000000000000000100000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000cdcccc4c00000000000000800100000000000000960000000301000000030000000096000000b25787020000000000000000040000009a99991900000000000000000500000001016500000000000000000a000000000000800200000000000000000200000001000400",
-      "ClaimRequest": "06000133333333444445558666777777777710f4010000000000000a0000000000000077777777888849998aaabbbbbbbbbbbbb50400000000000000",
-      "ClaimResult": "06000233333333444445558666777777777710f4010000000000000a00000000000000010000",
-      "StatusSpread": "0600030a000000000000006800020a00000000000000b4000000ec040000000000000200000001000000000000",
-      "LeechHeal": "0600040a0000000000000014000000000000002a00000000000000",
-      "ReactiveProcRequest": "0600050a000000000000001400000000000000e90300000101000000000f00000000000000f8ffffff"
+      "CrossSeamHit": "07000005000000010000800a000000000000000000004032000000000000001400000000000000010000000000000000000000020000000a0000000000000009000000e90300000000000001000000000000400100000000000000010000000000000001000000666666260000000000000080010000000000000000000000000000000000000000000000010000009a99991900000000cdcccc0c000000000000000000000000000000000100000000000000010000000000000001000000000000000100000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000cdcccc4c00000000000000800100000000000000960000000301000000030000000096000000b25787020000000000000000040000009a99991900000000000000000500000001016500000000000000000a000000000000800200000000000000000200000001000400",
+      "ClaimRequest": "07000133333333444445558666777777777710f4010000000000000a0000000000000077777777888849998aaabbbbbbbbbbbbb50400000000000000",
+      "ClaimResult": "07000233333333444445558666777777777710f4010000000000000a00000000000000010000",
+      "StatusSpread": "0700030a000000000000006800020a00000000000000b4000000ec040000000000000200000001000000000000",
+      "LeechHeal": "0700040a0000000000000014000000000000002a00000000000000",
+      "ReactiveProcRequest": "0700050a000000000000001400000000000000e90300000101000000000f00000000000000f8ffffff"
+    },
+    "local_first_no_relay": {
+      "effect_kind": "LeechHeal",
+      "route": "Local",
+      "emitted_relay_event_id": null,
+      "domain_tag": null,
+      "receiver_action": null,
+      "stale_remote_effect_drop_total": 0
+    },
+    "single_hop_leech_neighbor": {
+      "effect_kind": "LeechHeal",
+      "route": "SingleHopNeighbor",
+      "target_arbiter_id": 9,
+      "domain_tag": "SMA-LEECH-V1",
+      "emitted_relay_event_id": "07de2617-a21e-5b12-b999-87a87aac75c1",
+      "receiver_action": "Applied",
+      "stale_remote_effect_drop_total": 0
+    },
+    "single_hop_proc_neighbor": {
+      "effect_kind": "ReactiveProcRequest",
+      "route": "SingleHopNeighbor",
+      "target_arbiter_id": 9,
+      "domain_tag": "SMA-PROC-V1",
+      "emitted_relay_event_id": "0a23e385-844c-50e8-bf94-b678cc591d21",
+      "receiver_action": "Applied",
+      "stale_remote_effect_drop_total": 0
+    },
+    "dot_pulse_remote_leech_uses_caster_arbiter_id": {
+      "dot_pulse_hex": "0700ec03000078000000000000000100000040010000009a99991900000000050000000000000000000000800100000009000000",
+      "caster_arbiter_id": 9,
+      "outcome": {
+        "effect_kind": "LeechHeal",
+        "route": "SingleHopNeighbor",
+        "target_arbiter_id": 9,
+        "domain_tag": "SMA-LEECH-V1",
+        "emitted_relay_event_id": "52c7d7e9-0905-51ab-b36b-4a675e9f5e66",
+        "receiver_action": "Applied",
+        "stale_remote_effect_drop_total": 0
+      }
+    },
+    "stale_owner_dropped_no_forward": {
+      "effect_kind": "LeechHeal",
+      "route": "SingleHopNeighbor",
+      "target_arbiter_id": 9,
+      "domain_tag": "SMA-LEECH-V1",
+      "emitted_relay_event_id": "07de2617-a21e-5b12-b999-87a87aac75c1",
+      "receiver_action": "DroppedStaleOwner",
+      "stale_remote_effect_drop_total": 1
+    },
+    "non_neighbor_dropped_no_relay": {
+      "effect_kind": "ReactiveProcRequest",
+      "route": "DroppedNotNeighbor",
+      "emitted_relay_event_id": null,
+      "domain_tag": null,
+      "receiver_action": null,
+      "stale_remote_effect_drop_total": 1
     },
     "attacker_budget_accepts_3_of_4": {
       "accepted": true,
@@ -2779,625 +2835,277 @@
   },
   "claim_arbitration_cases": [
     {
-      "name": "remote_lowest_claimant_entity_id_beats_local_and_higher_remote",
+      "name": "immediate_step4_remote_ordered_by_arbiter_event_beats_step5_local",
       "input": {
-        "current_tick": 1207,
+        "current_tick": 100,
         "target_entity_id": 500,
         "local_claims": [
           {
-            "claim_id": "44444444-0000-4000-8000-000000000002",
             "proposal_event_id": "44444444-1111-4000-8000-000000000002",
             "target_entity_id": 500,
-            "claimant_entity_id": 20,
-            "claim_tick": 1205
+            "entity_id": 2,
+            "client_seq": 1,
+            "claim_tick": 100
           },
           {
-            "claim_id": "44444444-0000-4000-8000-000000000003",
             "proposal_event_id": "44444444-1111-4000-8000-000000000003",
             "target_entity_id": 500,
-            "claimant_entity_id": 30,
-            "claim_tick": 1205
+            "entity_id": 5,
+            "client_seq": 1,
+            "claim_tick": 100
           }
         ],
         "remote_claims": [
           {
-            "claim_id": "44444444-0000-4000-8000-000000000001",
+            "event_id": "44444444-0000-4000-8000-000000000009",
+            "source_arbiter_id": 4,
             "target_entity_id": 500,
-            "claimant_entity_id": 10,
-            "claim_tick": 1205
+            "claimant_entity_id": 40,
+            "claim_tick": 100
           },
           {
-            "claim_id": "44444444-0000-4000-8000-000000000004",
+            "event_id": "44444444-0000-4000-8000-000000000002",
+            "source_arbiter_id": 2,
             "target_entity_id": 500,
-            "claimant_entity_id": 15,
-            "claim_tick": 1205
+            "claimant_entity_id": 30,
+            "claim_tick": 100
+          },
+          {
+            "event_id": "44444444-0000-4000-8000-000000000001",
+            "source_arbiter_id": 2,
+            "target_entity_id": 500,
+            "claimant_entity_id": 20,
+            "claim_tick": 100
           }
         ]
       },
       "expected": {
-        "resolved": true,
-        "window_open_tick": 1205,
-        "pending_claim_resolve_tick": 1207,
+        "tick": 100,
+        "already_claimed_before_tick": false,
+        "claimed_after_tick": true,
         "winner": {
-          "claim_id": "44444444-0000-4000-8000-000000000001",
-          "claimant_entity_id": 10,
-          "source": "remote"
+          "source": "remote",
+          "event_id": "44444444-0000-4000-8000-000000000001",
+          "source_arbiter_id": 2,
+          "claimant_entity_id": 20
         },
         "despawn_entity_ids": [
           500
         ],
-        "proposal_accepts": [],
-        "proposal_rejections": [
+        "local_acks": [],
+        "local_rejections": [
           {
             "event_id": "44444444-1111-4000-8000-000000000002",
-            "target_entity": 20,
-            "reason_code": 259,
-            "detail": "claim_conflict"
+            "target_entity": 2,
+            "reason_code": 259
           },
           {
             "event_id": "44444444-1111-4000-8000-000000000003",
-            "target_entity": 30,
-            "reason_code": 259,
-            "detail": "claim_conflict"
-          }
-        ],
-        "local_rejections": [
-          {
-            "claim_id": "44444444-0000-4000-8000-000000000002",
-            "claimant_entity_id": 20,
-            "reject_reason_code": 259
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000000003",
-            "claimant_entity_id": 30,
-            "reject_reason_code": 259
+            "target_entity": 5,
+            "reason_code": 259
           }
         ],
         "remote_relay_results": [
           {
             "claim_id": "44444444-0000-4000-8000-000000000001",
             "target_entity_id": 500,
-            "claimant_entity_id": 10,
+            "claimant_entity_id": 20,
             "won": true,
             "reject_reason_code": 0
           },
           {
-            "claim_id": "44444444-0000-4000-8000-000000000004",
+            "claim_id": "44444444-0000-4000-8000-000000000002",
             "target_entity_id": 500,
-            "claimant_entity_id": 15,
+            "claimant_entity_id": 30,
+            "won": false,
+            "reject_reason_code": 259
+          },
+          {
+            "claim_id": "44444444-0000-4000-8000-000000000009",
+            "target_entity_id": 500,
+            "claimant_entity_id": 40,
             "won": false,
             "reject_reason_code": 259
           }
         ],
-        "late_proposal_accepts": [],
-        "late_proposal_rejections": [],
-        "late_local_rejections": [],
-        "late_remote_relay_results": []
+        "inventory_sync_authoritative": true
       }
     },
     {
-      "name": "relayed_t_plus_1_claim_wins_at_tick_12_without_future_leak",
+      "name": "immediate_local_ordered_by_entity_id_and_client_seq",
       "input": {
-        "current_tick": 12,
+        "current_tick": 200,
         "target_entity_id": 600,
         "local_claims": [
           {
-            "claim_id": "44444444-0000-4000-8000-000000000012",
             "proposal_event_id": "44444444-1111-4000-8000-000000000012",
             "target_entity_id": 600,
-            "claimant_entity_id": 20,
-            "claim_tick": 10,
-            "delivered_tick": 10
+            "entity_id": 5,
+            "client_seq": 9,
+            "claim_tick": 200
           },
           {
-            "claim_id": "44444444-0000-4000-8000-000000000019",
-            "proposal_event_id": "44444444-1111-4000-8000-000000000019",
+            "proposal_event_id": "44444444-1111-4000-8000-000000000011",
             "target_entity_id": 600,
-            "claimant_entity_id": 1,
-            "claim_tick": 13,
-            "delivered_tick": 13
+            "entity_id": 5,
+            "client_seq": 8,
+            "claim_tick": 200
+          },
+          {
+            "proposal_event_id": "44444444-1111-4000-8000-000000000013",
+            "target_entity_id": 600,
+            "entity_id": 12,
+            "client_seq": 1,
+            "claim_tick": 200
           }
         ],
-        "remote_claims": [
-          {
-            "claim_id": "44444444-0000-4000-8000-000000000011",
-            "target_entity_id": 600,
-            "claimant_entity_id": 10,
-            "claim_tick": 10,
-            "delivered_tick": 11
-          }
-        ]
+        "remote_claims": []
       },
       "expected": {
-        "resolved": true,
-        "window_open_tick": 10,
-        "pending_claim_resolve_tick": 12,
+        "tick": 200,
+        "already_claimed_before_tick": false,
+        "claimed_after_tick": true,
         "winner": {
-          "claim_id": "44444444-0000-4000-8000-000000000011",
-          "claimant_entity_id": 10,
-          "source": "remote"
+          "source": "local",
+          "event_id": "44444444-1111-4000-8000-000000000011",
+          "client_seq": 8,
+          "claimant_entity_id": 5
         },
         "despawn_entity_ids": [
           600
         ],
-        "proposal_accepts": [],
-        "proposal_rejections": [
+        "local_acks": [
           {
-            "event_id": "44444444-1111-4000-8000-000000000012",
-            "target_entity": 20,
-            "reason_code": 259,
-            "detail": "claim_conflict"
+            "event_id": "44444444-1111-4000-8000-000000000011",
+            "target_entity": 5,
+            "outcome_code": 0
           }
         ],
         "local_rejections": [
           {
-            "claim_id": "44444444-0000-4000-8000-000000000012",
-            "claimant_entity_id": 20,
-            "reject_reason_code": 259
-          }
-        ],
-        "remote_relay_results": [
+            "event_id": "44444444-1111-4000-8000-000000000012",
+            "target_entity": 5,
+            "reason_code": 259
+          },
           {
-            "claim_id": "44444444-0000-4000-8000-000000000011",
-            "target_entity_id": 600,
-            "claimant_entity_id": 10,
-            "won": true,
-            "reject_reason_code": 0
+            "event_id": "44444444-1111-4000-8000-000000000013",
+            "target_entity": 12,
+            "reason_code": 259
           }
         ],
-        "late_proposal_accepts": [],
-        "late_proposal_rejections": [],
-        "late_local_rejections": [],
-        "late_remote_relay_results": []
+        "remote_relay_results": [],
+        "inventory_sync_authoritative": true
       }
     },
     {
-      "name": "late_tick_13_arrival_rejected_causally_at_tick_13",
+      "name": "immediate_later_tick_claim_rejects_conflict",
       "input": {
-        "current_tick": 13,
+        "current_tick": 201,
         "target_entity_id": 600,
         "local_claims": [
           {
-            "claim_id": "44444444-0000-4000-8000-000000000012",
-            "proposal_event_id": "44444444-1111-4000-8000-000000000012",
+            "proposal_event_id": "44444444-1111-4000-8000-000000000021",
             "target_entity_id": 600,
-            "claimant_entity_id": 20,
-            "claim_tick": 10,
-            "delivered_tick": 10
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000000019",
-            "proposal_event_id": "44444444-1111-4000-8000-000000000019",
-            "target_entity_id": 600,
-            "claimant_entity_id": 1,
-            "claim_tick": 13,
-            "delivered_tick": 13
+            "entity_id": 1,
+            "client_seq": 1,
+            "claim_tick": 201
           }
         ],
         "remote_claims": [
           {
-            "claim_id": "44444444-0000-4000-8000-000000000011",
+            "event_id": "44444444-0000-4000-8000-000000000022",
+            "source_arbiter_id": 2,
             "target_entity_id": 600,
-            "claimant_entity_id": 10,
-            "claim_tick": 10,
-            "delivered_tick": 11
+            "claimant_entity_id": 2,
+            "claim_tick": 201
           }
-        ]
+        ],
+        "already_claimed": true
       },
       "expected": {
-        "resolved": true,
-        "window_open_tick": 10,
-        "pending_claim_resolve_tick": 12,
-        "winner": {
-          "claim_id": "44444444-0000-4000-8000-000000000011",
-          "claimant_entity_id": 10,
-          "source": "remote"
-        },
-        "despawn_entity_ids": [
-          600
-        ],
-        "proposal_accepts": [],
-        "proposal_rejections": [
-          {
-            "event_id": "44444444-1111-4000-8000-000000000012",
-            "target_entity": 20,
-            "reason_code": 259,
-            "detail": "claim_conflict"
-          }
-        ],
+        "tick": 201,
+        "already_claimed_before_tick": true,
+        "claimed_after_tick": true,
+        "winner": null,
+        "despawn_entity_ids": [],
+        "local_acks": [],
         "local_rejections": [
           {
-            "claim_id": "44444444-0000-4000-8000-000000000012",
-            "claimant_entity_id": 20,
-            "reject_reason_code": 259
-          }
-        ],
-        "remote_relay_results": [
-          {
-            "claim_id": "44444444-0000-4000-8000-000000000011",
-            "target_entity_id": 600,
-            "claimant_entity_id": 10,
-            "won": true,
-            "reject_reason_code": 0
-          }
-        ],
-        "late_proposal_accepts": [],
-        "late_proposal_rejections": [
-          {
-            "event_id": "44444444-1111-4000-8000-000000000019",
+            "event_id": "44444444-1111-4000-8000-000000000021",
             "target_entity": 1,
-            "reason_code": 259,
-            "detail": "claim_conflict"
+            "reason_code": 259
           }
         ],
-        "late_local_rejections": [
+        "remote_relay_results": [
           {
-            "claim_id": "44444444-0000-4000-8000-000000000019",
-            "claimant_entity_id": 1,
+            "claim_id": "44444444-0000-4000-8000-000000000022",
+            "target_entity_id": 600,
+            "claimant_entity_id": 2,
+            "won": false,
             "reject_reason_code": 259
           }
         ],
-        "late_remote_relay_results": []
+        "inventory_sync_authoritative": true
       }
     },
     {
-      "name": "same_tick_capacity_admits_step4_remote_before_step5_local",
+      "name": "immediate_ineligible_claim_rejected_without_blocking_eligible_winner",
       "input": {
-        "current_tick": 22,
+        "current_tick": 300,
         "target_entity_id": 700,
         "local_claims": [
           {
-            "claim_id": "44444444-0000-4000-8000-000000002001",
-            "proposal_event_id": "44444444-1111-4000-8000-000000002001",
+            "proposal_event_id": "44444444-1111-4000-8000-000000000031",
             "target_entity_id": 700,
-            "claimant_entity_id": 1,
-            "claim_tick": 20,
-            "delivered_tick": 20
+            "entity_id": 1,
+            "client_seq": 1,
+            "claim_tick": 300
+          },
+          {
+            "proposal_event_id": "44444444-1111-4000-8000-000000000032",
+            "target_entity_id": 700,
+            "entity_id": 2,
+            "client_seq": 1,
+            "claim_tick": 300
           }
         ],
-        "remote_claims": [
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001000",
-            "target_entity_id": 700,
-            "claimant_entity_id": 100,
-            "claim_tick": 20,
-            "delivered_tick": 20
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001001",
-            "target_entity_id": 700,
-            "claimant_entity_id": 101,
-            "claim_tick": 20,
-            "delivered_tick": 20
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001002",
-            "target_entity_id": 700,
-            "claimant_entity_id": 102,
-            "claim_tick": 20,
-            "delivered_tick": 20
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001003",
-            "target_entity_id": 700,
-            "claimant_entity_id": 103,
-            "claim_tick": 20,
-            "delivered_tick": 20
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001004",
-            "target_entity_id": 700,
-            "claimant_entity_id": 104,
-            "claim_tick": 20,
-            "delivered_tick": 20
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001005",
-            "target_entity_id": 700,
-            "claimant_entity_id": 105,
-            "claim_tick": 20,
-            "delivered_tick": 20
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001006",
-            "target_entity_id": 700,
-            "claimant_entity_id": 106,
-            "claim_tick": 20,
-            "delivered_tick": 20
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001007",
-            "target_entity_id": 700,
-            "claimant_entity_id": 107,
-            "claim_tick": 20,
-            "delivered_tick": 20
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001008",
-            "target_entity_id": 700,
-            "claimant_entity_id": 108,
-            "claim_tick": 20,
-            "delivered_tick": 20
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001009",
-            "target_entity_id": 700,
-            "claimant_entity_id": 109,
-            "claim_tick": 20,
-            "delivered_tick": 20
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001010",
-            "target_entity_id": 700,
-            "claimant_entity_id": 110,
-            "claim_tick": 20,
-            "delivered_tick": 20
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001011",
-            "target_entity_id": 700,
-            "claimant_entity_id": 111,
-            "claim_tick": 20,
-            "delivered_tick": 20
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001012",
-            "target_entity_id": 700,
-            "claimant_entity_id": 112,
-            "claim_tick": 20,
-            "delivered_tick": 20
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001013",
-            "target_entity_id": 700,
-            "claimant_entity_id": 113,
-            "claim_tick": 20,
-            "delivered_tick": 20
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001014",
-            "target_entity_id": 700,
-            "claimant_entity_id": 114,
-            "claim_tick": 20,
-            "delivered_tick": 20
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001015",
-            "target_entity_id": 700,
-            "claimant_entity_id": 115,
-            "claim_tick": 20,
-            "delivered_tick": 20
-          }
+        "remote_claims": [],
+        "eligible_entity_ids": [
+          2
         ]
       },
       "expected": {
-        "resolved": true,
-        "window_open_tick": 20,
-        "pending_claim_resolve_tick": 22,
+        "tick": 300,
+        "already_claimed_before_tick": false,
+        "claimed_after_tick": true,
         "winner": {
-          "claim_id": "44444444-0000-4000-8000-000000001000",
-          "claimant_entity_id": 100,
-          "source": "remote"
+          "source": "local",
+          "event_id": "44444444-1111-4000-8000-000000000032",
+          "client_seq": 1,
+          "claimant_entity_id": 2
         },
         "despawn_entity_ids": [
           700
         ],
-        "proposal_accepts": [],
-        "proposal_rejections": [
+        "local_acks": [
           {
-            "event_id": "44444444-1111-4000-8000-000000002001",
+            "event_id": "44444444-1111-4000-8000-000000000032",
+            "target_entity": 2,
+            "outcome_code": 0
+          }
+        ],
+        "local_rejections": [
+          {
+            "event_id": "44444444-1111-4000-8000-000000000031",
             "target_entity": 1,
-            "reason_code": 259,
-            "detail": "claim_conflict"
+            "reason_code": 262
           }
         ],
-        "local_rejections": [
-          {
-            "claim_id": "44444444-0000-4000-8000-000000002001",
-            "claimant_entity_id": 1,
-            "reject_reason_code": 259
-          }
-        ],
-        "remote_relay_results": [
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001000",
-            "target_entity_id": 700,
-            "claimant_entity_id": 100,
-            "won": true,
-            "reject_reason_code": 0
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001001",
-            "target_entity_id": 700,
-            "claimant_entity_id": 101,
-            "won": false,
-            "reject_reason_code": 259
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001002",
-            "target_entity_id": 700,
-            "claimant_entity_id": 102,
-            "won": false,
-            "reject_reason_code": 259
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001003",
-            "target_entity_id": 700,
-            "claimant_entity_id": 103,
-            "won": false,
-            "reject_reason_code": 259
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001004",
-            "target_entity_id": 700,
-            "claimant_entity_id": 104,
-            "won": false,
-            "reject_reason_code": 259
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001005",
-            "target_entity_id": 700,
-            "claimant_entity_id": 105,
-            "won": false,
-            "reject_reason_code": 259
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001006",
-            "target_entity_id": 700,
-            "claimant_entity_id": 106,
-            "won": false,
-            "reject_reason_code": 259
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001007",
-            "target_entity_id": 700,
-            "claimant_entity_id": 107,
-            "won": false,
-            "reject_reason_code": 259
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001008",
-            "target_entity_id": 700,
-            "claimant_entity_id": 108,
-            "won": false,
-            "reject_reason_code": 259
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001009",
-            "target_entity_id": 700,
-            "claimant_entity_id": 109,
-            "won": false,
-            "reject_reason_code": 259
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001010",
-            "target_entity_id": 700,
-            "claimant_entity_id": 110,
-            "won": false,
-            "reject_reason_code": 259
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001011",
-            "target_entity_id": 700,
-            "claimant_entity_id": 111,
-            "won": false,
-            "reject_reason_code": 259
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001012",
-            "target_entity_id": 700,
-            "claimant_entity_id": 112,
-            "won": false,
-            "reject_reason_code": 259
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001013",
-            "target_entity_id": 700,
-            "claimant_entity_id": 113,
-            "won": false,
-            "reject_reason_code": 259
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001014",
-            "target_entity_id": 700,
-            "claimant_entity_id": 114,
-            "won": false,
-            "reject_reason_code": 259
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000001015",
-            "target_entity_id": 700,
-            "claimant_entity_id": 115,
-            "won": false,
-            "reject_reason_code": 259
-          }
-        ],
-        "late_proposal_accepts": [],
-        "late_proposal_rejections": [],
-        "late_local_rejections": [],
-        "late_remote_relay_results": []
-      }
-    },
-    {
-      "name": "local_winner_emits_proposal_accepts_and_losers_emit_rejections",
-      "input": {
-        "current_tick": 32,
-        "target_entity_id": 800,
-        "local_claims": [
-          {
-            "claim_id": "44444444-0000-4000-8000-000000003001",
-            "proposal_event_id": "44444444-1111-4000-8000-000000003001",
-            "target_entity_id": 800,
-            "claimant_entity_id": 5,
-            "claim_tick": 30
-          },
-          {
-            "claim_id": "44444444-0000-4000-8000-000000003002",
-            "proposal_event_id": "44444444-1111-4000-8000-000000003002",
-            "target_entity_id": 800,
-            "claimant_entity_id": 20,
-            "claim_tick": 30
-          }
-        ],
-        "remote_claims": [
-          {
-            "claim_id": "44444444-0000-4000-8000-000000003003",
-            "target_entity_id": 800,
-            "claimant_entity_id": 10,
-            "claim_tick": 30
-          }
-        ]
-      },
-      "expected": {
-        "resolved": true,
-        "window_open_tick": 30,
-        "pending_claim_resolve_tick": 32,
-        "winner": {
-          "claim_id": "44444444-0000-4000-8000-000000003001",
-          "claimant_entity_id": 5,
-          "source": "local"
-        },
-        "despawn_entity_ids": [
-          800
-        ],
-        "proposal_accepts": [
-          {
-            "event_id": "44444444-1111-4000-8000-000000003001",
-            "target_entity": 5
-          }
-        ],
-        "proposal_rejections": [
-          {
-            "event_id": "44444444-1111-4000-8000-000000003002",
-            "target_entity": 20,
-            "reason_code": 259,
-            "detail": "claim_conflict"
-          }
-        ],
-        "local_rejections": [
-          {
-            "claim_id": "44444444-0000-4000-8000-000000003002",
-            "claimant_entity_id": 20,
-            "reject_reason_code": 259
-          }
-        ],
-        "remote_relay_results": [
-          {
-            "claim_id": "44444444-0000-4000-8000-000000003003",
-            "target_entity_id": 800,
-            "claimant_entity_id": 10,
-            "won": false,
-            "reject_reason_code": 259
-          }
-        ],
-        "late_proposal_accepts": [],
-        "late_proposal_rejections": [],
-        "late_local_rejections": [],
-        "late_remote_relay_results": []
+        "remote_relay_results": [],
+        "inventory_sync_authoritative": true
       }
     }
   ],
-  "claim_window_ticks": 2,
   "recovery_inbox_pagination_case": {
     "total_input_entries": 101,
     "page_1_count": 100,
@@ -3419,34 +3127,34 @@
     }
   },
   "arpg_entity_ext_byte_size_proof": {
-    "raw_payload_max_bytes": 3735,
+    "raw_payload_max_bytes": 3783,
     "version_prefix_bytes": 2,
-    "total_versioned_max_bytes": 3737,
+    "total_versioned_max_bytes": 3785,
     "container_cap_bytes": 4096
   },
   "entity_ext_byte_size_proofs": {
     "ArpgEntityExt": {
-      "raw_payload_max_bytes": 3735,
+      "raw_payload_max_bytes": 3783,
       "version_prefix_bytes": 2,
-      "total_versioned_max_bytes": 3737,
+      "total_versioned_max_bytes": 3785,
       "container_cap_bytes": 4096
     },
     "ArpgNpcExt": {
-      "raw_payload_max_bytes": 3796,
+      "raw_payload_max_bytes": 3820,
       "version_prefix_bytes": 2,
-      "total_versioned_max_bytes": 3798,
+      "total_versioned_max_bytes": 3822,
       "container_cap_bytes": 4096
     },
     "ArpgWorldLootExt": {
-      "raw_payload_max_bytes": 3116,
+      "raw_payload_max_bytes": 2127,
       "version_prefix_bytes": 2,
-      "total_versioned_max_bytes": 3118,
+      "total_versioned_max_bytes": 2129,
       "container_cap_bytes": 4096
     },
     "ArpgInteractableExt": {
-      "raw_payload_max_bytes": 1008,
+      "raw_payload_max_bytes": 19,
       "version_prefix_bytes": 2,
-      "total_versioned_max_bytes": 1010,
+      "total_versioned_max_bytes": 21,
       "container_cap_bytes": 4096
     }
   }

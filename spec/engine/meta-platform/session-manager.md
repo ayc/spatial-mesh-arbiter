@@ -41,9 +41,9 @@ Meta Platform is the **sole allocator** of persistent player and NPC `EntityId` 
 
 ---
 
-## 3. Edge & AI Node Liveness (Heartbeat TTL)
+## 3. Edge & AI Node Liveness (Heartbeat TTL) & Monotonic IDs
 
-Every Edge Node registers via `EdgeNodeRegistration` and every AI Node Runtime via `AiNodeRegistration`:
+Every Edge Node registers via `EdgeNodeRegistration` and every AI Node Runtime via `AiNodeRegistration`. `edge_node_id` values are leased in strictly monotonic, never-reused blocks (`1 <= edge_node_id < 2^31`, operational alert at `2^30`) from PostgreSQL table **`meta.id_leases`** (globally unique across Blue/Green stacks per [`ADR-0007`](../../decisions/0007-v1-composition-simplifications.md) §2.2), eliminating Redis `SessionMapping` and `edge:{id}:heartbeat` cross-stack collisions. **`account:{account_id}:session` remains global across stacks** to enforce single concurrent login during Blue/Green drains.
 
 1. **Heartbeat Cadence:** Registered nodes refresh their liveness key every **`2` seconds** with a **`6`-second TTL** (`3` missed heartbeats).
 2. **Transition to `Orphaned`:** Upon TTL expiry, the Session Manager marks the node dead and bulk-transitions all `SessionMapping` records bound to `edge_node_id` to `Orphaned`, notifying affected Arbiters (`../../protocols/edge-crash.md`).

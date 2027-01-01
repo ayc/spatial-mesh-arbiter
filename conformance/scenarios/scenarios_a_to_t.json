@@ -114,11 +114,11 @@
       "profile": "arpg",
       "requires_game": "arpg",
       "setup": "Spawn 10 bots on one Arbiter, create PendingTransaction in Meta, SIGKILL Arbiter.",
-      "timeout_ms": 15000,
+      "timeout_ms": 20000,
       "assertions": [
-        "Controller detects missed heartbeats, publishes ArbiterCrashedEvent, and re-provisions lost Rect",
+        "Controller detects missed heartbeats, revokes producer, persists OwnershipEpochFence, publishes ArbiterCrashedEvent with partition_end_offsets, and re-provisions lost Rect (or marks Unassigned if pool empty)",
         "neighboring Arbiters purge Ghost entities sourced from crashed_arbiter_id",
-        "reconnecting bots respawn cleanly and PendingTransaction transitions to REFUNDED"
+        "reconnecting bots respawn cleanly and PendingTransaction transitions to REFUNDED after broker end-offset drain + zero un-triaged DLQ records"
       ]
     },
     {
@@ -199,13 +199,13 @@
       "name": "Metronome Drift & Heartbeat Loss Slew",
       "profile": "mesh",
       "requires_game": "boids-benchmark",
-      "setup": "Inject SyncHeartbeat +10 tick delta via /test-control/inject, then drop heartbeats for 12s.",
+      "setup": "Inject SyncHeartbeat +10 tick delta via /test-control/inject, then drop pacing SyncClock heartbeats for 12s while TCP lease ArbiterHeartbeat/HeartbeatAck continue (Option A+ is fail-stop on lease expiry).",
       "timeout_ms": 18000,
       "assertions": [
         "arbiter.current_tick is strictly monotonic across all samples",
         "per-frame delta(pacing_offset_us) <= 50 and abs(pacing_offset_us) <= 1000",
         "abs(arbiter_tick - controller_tick) <= 1 within 5000ms of restoration",
-        "outlier deltas abs(diff) > 300 are ignored; offset decays to 0 after 3s heartbeat loss and emits degraded warning at 10s"
+        "outlier deltas abs(diff) > 300 are ignored; offset decays to 0 after 3s SyncClock loss and emits degraded warning at 10s without tripping fail-stop TCP lease"
       ]
     },
     {

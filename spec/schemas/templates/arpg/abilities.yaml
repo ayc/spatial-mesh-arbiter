@@ -198,7 +198,7 @@ types:
 
   ArpgLeechHealRelayPayload:
     kind: record
-    doc: "Cross-seam authoritative lifesteal/spell-vamp heal emitted by victim Arbiter to context.attacker_arbiter_id inside ArpgRelayPayload::LeechHeal (with bounded max_forwards = 2 redirect forwarding if attacker handed off)."
+    doc: "Cross-seam authoritative lifesteal/spell-vamp heal emitted by victim Arbiter inside ArpgRelayPayload::LeechHeal using single-hop best-effort delivery: check local ownership first; if remote and attacker_arbiter_id (or ArpgDotPulsePayload.caster_arbiter_id for DoTs) is a current neighbor, emit a single-hop OpaqueRelay with deterministic event_id domain 'SMA-LEECH-V1'; if stale or non-neighbor, drop deterministically and increment stale_remote_effect_drop_total."
     fields:
       - { name: attacker_id, type: EntityId }
       - { name: source_victim_id, type: EntityId }
@@ -206,7 +206,7 @@ types:
 
   ArpgReactiveProcRelayPayload:
     kind: record
-    doc: "Cross-seam attacker OnHit proc request emitted by victim Arbiter to context.attacker_arbiter_id (with bounded max_forwards = 2 redirect forwarding if attacker handed off) so the attacker's owning Arbiter enforces its own procs_this_tick < 4 budget."
+    doc: "Cross-seam attacker OnHit proc request emitted by victim Arbiter inside ArpgRelayPayload::ReactiveProcRequest using single-hop best-effort delivery so the attacker's owning Arbiter enforces its own procs_this_tick < 4 budget: check local ownership first; if remote and attacker_arbiter_id (or ArpgDotPulsePayload.caster_arbiter_id for DoTs) is a current neighbor, emit a single-hop OpaqueRelay with deterministic event_id domain 'SMA-PROC-V1'; if stale or non-neighbor, drop deterministically and increment stale_remote_effect_drop_total."
     fields:
       - { name: attacker_id, type: EntityId }
       - { name: victim_id, type: EntityId }
@@ -218,7 +218,7 @@ types:
   ArpgRelayPayload:
     kind: enum
     tag_type: u8
-    doc: "Single canonical discriminated wrapper for ALL ARPG OpaqueRelay.payload messages (game_schema_version = 6; <= 4096 B incl. 2B version prefix)."
+    doc: "Single canonical discriminated wrapper for ALL ARPG OpaqueRelay.payload messages (game_schema_version = 7; <= 4096 B incl. 2B version prefix)."
     variants:
       - id: 0
         name: CrossSeamHit

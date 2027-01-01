@@ -23,7 +23,7 @@ All ARPG Meta services share one PostgreSQL cluster with strict **per-schema wri
 - **Account & Character Storage:** Persistent accounts reside in `identity.accounts` (`account_id`, unique `email`, `password_hash`, `banned_until`), and playable characters reside in `identity.characters` (`character_id`, `account_id`, unique `display_name`, `created_at`, `last_save_zone` JSONB storing `{ "x", "y" }` in Q32.32 raw `i64` bits per `DET-01`, `last_login_at`).
 - **Creation & Selection:** Pre-spawn character CRUD runs off-tick via authenticated Meta RPCs (distinct from the 40 in-world [`ArpgMetaRequest`](../../../schemas/templates/arpg/meta.yaml) variants). Creation validates account character-slot capacity and `display_name` uniqueness/profanity rules, then atomically initializes rows in `identity.characters`, `progression.character_level` (`level = 1`), `inventory.attribute_allocations`, and `currency.wallets`.
 - **Soft Deletion:** Character deletion MUST enforce a configurable soft-delete grace window (default `7` days) before hard purge so accidental or compromised deletions remain recoverable without releasing `display_name` prematurely.
-- **Generational `EntityId` Ledger:** `identity.entity_id_pool` persists `(index_slot, current_generation, assigned_to, assigned_at)` so Meta's single allocator never reuses an `EntityId` index without incrementing `current_generation` (`[32-bit index | 32-bit generation]`).
+- **Generational `EntityId` Ledger:** `identity.entity_id_pool` persists `(index_slot, current_generation, assigned_to, assigned_at)` so Meta's single allocator never reuses an `EntityId` index without incrementing `current_generation` (`[0 | 31-bit index | 32-bit generation]`, bit 63 == 0 for persistent Meta entities, matching `primitives.yaml`).
 
 ### 2.2 `ArpgEntityExt` Hydration (`build_initial_entity`)
 
@@ -31,7 +31,7 @@ During the engine Spawn Handshake ([`spawn-handshake.md`](../../../engine/meta-p
 
 1. **Coordinate Resolution:** Resolve spawn `(x, y)` from `identity.characters.last_save_zone`, falling back to the `is_default = true` row in `lifecycle.save_zones` (stored as Q32.32 `BIGINT` raw `i64` bits, filtered by `required_level`).
 2. **Attribute & Stat Compilation:** Load `inventory.attribute_allocations`, `inventory.equipment`, `progression.talent_allocations`, and `quests.character_achievements`, then execute the Inventory stat compilation pipeline ([`inventory-and-loot.md`](inventory-and-loot.md) §1.3) to produce `OffensiveStats`, `DefensiveStats`, `SecondaryAttributes`, `max_hp`, `max_resource`, and `move_speed`.
-3. **Extension Encoding:** Return `(EntityCore, game_ext: bytes)` where `EntityCore` initializes `logout_fuse_ticks = None` (engine-owned) and `game_ext` encodes [`ArpgEntityExt`](../../../schemas/templates/arpg/stats.yaml) (`game_schema_version = 6`) initialized with `character_id`, `monster_type_id = 0`, `hp = max_hp`, `barrier_hp = 0`, `resource = max_resource`, `level`, `faction_id`, `is_dead = false`, `base_move_speed`, `base_weight`, `base_hp_regen_per_tick`, `base_resource_regen_per_tick`, `base_attack_damage`, `cast_seq = 0`, compiled `offensive` / `defensive` / `secondary`, empty `active_effects`, empty `cooldowns`, `is_invulnerable = false`, `resurrect_window_ticks = None`, `active_cast = None`, `procs_this_tick = 0`, and `procs_last_tick = 0`.
+3. **Extension Encoding:** Return `(EntityCore, game_ext: bytes)` where `EntityCore` initializes `logout_fuse_ticks = None` (engine-owned) and `game_ext` encodes [`ArpgEntityExt`](../../../schemas/templates/arpg/stats.yaml) (`game_schema_version = 7`) initialized with `character_id`, `monster_type_id = 0`, `hp = max_hp`, `barrier_hp = 0`, `resource = max_resource`, `level`, `faction_id`, `is_dead = false`, `base_move_speed`, `base_weight`, `base_hp_regen_per_tick`, `base_resource_regen_per_tick`, `base_attack_damage`, `cast_seq = 0`, compiled `offensive` / `defensive` / `secondary`, empty `active_effects`, empty `cooldowns`, `is_invulnerable = false`, `resurrect_window_ticks = None`, `active_cast = None`, `procs_this_tick = 0`, and `procs_last_tick = 0`.
 
 ### 2.3 Save Boundary, Death/Respawn & Crash Reconciliation
 
@@ -44,7 +44,7 @@ During the engine Spawn Handshake ([`spawn-handshake.md`](../../../engine/meta-p
 
 ## 3. Event-Driven Progression (`handle_hard_event`)
 
-Meta Progression and Quest services subscribe to `hard_state.arbiter.{arbiter_id}` ([`event-bus-and-dlq.md`](../../../engine/meta-platform/event-bus-and-dlq.md)) and process [`ArpgHardEvent`](../../../schemas/templates/arpg/hard_events.yaml) variants inside `handle_hard_event`:
+Meta Progression and Quest services subscribe to `sma.stack.{stack_id}.hard_state` ([`event-bus-and-dlq.md`](../../../engine/meta-platform/event-bus-and-dlq.md)) and process [`ArpgHardEvent`](../../../schemas/templates/arpg/hard_events.yaml) variants inside `handle_hard_event`:
 
 | `ArpgHardEvent` Variant | Progression Service Action | Quest & Achievement Action |
 | :--- | :--- | :--- |

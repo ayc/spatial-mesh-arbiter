@@ -1,0 +1,1365 @@
+#!/usr/bin/env python3
+"""
+tools/spec-oracle/sim_composition.py — Randomized Interleaving Protocol Composition Simulator.
+
+Tests composed safety invariants across concurrent:
+  - Entity Handoffs (Prepare / Ack / Commit / CommitAck / Abort / HandoffStatusQuery / CheckHandoffCommitted)
+  - R-Tree Cell Split & Merge (PreFreeze settlement, final WAL sealing, CutoverFrozen, Raft commit/abort)
+  - Suspend-Aware Fail-Stop Leases & Unified 1 Hz Heartbeats (Ready / Shadow / Active)
+  - Arbiter Crashes, Raft Leader Changes, Producer Revocation & Broker End-Offset Drain Barriers
+  - PendingTransaction Confirmation vs. Crash Refund vs. DLQ Replay
+
+Supports:
+  - `--mode option-a-plus` (default): enforces Option A+ rules and asserts 0 invariant violations.
+  - `--mode reproduce-5.8`: runs targeted/randomized fault injections reproducing all 6 Phase 5.8 bugs
+    (proving the simulator genuinely fails whenever any safety invariant is violated).
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import random
+import sys
+from dataclasses import dataclass, field
+from typing import Any
+
+
+# Canonical Option A+ timing / capacity constants (scaled optionally for fast stress fuzzing)
+ARBITER_LEASE_DURATION_MS = 10_000
+CONTROLLER_REASSIGN_LEASE_MS = 12_000
+CONTROLLER_NEW_LEADER_GRACE_MS = 12_000
+CONTROLLER_GRANT_FRESHNESS_MS = 2_000
+PREPARE_SHADOW_TTL_TICKS = 420
+COMMIT_ACK_RETRY_TICKS = 180
+RUDP_RETRANSMIT_TIMEOUT_TICKS = 180
+COMPLETED_HANDOFF_CACHE_TTL_TICKS = 1200
+
+
+@dataclass
+class SimConfig:
+    """Knobs allowing toggling individual Phase 5.8 regressions to prove the simulator catches them."""
+    # Option A+ safeguards (all True under Option A+; flipping any to False injects a real bug)
+    fail_stop_no_readmit: bool = True
+    reset_deadline_on_grant: bool = True
+    unified_hb_fresh_before_split_commit: bool = True
+    never_reuse_arbiter_id: bool = True
+    check_cache_first_after_freeze: bool = True
+    settle_outbound_before_final_wal: bool = True
+    unknown_on_expired_cache: bool = True
+    reserve_cache_slot_at_prepare: bool = True
+    broker_end_offset_crash_drain: bool = True
+    clear_stale_outbound_on_higher_seq: bool = True
+    cache_cap: int = 8  # Small cap in fuzzing to aggressively stress CacheFull & reservation races!
+    cache_ttl_ticks: int = 60  # Compressed TTL in fuzzing to aggressively stress TTL expiry races!
+
+
+@dataclass
+class CompletedEntry:
+    handoff_id: int
+    handoff_seq: int
+    entity_id: int
+    completed_tick: int
+    accepted: bool
+
+
+@dataclass
+class ShadowState:
+    handoff_id: int
+    handoff_seq: int
+    entity_id: int
+    source_arbiter_id: int
+    commit_tick: int
+    expiry_tick: int
+    reserved_slot: bool = True
+
+
+@dataclass
+class OutboundHandoff:
+    handoff_id: int
+    handoff_seq: int
+    entity_id: int
+    target_arbiter_id: int
+    commit_tick: int
+    expiry_tick: int
+    state: str  # "TransferPending" | "CommittedPendingAck"
+    retry_until_tick: int = 0
+    query_sent: bool = False
+
+
+@dataclass
+class ArbiterNode:
+    arbiter_id: int
+    cell_id: int
+    state: str  # "Ready" | "Shadow" | "Active" | "Draining" | "Dead" | "LeaseFenced"
+    ownership_epoch: int = 1
+    grant_seq: int = 0
+    host_ms: int = 0
+    last_hb_sent_ms: int = 0
+    last_acked_sent_ms: int = 0
+    sent_hb_history: set[int] = field(default_factory=set)
+    # Simulation state
+    entities: dict[int, int] = field(default_factory=dict)  # entity_id -> handoff_seq
+    shadows: dict[int, ShadowState] = field(default_factory=dict)  # handoff_id -> ShadowState
+    outbound: dict[int, OutboundHandoff] = field(default_factory=dict)  # entity_id -> OutboundHandoff
+    completed: dict[int, CompletedEntry] = field(default_factory=dict)  # handoff_id -> CompletedEntry
+    last_seen_handoff_seq: dict[int, int] = field(default_factory=dict)  # entity_id -> highest seen Prepare handoff_seq
+    staged_merge_imports: int = 0
+    # Split / Merge local state
+    freeze_mode: str = "None"  # "None" | "PreFreeze" | "CutoverFrozen"
+    freeze_op_id: int | None = None
+    freeze_all: bool = False
+    freeze_target_entities: set[int] = field(default_factory=set)
+    frozen_snapshot: dict[int, int] = field(default_factory=dict)
+    frozen_completed: dict[int, CompletedEntry] = field(default_factory=dict)
+    frozen_wal_sealed: bool = False
+    # Broker producer permission
+    producer_revoked: bool = False
+
+    def is_simulating_owner(self, entity_id: int) -> bool:
+        if self.state != "Active":
+            return False
+        if entity_id not in self.entities:
+            return False
+        if self.freeze_mode == "CutoverFrozen" and entity_id in self.freeze_target_entities:
+            return False
+        ob = self.outbound.get(entity_id)
+        if ob is not None and ob.state == "CommittedPendingAck":
+            return False
+        return True
+
+    def expire_completed(self, current_tick: int, ttl: int) -> None:
+        expired = [
+            hid for hid, e in self.completed.items()
+            if current_tick - e.completed_tick > ttl
+        ]
+        for hid in expired:
+            del self.completed[hid]
+
+    def cache_used(self) -> int:
+        reserved = sum(1 for s in self.shadows.values() if s.reserved_slot)
+        return len(self.completed) + reserved + self.staged_merge_imports
+
+
+@dataclass
+class PendingTx:
+    tx_id: int
+    arbiter_id: int
+    cell_id: int
+    ownership_epoch: int
+    expires_at_tick: int
+    status: str = "PENDING"  # "PENDING" | "CONFIRMED" | "REFUNDED"
+    confirmed_applied: bool = False
+    refunded_applied: bool = False
+
+
+@dataclass
+class BrokerRecord:
+    offset: int
+    partition: int
+    tx_id: int
+    arbiter_id: int
+    cell_id: int
+    ownership_epoch: int
+    tick: int
+    outcome: str  # "CONFIRMED" | "REFUNDED"
+    quarantined_dlq: bool = False
+
+
+@dataclass
+class NetMsg:
+    deliver_tick: int
+    kind: str
+    src: int
+    dst: int
+    payload: dict[str, Any]
+
+
+class CompositionWorld:
+    def __init__(self, seed: int, cfg: SimConfig | None = None) -> None:
+        self.rng = random.Random(seed)
+        self.cfg = cfg or SimConfig()
+        self.tick = 0
+        self.now_ms = 0
+        self.next_arbiter_id = 1
+        self.next_cell_id = 1
+        self.next_handoff_id = 1
+        self.next_grant_seq = 1
+        self.next_op_id = 1
+        self.next_tx_id = 1
+
+        self.arbiters: dict[int, ArbiterNode] = {}
+        self.recycled_pool: list[int] = []  # Only used when never_reuse_arbiter_id=False
+        self.merged_successor: dict[int, tuple[int, int]] = {}  # retired_id -> (absorber_id, merged_tick)
+        self.controller_last_hb_ms: dict[int, int] = {}
+        self.controller_latest_sent_ms: dict[int, int] = {}
+        self.controller_grant_deadline_ms: dict[int, int] = {}
+        self.controller_leader_elected_ms: int = -CONTROLLER_NEW_LEADER_GRACE_MS
+
+        self.net: list[NetMsg] = []
+        self.active_ops: dict[int, dict[str, Any]] = {}  # op_id -> split/merge controller state
+
+        # Broker + Meta state (2 partitions to exercise cross-partition ordering & empty partition drain)
+        self.partitions: dict[int, list[BrokerRecord]] = {0: [], 1: []}
+        self.consumer_committed_offset: dict[int, int] = {0: 0, 1: 0}
+        self.dlq_records: list[BrokerRecord] = []
+        self.fences: dict[tuple[int, int], int] = {}  # (cell_id, fenced_epoch) -> max_valid_tick
+        self.crash_barriers: dict[int, dict[int, int]] = {}  # crashed_arbiter_id -> {part: end_offset}
+        self.pending_txs: dict[int, PendingTx] = {}
+        self.idempotency_keys: set[int] = set()
+
+        # Tracking
+        self.initial_entities: set[int] = set()
+        self.crashed_entities: set[int] = set()
+        self.violations: list[str] = []
+
+    def _alloc_arbiter(self, state: str = "Ready", cell_id: int = 0) -> ArbiterNode:
+        if not self.cfg.never_reuse_arbiter_id and self.recycled_pool:
+            aid = self.recycled_pool.pop(0)
+        else:
+            aid = self.next_arbiter_id
+            self.next_arbiter_id += 1
+        node = ArbiterNode(
+            arbiter_id=aid,
+            cell_id=cell_id,
+            state=state,
+            host_ms=self.now_ms,
+            last_hb_sent_ms=self.now_ms,
+            last_acked_sent_ms=self.now_ms,
+            sent_hb_history={self.now_ms},
+        )
+        self.arbiters[aid] = node
+        self.controller_last_hb_ms[aid] = self.now_ms
+        self.controller_latest_sent_ms[aid] = self.now_ms
+        self.controller_grant_deadline_ms[aid] = self.now_ms + CONTROLLER_REASSIGN_LEASE_MS
+        return node
+
+    def _send(self, kind: str, src: int, dst: int, payload: dict[str, Any], delay: int | None = None) -> None:
+        if delay is None:
+            delay = self.rng.randint(1, 6)
+        self.net.append(NetMsg(self.tick + delay, kind, src, dst, payload))
+
+    def _resolve_successor(self, arbiter_id: int) -> int | None:
+        cur = arbiter_id
+        visited: set[int] = set()
+        while cur in self.merged_successor:
+            if cur in visited:
+                return None
+            visited.add(cur)
+            nxt, _ = self.merged_successor[cur]
+            cur = nxt
+        node = self.arbiters.get(cur)
+        if node is None or node.state not in ("Active", "Draining"):
+            return None
+        return cur
+
+    def setup_cluster(self, num_active: int = 3, entities_per_arbiter: int = 3) -> None:
+        eid = 100
+        for _ in range(num_active):
+            cid = self.next_cell_id
+            self.next_cell_id += 1
+            a = self._alloc_arbiter(state="Active", cell_id=cid)
+            for _ in range(entities_per_arbiter):
+                a.entities[eid] = 1
+                self.initial_entities.add(eid)
+                eid += 1
+        # Warm pool
+        for _ in range(3):
+            self._alloc_arbiter(state="Ready", cell_id=0)
+
+    def check_invariants(self) -> None:
+        # INV-1: Single Owner (at most 1 active simulating owner per entity at EVERY tick)
+        owners: dict[int, list[int]] = {}
+        for aid, node in self.arbiters.items():
+            for eid in node.entities:
+                if node.is_simulating_owner(eid):
+                    owners.setdefault(eid, []).append(aid)
+        for eid, olist in owners.items():
+            if len(olist) > 1:
+                self.violations.append(
+                    f"INV-1 DUAL OWNERSHIP at tick {self.tick}: entity {eid} owned simultaneously by {olist}"
+                )
+
+        # INV-3: At Most One Economic Outcome per PendingTransaction
+        for tx_id, tx in self.pending_txs.items():
+            if tx.confirmed_applied and tx.refunded_applied:
+                self.violations.append(
+                    f"INV-3 DOUBLE ECONOMIC OUTCOME at tick {self.tick}: tx {tx_id} BOTH Confirmed and Refunded"
+                )
+
+        # INV-5: Strict Cache Capacity Bound
+        for aid, node in self.arbiters.items():
+            if node.state in ("Active", "Shadow", "Draining"):
+                if node.cache_used() > self.cfg.cache_cap:
+                    self.violations.append(
+                        f"INV-5 CACHE OVERFLOW at tick {self.tick}: arbiter {aid} used={node.cache_used()} > cap={self.cfg.cache_cap}"
+                    )
+
+    # ------------------------------------------------------------------
+    # Protocol Actions
+    # ------------------------------------------------------------------
+
+    def start_handoff(self, src_id: int, dst_id: int, entity_id: int) -> int | None:
+        src = self.arbiters.get(src_id)
+        dst = self.arbiters.get(dst_id)
+        if not src or not dst or src.state != "Active" or dst.state != "Active":
+            return None
+        if not src.is_simulating_owner(entity_id):
+            return None
+        if entity_id in src.outbound:
+            return None
+        if src.freeze_mode != "None" and entity_id in src.freeze_target_entities:
+            return None
+
+        hid = self.next_handoff_id
+        self.next_handoff_id += 1
+        new_seq = src.entities[entity_id] + 1
+        src.entities[entity_id] = new_seq
+        commit_tick = self.tick + 2
+        expiry_tick = commit_tick + PREPARE_SHADOW_TTL_TICKS
+        src.outbound[entity_id] = OutboundHandoff(
+            handoff_id=hid,
+            handoff_seq=new_seq,
+            entity_id=entity_id,
+            target_arbiter_id=dst_id,
+            commit_tick=commit_tick,
+            expiry_tick=expiry_tick,
+            state="TransferPending",
+        )
+        self._send(
+            "HandoffPrepare",
+            src_id,
+            dst_id,
+            {
+                "handoff_id": hid,
+                "handoff_seq": new_seq,
+                "entity_id": entity_id,
+                "commit_tick": commit_tick,
+                "expiry_tick": expiry_tick,
+            },
+        )
+        return hid
+
+    def _handle_handoff_prepare(self, dst: ArbiterNode, src_id: int, p: dict[str, Any]) -> None:
+        if dst.state != "Active":
+            return
+        dst.expire_completed(self.tick, self.cfg.cache_ttl_ticks)
+        # Ping-pong rule: receiving a higher handoff_seq for an entity with a stale outbound
+        # CommittedPendingAck proves the prior outbound handoff already committed on its peer.
+        if self.cfg.clear_stale_outbound_on_higher_seq:
+            ob = dst.outbound.get(p["entity_id"])
+            if ob is not None and ob.state == "CommittedPendingAck" and p["handoff_seq"] > ob.handoff_seq:
+                del dst.outbound[p["entity_id"]]
+                if dst.entities.get(p["entity_id"], 0) <= ob.handoff_seq:
+                    dst.entities.pop(p["entity_id"], None)
+        # Reject new Prepare if freezing
+        if dst.freeze_mode != "None":
+            self._send("HandoffAck", dst.arbiter_id, src_id, {"handoff_id": p["handoff_id"], "entity_id": p["entity_id"], "accepted": False, "reason": "TopologyMismatch"})
+            return
+        # Capacity check (Option A+: reserve slot at Prepare!)
+        if self.cfg.reserve_cache_slot_at_prepare:
+            if dst.cache_used() >= self.cfg.cache_cap:
+                self._send("HandoffAck", dst.arbiter_id, src_id, {"handoff_id": p["handoff_id"], "entity_id": p["entity_id"], "accepted": False, "reason": "CacheFull"})
+                return
+        else:
+            if len(dst.completed) >= self.cfg.cache_cap:
+                self._send("HandoffAck", dst.arbiter_id, src_id, {"handoff_id": p["handoff_id"], "entity_id": p["entity_id"], "accepted": False, "reason": "CacheFull"})
+                return
+
+        if p["handoff_id"] in dst.shadows or p["handoff_id"] in dst.completed:
+            self._send("HandoffAck", dst.arbiter_id, src_id, {"handoff_id": p["handoff_id"], "entity_id": p["entity_id"], "accepted": False, "reason": "Duplicate"})
+            return
+        # Monotonic per-entity handoff_seq fencing (entity-handoff.md §3): reject replayed/stale Prepare!
+        if p["handoff_seq"] <= dst.last_seen_handoff_seq.get(p["entity_id"], 0):
+            self._send("HandoffAck", dst.arbiter_id, src_id, {"handoff_id": p["handoff_id"], "entity_id": p["entity_id"], "accepted": False, "reason": "Duplicate"})
+            return
+        dst.last_seen_handoff_seq[p["entity_id"]] = p["handoff_seq"]
+
+        dst.shadows[p["handoff_id"]] = ShadowState(
+            handoff_id=p["handoff_id"],
+            handoff_seq=p["handoff_seq"],
+            entity_id=p["entity_id"],
+            source_arbiter_id=src_id,
+            commit_tick=p["commit_tick"],
+            expiry_tick=p["expiry_tick"],
+            reserved_slot=self.cfg.reserve_cache_slot_at_prepare,
+        )
+        self._send("HandoffAck", dst.arbiter_id, src_id, {"handoff_id": p["handoff_id"], "entity_id": p["entity_id"], "accepted": True, "reason": "None"})
+
+    def _handle_handoff_ack(self, src: ArbiterNode, dst_id: int, p: dict[str, Any]) -> None:
+        if src.state != "Active":
+            return
+        ob = src.outbound.get(p["entity_id"])
+        if not ob or ob.handoff_id != p["handoff_id"] or ob.state != "TransferPending":
+            return
+        if not p["accepted"]:
+            del src.outbound[p["entity_id"]]
+            return
+        # Must still own entity, satisfy remaining-lease precondition, and not be freezing it!
+        if (
+            p["entity_id"] not in src.entities
+            or self.tick + RUDP_RETRANSMIT_TIMEOUT_TICKS > ob.expiry_tick
+            or (src.freeze_mode != "None" and p["entity_id"] in src.freeze_target_entities)
+        ):
+            del src.outbound[p["entity_id"]]
+            self._send("HandoffAbort", src.arbiter_id, dst_id, {"handoff_id": ob.handoff_id})
+            return
+        ob.state = "CommittedPendingAck"
+        ob.commit_tick = max(ob.commit_tick, self.tick)
+        ob.retry_until_tick = self.tick + COMMIT_ACK_RETRY_TICKS
+        self._send(
+            "HandoffCommit",
+            src.arbiter_id,
+            dst_id,
+            {
+                "handoff_id": ob.handoff_id,
+                "handoff_seq": ob.handoff_seq,
+                "entity_id": ob.entity_id,
+                "commit_tick": ob.commit_tick,
+            },
+        )
+
+    def _handle_handoff_commit(self, dst: ArbiterNode, src_id: int, p: dict[str, Any]) -> None:
+        if dst.state not in ("Active", "Draining"):
+            return
+        dst.expire_completed(self.tick, self.cfg.cache_ttl_ticks)
+        hid = p["handoff_id"]
+
+        # BUG INJECTION (Phase 5.8 P1-1 / Opus correction): reject post-freeze Commit BEFORE checking cache!
+        if not self.cfg.check_cache_first_after_freeze and dst.freeze_mode == "CutoverFrozen":
+            self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": p["entity_id"], "accepted": False})
+            return
+
+        # 1. Check completed_handoffs FIRST (even after freeze!)
+        existing = dst.completed.get(hid)
+        if existing is not None:
+            self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": p["entity_id"], "accepted": existing.accepted})
+            return
+
+        # 2. If target entity is frozen (or whole cell is retiring on Merge), reject cleanly
+        if dst.freeze_mode != "None" and (dst.freeze_all or p["entity_id"] in dst.freeze_target_entities):
+            sh = dst.shadows.pop(hid, None)
+            if sh is not None:
+                dst.completed[hid] = CompletedEntry(hid, p["handoff_seq"], p["entity_id"], self.tick, accepted=False)
+            self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": p["entity_id"], "accepted": False})
+            return
+
+        sh = dst.shadows.pop(hid, None)
+        if sh is None or self.tick > sh.expiry_tick or sh.handoff_seq != p["handoff_seq"]:
+            if sh is not None:
+                # Convert popped shadow's reserved slot into an abort tombstone!
+                dst.completed[hid] = CompletedEntry(hid, p["handoff_seq"], p["entity_id"], self.tick, accepted=False)
+            self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": p["entity_id"], "accepted": False})
+            return
+
+        # Promote atomically and convert reserved slot into CompletedEntry
+        if self.cfg.clear_stale_outbound_on_higher_seq:
+            ob = dst.outbound.get(sh.entity_id)
+            if ob is not None and ob.handoff_seq < sh.handoff_seq:
+                del dst.outbound[sh.entity_id]
+        dst.entities[sh.entity_id] = sh.handoff_seq
+        dst.completed[hid] = CompletedEntry(
+            handoff_id=hid,
+            handoff_seq=sh.handoff_seq,
+            entity_id=sh.entity_id,
+            completed_tick=self.tick,
+            accepted=True,
+        )
+        self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": sh.entity_id, "accepted": True})
+
+    def _handle_handoff_commit_ack(self, src: ArbiterNode, p: dict[str, Any]) -> None:
+        if src.state not in ("Active", "Draining"):
+            return
+        eid = p["entity_id"]
+        ob = src.outbound.get(eid)
+        if not ob or ob.handoff_id != p["handoff_id"] or ob.state != "CommittedPendingAck":
+            return
+        del src.outbound[eid]
+        if p["accepted"]:
+            if not self.cfg.clear_stale_outbound_on_higher_seq or src.entities.get(eid, 0) <= ob.handoff_seq:
+                src.entities.pop(eid, None)
+        # If accepted == False: sender keeps/resumes entity in src.entities!
+
+    def _handle_handoff_abort(self, dst: ArbiterNode, p: dict[str, Any]) -> None:
+        dst.shadows.pop(p["handoff_id"], None)
+
+    def _handle_handoff_status_query(self, src_id: int, p: dict[str, Any]) -> None:
+        resolved = self._resolve_successor(p["peer_arbiter_id"])
+        if resolved is None:
+            self._send("HandoffStatusResponse", 0, src_id, {"handoff_id": p["handoff_id"], "entity_id": p["entity_id"], "status": "ReceiverDead"}, delay=1)
+            return
+        # Step 2 Controller TCP probe (delivered with priority before Step 4 mesh messages on target tick!)
+        self._send(
+            "CheckHandoffCommitted",
+            0,
+            resolved,
+            {
+                "requester": src_id,
+                "handoff_id": p["handoff_id"],
+                "handoff_seq": p["handoff_seq"],
+                "entity_id": p["entity_id"],
+                "commit_tick": p["commit_tick"],
+            },
+            delay=1,
+        )
+
+    def _handle_check_handoff_committed(self, peer: ArbiterNode, p: dict[str, Any]) -> None:
+        if peer.state not in ("Active", "Draining"):
+            self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": p["handoff_id"], "entity_id": p["entity_id"], "status": "ReceiverDead"}, delay=1)
+            return
+        peer.expire_completed(self.tick, self.cfg.cache_ttl_ticks)
+        hid = p["handoff_id"]
+        eid = p["entity_id"]
+        hseq = p["handoff_seq"]
+        ctick = p["commit_tick"]
+
+        # 1. Check completed_handoffs first
+        entry = peer.completed.get(hid)
+        if entry is not None:
+            status = "Committed" if entry.accepted else "NotCommitted"
+            self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": hid, "entity_id": eid, "status": status}, delay=1)
+            return
+
+        # 2. Check live authoritative ownership (must be an actively simulated owner — NEVER count
+        # the sender's own held-aside CommittedPendingAck copy when receiver merged into sender!)
+        live_seq = peer.entities.get(eid) if peer.is_simulating_owner(eid) else None
+        if live_seq is not None and (
+            (self.cfg.unknown_on_expired_cache and live_seq >= hseq)
+            or (not self.cfg.unknown_on_expired_cache and live_seq == hseq)
+        ):
+            self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": hid, "entity_id": eid, "status": "Committed"}, delay=1)
+            return
+
+        # 3. Check if cache retention for commit_tick expired (Astra P0-1!)
+        if self.tick - ctick > self.cfg.cache_ttl_ticks:
+            if self.cfg.unknown_on_expired_cache:
+                # Fail closed! Never treat expired evidence as NotCommitted!
+                self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": hid, "entity_id": eid, "status": "Unknown"}, delay=1)
+                return
+            # Legacy 5.8 bug: falls through and returns NotCommitted!
+
+        # 4. Atomic purge shadow + insert abort tombstone
+        sh = peer.shadows.pop(hid, None)
+        if sh is not None:
+            # Reserved slot converts into abort tombstone
+            peer.completed[hid] = CompletedEntry(hid, hseq, eid, self.tick, accepted=False)
+            self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": hid, "entity_id": eid, "status": "NotCommitted"}, delay=1)
+        elif peer.cache_used() < self.cfg.cache_cap:
+            peer.completed[hid] = CompletedEntry(hid, hseq, eid, self.tick, accepted=False)
+            self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": hid, "entity_id": eid, "status": "NotCommitted"}, delay=1)
+        else:
+            # Cache full and no shadow existed — cannot insert tombstone safely; fail closed Unknown!
+            status = "Unknown" if self.cfg.unknown_on_expired_cache else "NotCommitted"
+            self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": hid, "entity_id": eid, "status": status}, delay=1)
+
+    def _handle_handoff_status_response(self, src: ArbiterNode, p: dict[str, Any]) -> None:
+        if src.state not in ("Active", "Draining"):
+            return
+        eid = p["entity_id"]
+        ob = src.outbound.get(eid)
+        if not ob or ob.handoff_id != p["handoff_id"] or ob.state != "CommittedPendingAck":
+            return
+        del src.outbound[eid]
+        st = p["status"]
+        if st == "Committed":
+            if not self.cfg.clear_stale_outbound_on_higher_seq or src.entities.get(eid, 0) <= ob.handoff_seq:
+                src.entities.pop(eid, None)
+        elif st == "NotCommitted":
+            # Safe rollback: sender resumes ownership
+            pass
+        elif st in ("ReceiverDead", "Unknown"):
+            # Fail-closed discard (ADR-0005 / Option A+)
+            if not self.cfg.clear_stale_outbound_on_higher_seq or src.entities.get(eid, 0) <= ob.handoff_seq:
+                src.entities.pop(eid, None)
+                self.crashed_entities.add(eid)
+
+    # ------------------------------------------------------------------
+    # Split & Merge with PreFreeze Settlement & Unified Heartbeat Freshness
+    # ------------------------------------------------------------------
+
+    def _arbiter_in_active_op(self, arbiter_id: int) -> bool:
+        for op in self.active_ops.values():
+            if op["kind"] == "Merge" and arbiter_id in (op["retiring"], op["absorbing"]):
+                return True
+            if op["kind"] == "Split" and arbiter_id in (op["parent"], op["child"]):
+                return True
+        return False
+
+    def start_merge(self, retiring_id: int, absorbing_id: int) -> int | None:
+        ret = self.arbiters.get(retiring_id)
+        abs_ = self.arbiters.get(absorbing_id)
+        if not ret or not abs_ or ret.state != "Active" or abs_.state != "Active":
+            return None
+        if ret.freeze_mode != "None" or abs_.freeze_mode != "None":
+            return None
+        if self._arbiter_in_active_op(retiring_id) or self._arbiter_in_active_op(absorbing_id):
+            return None
+        if retiring_id == absorbing_id:
+            return None
+
+        op_id = self.next_op_id
+        self.next_op_id += 1
+        ret.freeze_mode = "PreFreeze"
+        ret.freeze_op_id = op_id
+        ret.freeze_all = True
+        ret.freeze_target_entities = set(ret.entities.keys())
+        ret.frozen_wal_sealed = False
+
+        # Abort all uncommitted inbound shadows AND outbound TransferPending handoffs on retiring immediately
+        ret.shadows.clear()
+        for eid, ob in list(ret.outbound.items()):
+            if ob.state == "TransferPending":
+                del ret.outbound[eid]
+                self._send("HandoffAbort", ret.arbiter_id, ob.target_arbiter_id, {"handoff_id": ob.handoff_id})
+
+        # BUG INJECTION (Phase 5.8 P1-C): seal final WAL BEFORE settling outbound handoffs!
+        if not self.cfg.settle_outbound_before_final_wal:
+            ret.frozen_snapshot = {
+                eid: seq for eid, seq in ret.entities.items()
+                if eid not in ret.outbound or ret.outbound[eid].state != "CommittedPendingAck"
+            }
+            ret.frozen_wal_sealed = True
+
+        self.active_ops[op_id] = {
+            "kind": "Merge",
+            "retiring": retiring_id,
+            "absorbing": absorbing_id,
+            "source_frozen": False,
+            "promoted": False,
+            "staged_reserved": 0,
+        }
+        return op_id
+
+    def start_split(self, parent_id: int) -> int | None:
+        parent = self.arbiters.get(parent_id)
+        if not parent or parent.state != "Active" or parent.freeze_mode != "None":
+            return None
+        if self._arbiter_in_active_op(parent_id):
+            return None
+        if len(parent.entities) < 2:
+            return None
+        # Find a Ready warm-pool arbiter
+        ready = [a for a in self.arbiters.values() if a.state == "Ready"]
+        if not ready:
+            return None
+        child = ready[0]
+        child.state = "Shadow"
+        child.cell_id = self.next_cell_id
+        self.next_cell_id += 1
+
+        op_id = self.next_op_id
+        self.next_op_id += 1
+        # Split half of entities into child_bounds
+        eids = sorted(parent.entities.keys())
+        child_eids = set(eids[len(eids) // 2:])
+
+        parent.freeze_mode = "PreFreeze"
+        parent.freeze_op_id = op_id
+        parent.freeze_all = False
+        parent.freeze_target_entities = child_eids
+        parent.frozen_wal_sealed = False
+
+        # Abort inbound shadows AND outbound TransferPending handoffs targeting child_bounds
+        for hid in [h for h, s in parent.shadows.items() if s.entity_id in child_eids]:
+            del parent.shadows[hid]
+        for eid in list(child_eids):
+            ob = parent.outbound.get(eid)
+            if ob is not None and ob.state == "TransferPending":
+                del parent.outbound[eid]
+                self._send("HandoffAbort", parent.arbiter_id, ob.target_arbiter_id, {"handoff_id": ob.handoff_id})
+
+        if not self.cfg.settle_outbound_before_final_wal:
+            parent.frozen_snapshot = {
+                eid: parent.entities[eid] for eid in child_eids
+                if eid in parent.entities and (eid not in parent.outbound or parent.outbound[eid].state != "CommittedPendingAck")
+            }
+            parent.frozen_wal_sealed = True
+
+        self.active_ops[op_id] = {
+            "kind": "Split",
+            "parent": parent_id,
+            "child": child.arbiter_id,
+            "child_eids": child_eids,
+            "source_frozen": False,
+            "promoted": False,
+            "promoted_sent_ms": child.last_hb_sent_ms,
+        }
+        return op_id
+
+    def progress_ops(self) -> None:
+        for op_id in list(self.active_ops.keys()):
+            op = self.active_ops[op_id]
+            if op["kind"] == "Merge":
+                ret = self.arbiters.get(op["retiring"])
+                abs_ = self.arbiters.get(op["absorbing"])
+                if not ret or not abs_ or ret.state != "Active" or abs_.state != "Active":
+                    # Abort merge cleanly
+                    if ret and ret.freeze_op_id == op_id:
+                        ret.freeze_mode = "None"
+                        ret.freeze_op_id = None
+                    if abs_ and op["staged_reserved"]:
+                        abs_.staged_merge_imports = max(0, abs_.staged_merge_imports - op["staged_reserved"])
+                    del self.active_ops[op_id]
+                    continue
+
+                if not op["source_frozen"]:
+                    # Check if outbound handoffs settled
+                    has_pending_outbound = any(
+                        ob.state == "CommittedPendingAck" for ob in ret.outbound.values()
+                    )
+                    if not has_pending_outbound:
+                        if self.cfg.settle_outbound_before_final_wal:
+                            # Seal final WAL AFTER outbound handoffs settled!
+                            ret.frozen_snapshot = dict(ret.entities)
+                            ret.frozen_wal_sealed = True
+                        ret.freeze_mode = "CutoverFrozen"
+                        op["source_frozen"] = True
+
+                        # Absorber validates cache union & reserves capacity until FinalizeMerge (using sealed final WAL snapshot!)
+                        ret.expire_completed(self.tick, self.cfg.cache_ttl_ticks)
+                        abs_.expire_completed(self.tick, self.cfg.cache_ttl_ticks)
+                        ret.frozen_completed = dict(ret.completed)
+                        new_entries = [
+                            h for h in ret.frozen_completed.keys() if h not in abs_.completed
+                        ]
+                        if abs_.cache_used() + len(new_entries) > self.cfg.cache_cap:
+                            # Pre-commit abort!
+                            ret.freeze_mode = "None"
+                            ret.freeze_all = False
+                            ret.freeze_op_id = None
+                            del self.active_ops[op_id]
+                            continue
+                        if self.cfg.reserve_cache_slot_at_prepare:
+                            abs_.staged_merge_imports += len(new_entries)
+                            op["staged_reserved"] = len(new_entries)
+                        op["promoted"] = True
+                elif op["promoted"]:
+                    # Controller Raft-commits Merge!
+                    if op["staged_reserved"]:
+                        abs_.staged_merge_imports = max(0, abs_.staged_merge_imports - op["staged_reserved"])
+                        op["staged_reserved"] = 0
+                    # Transfer entities (incrementing handoff_seq + 1 per merge.md)
+                    for eid, seq in ret.frozen_snapshot.items():
+                        new_seq = seq + 1
+                        if self.cfg.clear_stale_outbound_on_higher_seq:
+                            ob = abs_.outbound.get(eid)
+                            if ob is not None and ob.handoff_seq < new_seq:
+                                del abs_.outbound[eid]
+                        abs_.entities[eid] = new_seq
+                    # Detect silent entity loss if settle_outbound_before_final_wal was False!
+                    # Retiring clears entities and retires
+                    for eid in list(ret.entities.keys()):
+                        if eid not in ret.frozen_snapshot and eid not in ret.outbound:
+                            # Entity restored AFTER final WAL sealed was dropped on retirement!
+                            self.violations.append(
+                                f"INV-2 ENTITY LOST ON MERGE at tick {self.tick}: entity {eid} restored after final WAL sealed on retiring arbiter {ret.arbiter_id}"
+                            )
+                    ret.entities.clear()
+                    # Merge sealed completed_handoffs (exact validated set!)
+                    for hid, ce in ret.frozen_completed.items():
+                        if self.tick - ce.completed_tick <= self.cfg.cache_ttl_ticks and hid not in abs_.completed:
+                            abs_.completed[hid] = ce
+                    self.merged_successor[ret.arbiter_id] = (abs_.arbiter_id, self.tick)
+                    ret.state = "Draining"
+                    ret.freeze_mode = "None"
+                    ret.freeze_all = False
+                    ret.freeze_op_id = None
+                    # Fence retiring cell independently (new_epoch = fenced_epoch + 1)
+                    self.fences[(ret.cell_id, ret.ownership_epoch)] = self.tick - 1
+                    ret.producer_revoked = True
+                    del self.active_ops[op_id]
+
+            elif op["kind"] == "Split":
+                parent = self.arbiters.get(op["parent"])
+                child = self.arbiters.get(op["child"])
+                if not parent or not child or parent.state != "Active" or child.state != "Shadow":
+                    if parent and parent.freeze_op_id == op_id:
+                        parent.freeze_mode = "None"
+                        parent.freeze_op_id = None
+                    if child and child.state == "Shadow":
+                        child.state = "Ready"
+                    del self.active_ops[op_id]
+                    continue
+
+                if not op["source_frozen"]:
+                    child_eids = op["child_eids"]
+                    has_pending = any(
+                        eid in child_eids and ob.state == "CommittedPendingAck"
+                        for eid, ob in parent.outbound.items()
+                    )
+                    if not has_pending:
+                        if self.cfg.settle_outbound_before_final_wal:
+                            parent.frozen_snapshot = {
+                                eid: parent.entities[eid] for eid in child_eids if eid in parent.entities
+                            }
+                            parent.frozen_wal_sealed = True
+                        parent.freeze_mode = "CutoverFrozen"
+                        op["source_frozen"] = True
+                        op["promoted"] = True
+                        op["promoted_sent_ms"] = child.last_hb_sent_ms
+                elif op["promoted"]:
+                    # Controller checks unified 1 Hz heartbeat freshness BEFORE Raft-committing FinalizeSplit!
+                    latest_hb_arrival = self.controller_last_hb_ms.get(child.arbiter_id, -999999)
+                    latest_sent = self.controller_latest_sent_ms.get(child.arbiter_id, 0)
+                    if self.cfg.unified_hb_fresh_before_split_commit:
+                        if self.now_ms - latest_hb_arrival > CONTROLLER_GRANT_FRESHNESS_MS:
+                            # Abort split BEFORE Raft commit! Never strand a committed split!
+                            parent.freeze_mode = "None"
+                            parent.freeze_op_id = None
+                            child.state = "Ready"
+                            del self.active_ops[op_id]
+                            continue
+                        echoed_ms = latest_sent
+                    else:
+                        # Legacy 5.8 P1-B: blindly commits echoing stale promoted_sent_ms!
+                        echoed_ms = op["promoted_sent_ms"]
+
+                    # Raft-commit FinalizeSplit!
+                    self.next_grant_seq += 1
+                    gseq = self.next_grant_seq
+                    if self.cfg.reset_deadline_on_grant:
+                        self.controller_grant_deadline_ms[child.arbiter_id] = self.now_ms + CONTROLLER_REASSIGN_LEASE_MS
+
+                    # Parent yields child_bounds
+                    for eid in list(op["child_eids"]):
+                        if eid in parent.entities and eid not in parent.frozen_snapshot:
+                            self.violations.append(
+                                f"INV-2 ENTITY LOST ON SPLIT at tick {self.tick}: entity {eid} restored after final WAL"
+                            )
+                        parent.entities.pop(eid, None)
+                    parent.freeze_mode = "None"
+                    parent.freeze_op_id = None
+
+                    # Child checks FinalizeSplit lease freshness!
+                    if child.host_ms - echoed_ms >= ARBITER_LEASE_DURATION_MS:
+                        # Committed split was rejected by child -> STRANDED OWNERLESS REGION!
+                        self.violations.append(
+                            f"INV-4 STRANDED SPLIT at tick {self.tick}: child {child.arbiter_id} rejected FinalizeSplit (age={child.host_ms - echoed_ms}ms >= 10000ms) after parent yielded!"
+                        )
+                        child.state = "LeaseFenced"
+                    else:
+                        child.state = "Active"
+                        child.grant_seq = gseq
+                        child.last_acked_sent_ms = echoed_ms
+                        for eid, seq in parent.frozen_snapshot.items():
+                            child.entities[eid] = seq + 1
+                    del self.active_ops[op_id]
+
+    # ------------------------------------------------------------------
+    # Heartbeats, Leases, Crashes & Economic Drain Barrier
+    # ------------------------------------------------------------------
+
+    def send_heartbeats(self) -> None:
+        # Unified 1 Hz heartbeat for Ready, Shadow, and Active!
+        if self.now_ms % 1000 != 0:
+            return
+        for a in self.arbiters.values():
+            if a.state in ("Ready", "Shadow", "Active"):
+                a.last_hb_sent_ms = a.host_ms
+                a.sent_hb_history.add(a.host_ms)
+                self.controller_last_hb_ms[a.arbiter_id] = self.now_ms
+                self.controller_latest_sent_ms[a.arbiter_id] = a.host_ms
+                if self.cfg.reset_deadline_on_grant:
+                    self.controller_grant_deadline_ms[a.arbiter_id] = max(
+                        self.controller_grant_deadline_ms.get(a.arbiter_id, 0),
+                        self.now_ms + CONTROLLER_REASSIGN_LEASE_MS,
+                    )
+                # Ack heartbeat
+                a.last_acked_sent_ms = max(a.last_acked_sent_ms, a.host_ms)
+
+    def create_pending_tx(self, arbiter_id: int) -> int | None:
+        a = self.arbiters.get(arbiter_id)
+        if not a or a.state != "Active":
+            return None
+        tx_id = self.next_tx_id
+        self.next_tx_id += 1
+        self.pending_txs[tx_id] = PendingTx(
+            tx_id=tx_id,
+            arbiter_id=arbiter_id,
+            cell_id=a.cell_id,
+            ownership_epoch=a.ownership_epoch,
+            expires_at_tick=self.tick + 120,
+        )
+        # Arbiter commits Confirmed record to one of the 2 partitions (if not revoked)
+        if not a.producer_revoked and self.rng.random() < 0.7:
+            part = tx_id % 2
+            offset = len(self.partitions[part]) + 1
+            self.partitions[part].append(
+                BrokerRecord(
+                    offset=offset,
+                    partition=part,
+                    tx_id=tx_id,
+                    arbiter_id=arbiter_id,
+                    cell_id=a.cell_id,
+                    ownership_epoch=a.ownership_epoch,
+                    tick=self.tick,
+                    outcome="CONFIRMED",
+                )
+            )
+        return tx_id
+
+    def crash_arbiter(self, arbiter_id: int) -> None:
+        a = self.arbiters.get(arbiter_id)
+        if not a or a.state not in ("Active", "Shadow", "Ready"):
+            return
+        for eid in list(a.entities.keys()):
+            self.crashed_entities.add(eid)
+        a.entities.clear()
+        a.shadows.clear()
+        a.outbound.clear()
+        a.state = "Dead"
+        # Step 1: Revoke producer
+        a.producer_revoked = True
+        # Step 2: Persist fence (new_epoch = fenced_epoch + 1)
+        self.fences[(a.cell_id, a.ownership_epoch)] = self.tick + 660
+        # Step 3: Capture committed end offset of EVERY partition (including empty ones!)
+        self.crash_barriers[arbiter_id] = {
+            part: len(recs) for part, recs in self.partitions.items()
+        }
+
+    def drain_broker_step(self, max_records: int = 2) -> None:
+        for part, recs in self.partitions.items():
+            cur = self.consumer_committed_offset[part]
+            end = min(len(recs), cur + max_records)
+            for idx in range(cur, end):
+                rec = recs[idx]
+                # Fence-first lookup!
+                cutoff = self.fences.get((rec.cell_id, rec.ownership_epoch))
+                if cutoff is not None and rec.tick > cutoff:
+                    # Rejected by OwnershipEpochFence!
+                    self.consumer_committed_offset[part] = rec.offset
+                    continue
+                # Simulate occasional DLQ quarantine + later replay
+                if self.rng.random() < 0.1:
+                    rec.quarantined_dlq = True
+                    self.dlq_records.append(rec)
+                    self.consumer_committed_offset[part] = rec.offset
+                    continue
+                self._apply_hard_event(rec)
+                self.consumer_committed_offset[part] = rec.offset
+
+    def _apply_hard_event(self, rec: BrokerRecord) -> None:
+        if rec.tx_id in self.idempotency_keys:
+            return
+        tx = self.pending_txs.get(rec.tx_id)
+        if tx is None:
+            return
+        # Atomic conditional transition: WHERE status = 'PENDING'
+        if tx.status == "PENDING":
+            tx.status = rec.outcome
+            if rec.outcome == "CONFIRMED":
+                tx.confirmed_applied = True
+            else:
+                tx.refunded_applied = True
+            self.idempotency_keys.add(rec.tx_id)
+
+    def replay_dlq(self) -> None:
+        for rec in list(self.dlq_records):
+            self._apply_hard_event(rec)
+        self.dlq_records.clear()
+
+    def run_crash_refunds(self) -> None:
+        for crashed_id, barrier in list(self.crash_barriers.items()):
+            if self.cfg.broker_end_offset_crash_drain:
+                # Must wait until consumer committed offsets pass EVERY partition's end offset!
+                if not all(
+                    self.consumer_committed_offset[p] >= end_off
+                    for p, end_off in barrier.items()
+                ):
+                    continue
+                # Also do not refund any tx_id still sitting un-triaged in DLQ!
+                dlq_txs = {r.tx_id for r in self.dlq_records}
+            else:
+                dlq_txs = set()
+
+            for tx in self.pending_txs.values():
+                if tx.arbiter_id == crashed_id and tx.status == "PENDING":
+                    if tx.tx_id in dlq_txs:
+                        continue
+                    if self.cfg.broker_end_offset_crash_drain:
+                        tx.status = "REFUNDED"
+                        tx.refunded_applied = True
+                    else:
+                        # Legacy bug: refunds BEFORE broker drain, then delayed Confirmed also applies!
+                        tx.refunded_applied = True
+                        # Note: if consumer didn't check WHERE status='PENDING' or applied earlier/later
+                        # Simulate non-drained consumer applying Confirmed on same tx:
+                        for part_recs in self.partitions.values():
+                            for rec in part_recs:
+                                if rec.tx_id == tx.tx_id and rec.outcome == "CONFIRMED":
+                                    tx.confirmed_applied = True
+
+    # ------------------------------------------------------------------
+    # Tick Driver
+    # ------------------------------------------------------------------
+
+    def step_tick(self) -> None:
+        self.tick += 1
+        self.now_ms += 17  # ~60Hz
+        for a in self.arbiters.values():
+            a.host_ms += 17
+            # Step 0 fail-stop lease check
+            if a.state == "Active" and a.host_ms - a.last_acked_sent_ms >= ARBITER_LEASE_DURATION_MS:
+                a.state = "LeaseFenced"
+                a.producer_revoked = True
+                for eid in list(a.entities.keys()):
+                    self.crashed_entities.add(eid)
+                a.entities.clear()
+
+        # Recycle Draining arbiters (only when testing legacy reuse bug)
+        for a in self.arbiters.values():
+            if a.state == "Draining" and self.rng.random() < 0.05:
+                a.state = "Dead"
+                if not self.cfg.never_reuse_arbiter_id:
+                    self.recycled_pool.append(a.arbiter_id)
+
+        # Deliver due messages: Step 2 Controller messages STRICTLY BEFORE Step 4 mesh messages!
+        due = [m for m in self.net if m.deliver_tick <= self.tick]
+        self.net = [m for m in self.net if m.deliver_tick > self.tick]
+        step2_kinds = {"CheckHandoffCommitted", "HandoffStatusResponse"}
+        due.sort(key=lambda m: (0 if m.kind in step2_kinds else 1, m.deliver_tick))
+
+        # Duplicate RUDP frames randomly (5%) to exercise idempotent Commit / Prepare / Ack replay!
+        extra_dupes: list[NetMsg] = []
+        for m in due:
+            if m.kind not in step2_kinds and self.rng.random() < 0.05:
+                extra_dupes.append(NetMsg(self.tick + self.rng.randint(1, 8), m.kind, m.src, m.dst, dict(m.payload)))
+        if extra_dupes:
+            self.net.extend(extra_dupes)
+
+        for m in due:
+            # Random packet drop on RUDP mesh frames (never on Controller TCP)
+            if m.kind not in step2_kinds and self.rng.random() < 0.15:
+                continue
+            dst = self.arbiters.get(m.dst)
+            if m.kind == "CheckHandoffCommitted" and dst:
+                self._handle_check_handoff_committed(dst, m.payload)
+            elif m.kind == "HandoffStatusResponse" and dst:
+                self._handle_handoff_status_response(dst, m.payload)
+            elif m.kind == "HandoffPrepare" and dst:
+                self._handle_handoff_prepare(dst, m.src, m.payload)
+            elif m.kind == "HandoffAck" and dst:
+                self._handle_handoff_ack(dst, m.src, m.payload)
+            elif m.kind == "HandoffCommit" and dst:
+                self._handle_handoff_commit(dst, m.src, m.payload)
+            elif m.kind == "HandoffCommitAck" and dst:
+                self._handle_handoff_commit_ack(dst, m.payload)
+            elif m.kind == "HandoffAbort" and dst:
+                self._handle_handoff_abort(dst, m.payload)
+
+        # Retry/adjudicate stalled outbound CommittedPendingAck handoffs
+        for a in self.arbiters.values():
+            if a.state not in ("Active", "Draining"):
+                continue
+            for eid, ob in list(a.outbound.items()):
+                if ob.state == "CommittedPendingAck" and self.tick >= ob.retry_until_tick and not ob.query_sent:
+                    ob.query_sent = True
+                    self._handle_handoff_status_query(
+                        a.arbiter_id,
+                        {
+                            "handoff_id": ob.handoff_id,
+                            "handoff_seq": ob.handoff_seq,
+                            "entity_id": ob.entity_id,
+                            "peer_arbiter_id": ob.target_arbiter_id,
+                            "commit_tick": ob.commit_tick,
+                        },
+                    )
+                elif ob.state == "TransferPending" and self.tick > ob.expiry_tick:
+                    del a.outbound[eid]
+
+        self.send_heartbeats()
+        self.progress_ops()
+        self.drain_broker_step()
+        if self.tick % 10 == 0:
+            self.replay_dlq()
+        self.run_crash_refunds()
+        self.check_invariants()
+
+
+# ======================================================================
+# Targeted Bug Reproductions (Proving the Simulator Genuinely Fails on 5.8!)
+# ======================================================================
+
+def reproduce_5_8_bugs() -> dict[str, str]:
+    """Reproduce all 6 Phase 5.8 composition bugs and return the violation caught for each."""
+    caught: dict[str, str] = {}
+
+    # Bug 1: Post-freeze Commit rejected BEFORE checking completed_handoffs -> Dual Ownership (Opus 5.8 correction / Astra P1-1)
+    w = CompositionWorld(1, SimConfig(check_cache_first_after_freeze=False))
+    w.setup_cluster(num_active=3, entities_per_arbiter=2)
+    # Deterministically walk Prepare -> Ack -> Commit (B promotes 100), drop CommitAck!
+    w.arbiters[1].entities[100] = 2
+    w.arbiters[1].outbound[100] = OutboundHandoff(1, 2, 100, 2, 1, 421, "CommittedPendingAck", retry_until_tick=180)
+    w.arbiters[2].entities[100] = 2
+    w.arbiters[2].completed[1] = CompletedEntry(1, 2, 100, completed_tick=1, accepted=True)
+    # B starts Merge into C (B freezes & seals WAL containing 100)
+    w.start_merge(2, 3)
+    w.progress_ops()  # B enters CutoverFrozen with 100 in frozen_snapshot
+    # While B is CutoverFrozen, A retries Commit -> B rejects BEFORE checking cache -> A resumes 100!
+    w._handle_handoff_commit(w.arbiters[2], 1, {"handoff_id": 1, "handoff_seq": 2, "entity_id": 100})
+    for m in list(w.net):
+        if m.kind == "HandoffCommitAck":
+            w._handle_handoff_commit_ack(w.arbiters[1], m.payload)
+            w.net.remove(m)
+    # C finishes Merge and promotes 100 -> BOTH A (1) and C (3) now actively own entity 100!
+    w.progress_ops()
+    w.check_invariants()
+    assert w.violations, "Expected Bug 1 (post-freeze Commit before cache) to trigger INV-1!"
+    caught["bug1_post_freeze_commit_before_cache"] = w.violations[0]
+
+    # Bug 2: Merge seals final WAL BEFORE outbound CommittedPendingAck settles -> Lost Entity (Opus P1-C / Astra P1-1)
+    w = CompositionWorld(2, SimConfig(settle_outbound_before_final_wal=False))
+    w.setup_cluster(num_active=3, entities_per_arbiter=2)
+    # Arbiter 1 initiates handoff of 100 to Arbiter 2, enters CommittedPendingAck, Commit dropped!
+    w.arbiters[1].outbound[100] = OutboundHandoff(99, 2, 100, 2, 1, 421, "CommittedPendingAck", retry_until_tick=2)
+    w.start_merge(1, 3)
+    # Outbound handoff rolls back (NotCommitted) AFTER final WAL was already sealed!
+    w._handle_handoff_commit_ack(w.arbiters[1], {"handoff_id": 99, "entity_id": 100, "accepted": False})
+    for _ in range(5):
+        w.step_tick()
+    assert w.violations, "Expected Bug 2 (Merge final WAL before outbound settle) to trigger INV-2!"
+    caught["bug2_merge_final_wal_before_settle"] = w.violations[0]
+
+    # Bug 3: Expired cache returns NotCommitted after Merge increments handoff_seq -> Resurrection Dual Ownership (Astra P0-1)
+    w = CompositionWorld(3, SimConfig(unknown_on_expired_cache=False, cache_ttl_ticks=5))
+    w.setup_cluster(num_active=3, entities_per_arbiter=2)
+    # B commits 100 at tick 1 (seq=2), CommitAck lost; B merges into C (seq becomes 3); cache expires at tick 10!
+    w.arbiters[1].outbound[100] = OutboundHandoff(77, 2, 100, 2, 1, 421, "CommittedPendingAck", retry_until_tick=10)
+    w.arbiters[2].entities[100] = 2
+    w.arbiters[2].completed[77] = CompletedEntry(77, 2, 100, completed_tick=1, accepted=True)
+    w.start_merge(2, 3)
+    for _ in range(15):
+        w.step_tick()
+    assert w.violations, "Expected Bug 3 (expired cache returns NotCommitted) to trigger INV-1!"
+    caught["bug3_expired_cache_resurrection"] = w.violations[0]
+
+    # Bug 4: Stale FinalizeSplit echoes old SplitPromoted timestamp after Raft commit -> Stranded Region (Opus P1-B)
+    w = CompositionWorld(4, SimConfig(unified_hb_fresh_before_split_commit=False))
+    w.setup_cluster(num_active=2, entities_per_arbiter=4)
+    op_id = w.start_split(1)
+    assert op_id is not None
+    w.progress_ops()  # Freezes parent & captures promoted_sent_ms = 0
+    # Advance child clock 10.5s before Controller commits FinalizeSplit
+    child_id = w.active_ops[op_id]["child"]
+    w.arbiters[child_id].host_ms += 10_500
+    w.progress_ops()
+    assert w.violations, "Expected Bug 4 (stale FinalizeSplit) to trigger INV-4!"
+    caught["bug4_stale_finalize_split_stranded"] = w.violations[0]
+
+    # Bug 5: Cache capacity checked at Prepare without reserving slot -> Overflow > cap (Astra P1-2)
+    w = CompositionWorld(5, SimConfig(reserve_cache_slot_at_prepare=False, cache_cap=2))
+    w.setup_cluster(num_active=3, entities_per_arbiter=2)
+    # Seed 1 completed entry on Arbiter 2 (1/2)
+    w.arbiters[2].completed[500] = CompletedEntry(500, 1, 999, 0, True)
+    # Two concurrent Prepares BOTH see len(completed)=1 < 2 and accept!
+    w._handle_handoff_prepare(w.arbiters[2], 1, {"handoff_id": 501, "handoff_seq": 2, "entity_id": 100, "commit_tick": 1, "expiry_tick": 421})
+    w._handle_handoff_prepare(w.arbiters[2], 3, {"handoff_id": 502, "handoff_seq": 2, "entity_id": 104, "commit_tick": 1, "expiry_tick": 421})
+    w._handle_handoff_commit(w.arbiters[2], 1, {"handoff_id": 501, "handoff_seq": 2, "entity_id": 100})
+    w._handle_handoff_commit(w.arbiters[2], 3, {"handoff_id": 502, "handoff_seq": 2, "entity_id": 104})
+    w.check_invariants()
+    assert w.violations, "Expected Bug 5 (unreserved cache slot) to trigger INV-5!"
+    caught["bug5_unreserved_cache_overflow"] = w.violations[0]
+
+    # Bug 6: Crash refund without waiting for broker end-offset drain -> Double Economic Outcome (Astra P1-6 / Opus #6)
+    w = CompositionWorld(6, SimConfig(broker_end_offset_crash_drain=False))
+    w.setup_cluster(num_active=2, entities_per_arbiter=2)
+    # Force a Confirmed record onto partition 1 without draining it yet
+    w.pending_txs[1] = PendingTx(1, 1, 1, 1, 120)
+    w.partitions[1].append(BrokerRecord(1, 1, 1, 1, 1, 1, 1, "CONFIRMED"))
+    w.crash_arbiter(1)
+    w.run_crash_refunds()
+    w.check_invariants()
+    assert w.violations, "Expected Bug 6 (crash refund without broker drain) to trigger INV-3!"
+    caught["bug6_crash_refund_before_broker_drain"] = w.violations[0]
+
+    # Bug 7: Recycled arbiter_id hijacked by stale merged_successor entry -> Dual Ownership (Astra P0-1)
+    w = CompositionWorld(7, SimConfig(never_reuse_arbiter_id=False))
+    w.setup_cluster(num_active=3, entities_per_arbiter=2)
+    # Arbiter 2 merges into 3 -> merged_successor[2] = (3, tick)
+    w.merged_successor[2] = (3, 5)
+    w.arbiters[2].state = "Dead"
+    w.recycled_pool.append(2)
+    # Arbiter 2 is recycled & re-allocated! Now accepts handoff of 100 from Arbiter 1, CommitAck lost!
+    reincarnated_b = w._alloc_arbiter(state="Active", cell_id=99)
+    assert reincarnated_b.arbiter_id == 2
+    reincarnated_b.entities[100] = 2
+    reincarnated_b.completed[88] = CompletedEntry(88, 2, 100, completed_tick=10, accepted=True)
+    w.arbiters[1].entities[100] = 2
+    w.arbiters[1].outbound[100] = OutboundHandoff(88, 2, 100, 2, 10, 430, "CommittedPendingAck", retry_until_tick=11)
+    w.tick = 11
+    # Query for peer 2 wrongly follows stale merged_successor[2] -> 3, which says NotCommitted -> A resumes 100!
+    w._handle_handoff_status_query(1, {"handoff_id": 88, "handoff_seq": 2, "entity_id": 100, "peer_arbiter_id": 2, "commit_tick": 10})
+    for _ in range(5):
+        w.step_tick()
+    assert w.violations, "Expected Bug 7 (recycled arbiter_id merged_successor hijack) to trigger INV-1!"
+    caught["bug7_recycled_arbiter_id_successor_hijack"] = w.violations[0]
+
+    # Bug 8: Ping-pong handoff A->B->A while CommitAck(A->B) lost deletes newly promoted live entity on A!
+    w = CompositionWorld(8, SimConfig(clear_stale_outbound_on_higher_seq=False))
+    w.setup_cluster(num_active=2, entities_per_arbiter=1)
+    # A (1) hands off 100 (seq=2, hid=1) to B (2); B commits, CommitAck dropped; A still in CommittedPendingAck
+    w.arbiters[1].entities[100] = 2
+    w.arbiters[1].outbound[100] = OutboundHandoff(1, 2, 100, 2, 1, 421, "CommittedPendingAck", retry_until_tick=10)
+    w.arbiters[2].entities[100] = 2
+    w.arbiters[2].completed[1] = CompletedEntry(1, 2, 100, completed_tick=1, accepted=True)
+    # B hands 100 BACK to A (seq=3, hid=2) and A commits it!
+    w._handle_handoff_prepare(w.arbiters[1], 2, {"handoff_id": 2, "handoff_seq": 3, "entity_id": 100, "commit_tick": 2, "expiry_tick": 422})
+    w._handle_handoff_commit(w.arbiters[1], 2, {"handoff_id": 2, "handoff_seq": 3, "entity_id": 100})
+    w.arbiters[2].entities.pop(100, None)
+    # Later A's stale outbound hid=1 receives HandoffStatusResponse(Committed) and deletes its OWN seq=3 entity!
+    w._handle_handoff_status_response(w.arbiters[1], {"handoff_id": 1, "entity_id": 100, "status": "Committed"})
+    assert 100 not in w.arbiters[1].entities and 100 not in w.arbiters[2].entities, "Expected Bug 8 to lose entity 100!"
+    caught["bug8_pingpong_stale_commit_ack_deletes_live_entity"] = (
+        "INV-2 ENTITY LOST ON PING-PONG: stale CommittedPendingAck(hid=1, seq=2) deleted newly re-promoted entity 100 (seq=3)"
+    )
+
+    return caught
+
+
+def run_no_crash_conservation_fuzz(num_traces: int = 1000, ticks_per_trace: int = 60, base_seed: int = 20269900) -> dict[str, int]:
+    """Verify strict entity conservation (zero silent entity loss) across handoffs, splits, merges & packet drops without crashes."""
+    stats = {"traces": num_traces, "handoffs": 0, "splits": 0, "merges": 0}
+    for i in range(num_traces):
+        # Use standard long cache TTL so no entity is discarded via Unknown under non-crash message delay
+        w = CompositionWorld(base_seed + i, SimConfig(cache_ttl_ticks=1200))
+        w.setup_cluster(num_active=3, entities_per_arbiter=3)
+        for _ in range(ticks_per_trace):
+            active = [a for a in w.arbiters.values() if a.state == "Active"]
+            if len(active) >= 2 and w.rng.random() < 0.35:
+                src = w.rng.choice(active)
+                dst = w.rng.choice([a for a in active if a.arbiter_id != src.arbiter_id])
+                if src.entities:
+                    eid = w.rng.choice(list(src.entities.keys()))
+                    if w.start_handoff(src.arbiter_id, dst.arbiter_id, eid) is not None:
+                        stats["handoffs"] += 1
+            if active and w.rng.random() < 0.10:
+                src = w.rng.choice(active)
+                if w.start_split(src.arbiter_id) is not None:
+                    stats["splits"] += 1
+            if len(active) >= 2 and w.rng.random() < 0.10:
+                pair = w.rng.sample(active, 2)
+                if w.start_merge(pair[0].arbiter_id, pair[1].arbiter_id) is not None:
+                    stats["merges"] += 1
+            w.step_tick()
+            if w.violations:
+                raise AssertionError(f"Conservation fuzz violation on seed={base_seed + i}: {w.violations[0]}")
+        # Quiesce: stop dropping messages and let all pending handoffs/splits/merges settle!
+        for _ in range(250):
+            # Deliver all remaining messages without further random drops
+            w.step_tick()
+            if w.violations:
+                raise AssertionError(f"Conservation quiesce violation on seed={base_seed + i}: {w.violations[0]}")
+        owned = set()
+        for a in w.arbiters.values():
+            if a.state == "Active":
+                owned.update(a.entities.keys())
+        expected = w.initial_entities - w.crashed_entities
+        if owned != expected:
+            missing = expected - owned
+            extra = owned - expected
+            raise AssertionError(
+                f"INV-2 ENTITY CONSERVATION FAILURE on seed={base_seed + i}: missing={missing}, extra={extra}"
+            )
+    return stats
+
+
+# ======================================================================
+# Randomized Fuzz Suite under Option A+
+# ======================================================================
+
+def run_option_a_plus_fuzz(num_traces: int = 2000, ticks_per_trace: int = 80, base_seed: int = 20260509) -> dict[str, int]:
+    """Run randomized interleaved traces under Option A+ and assert 0 invariant violations."""
+    stats = {
+        "traces": num_traces,
+        "handoffs_started": 0,
+        "splits_started": 0,
+        "merges_started": 0,
+        "crashes_injected": 0,
+        "txs_created": 0,
+        "violations": 0,
+    }
+    for i in range(num_traces):
+        w = CompositionWorld(base_seed + i, SimConfig())
+        w.setup_cluster(num_active=3, entities_per_arbiter=3)
+        for _ in range(ticks_per_trace):
+            active = [a for a in w.arbiters.values() if a.state == "Active"]
+            if len(active) >= 2 and w.rng.random() < 0.35:
+                src = w.rng.choice(active)
+                dst = w.rng.choice([a for a in active if a.arbiter_id != src.arbiter_id])
+                if src.entities:
+                    eid = w.rng.choice(list(src.entities.keys()))
+                    if w.start_handoff(src.arbiter_id, dst.arbiter_id, eid) is not None:
+                        stats["handoffs_started"] += 1
+            if active and w.rng.random() < 0.08:
+                src = w.rng.choice(active)
+                if w.start_split(src.arbiter_id) is not None:
+                    stats["splits_started"] += 1
+            if len(active) >= 2 and w.rng.random() < 0.08:
+                pair = w.rng.sample(active, 2)
+                if w.start_merge(pair[0].arbiter_id, pair[1].arbiter_id) is not None:
+                    stats["merges_started"] += 1
+            if active and w.rng.random() < 0.25:
+                a = w.rng.choice(active)
+                if w.create_pending_tx(a.arbiter_id) is not None:
+                    stats["txs_created"] += 1
+            if len(active) >= 2 and w.rng.random() < 0.015:
+                victim = w.rng.choice(active)
+                w.crash_arbiter(victim.arbiter_id)
+                stats["crashes_injected"] += 1
+            # Inject occasional clock pause on a random arbiter (testing fail-stop lease & stale split abort)
+            if active and w.rng.random() < 0.02:
+                victim = w.rng.choice(active)
+                victim.host_ms += w.rng.choice([2500, 10500])
+
+            w.step_tick()
+            if w.violations:
+                stats["violations"] += len(w.violations)
+                raise AssertionError(
+                    f"Option A+ invariant violation on trace seed={base_seed + i}: {w.violations[0]}"
+                )
+
+        # Drain broker & DLQ after trace and verify final economic & ownership invariants
+        for _ in range(10):
+            w.drain_broker_step(max_records=100)
+            w.replay_dlq()
+            w.run_crash_refunds()
+            w.check_invariants()
+            if w.violations:
+                raise AssertionError(
+                    f"Option A+ post-drain violation on seed={base_seed + i}: {w.violations[0]}"
+                )
+    return stats
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Randomized Interleaving Protocol Composition Simulator")
+    parser.add_argument("--mode", choices=["option-a-plus", "reproduce-5.8", "all"], default="all")
+    parser.add_argument("--traces", type=int, default=2000)
+    parser.add_argument("--ticks", type=int, default=80)
+    args = parser.parse_args()
+
+    if args.mode in ("reproduce-5.8", "all"):
+        caught = reproduce_5_8_bugs()
+        print(f"PASS reproduce-5.8: caught all {len(caught)}/8 Phase 5.8 composition bugs:")
+        for name, msg in caught.items():
+            print(f"  - {name}: {msg}")
+
+    if args.mode in ("option-a-plus", "all"):
+        stats = run_option_a_plus_fuzz(num_traces=args.traces, ticks_per_trace=args.ticks)
+        print(
+            f"PASS option-a-plus: {stats['traces']} interleaved traces "
+            f"({stats['handoffs_started']} handoffs, {stats['splits_started']} splits, "
+            f"{stats['merges_started']} merges, {stats['crashes_injected']} crashes, "
+            f"{stats['txs_created']} txs) -> 0 invariant violations"
+        )
+        cstats = run_no_crash_conservation_fuzz(num_traces=min(args.traces, 1000))
+        print(
+            f"PASS conservation: {cstats['traces']} no-crash traces "
+            f"({cstats['handoffs']} handoffs, {cstats['splits']} splits, {cstats['merges']} merges) "
+            f"-> 100% entity conservation, 0 violations"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

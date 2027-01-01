@@ -29,3 +29,6 @@ jobs:
 
       - name: Run behavioral mutant & validator injection proof suite
         run: python3 tools/spec-oracle/test_mutants.py
+
+      - name: Run Option A+ protocol composition fuzz harness
+        run: python3 tools/spec-oracle/sim_composition.py --mode all --traces 2000 --ticks 80

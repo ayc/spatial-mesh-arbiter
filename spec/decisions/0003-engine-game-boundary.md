@@ -73,7 +73,7 @@ Every legacy boundary leak between `docs/1-architecture/` and `docs/2-contracts-
 
 | Owner | Exact Fields | Notes / Removed Leaks |
 | :--- | :--- | :--- |
-| **Engine** (`engine.entity_core`) | `projectile_id`, `owner_id`, `position`, `velocity`, `collision` (`CollisionGeometry`), `homing_target`, `pierce_remaining`, `hit_entities`, `fuse_remaining_ticks`, `ttl_ticks`, `origin_arbiter_id`, `impact_sequence`, `data_epoch`, `game_payload` (`bytes`) | Engine runs steering (targeting `EntityCore.is_active`), swept collision, boundary handoffs, and fuse/lifetime expiry. Legacy embedded `spell_data: SpellData`, `damage_origin`, and `proc_depth` are **removed** from engine; ARPG packs `CombatContext` / ability metadata inside `game_payload` (never a full `SpellData` dictionary). |
+| **Engine** (`engine.entity_core`) | `projectile_id`, `owner_id`, `position`, `velocity`, `collision` (`CollisionGeometry`), `homing_target`, `max_turn_rate_rad_per_tick`, `pierce_remaining`, `detonate_on_impact`, `hit_entities`, `fuse_remaining_ticks`, `ttl_ticks`, `origin_arbiter_id`, `handoff_seq`, `impact_sequence`, `data_epoch`, `game_payload` (`bytes`) | Engine runs steering (targeting `EntityCore.is_active`), swept collision, boundary handoffs (fenced by monotonic `handoff_seq`), and fuse/lifetime expiry. Legacy embedded `spell_data: SpellData`, `damage_origin`, and `proc_depth` are **removed** from engine; ARPG packs `CombatContext` / ability metadata inside `game_payload` (never a full `SpellData` dictionary). |
 
 ### 6.3 `ControllerCommand::ExecuteGlobalEvent`
 

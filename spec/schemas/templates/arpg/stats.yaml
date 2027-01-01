@@ -213,7 +213,7 @@ types:
 
   ArpgDotPulsePayload:
     kind: record
-    doc: "Compact periodic DoT/HoT pulse snapshot embedded inside ActiveStatusEffect.pulse_payload (46 bytes + 2B version prefix = 48 B == max_len 48 B)."
+    doc: "Compact periodic DoT/HoT pulse snapshot embedded inside ActiveStatusEffect.pulse_payload (50 B + 2B version prefix = 52 B == max_len 52 B)."
     fields:
       - { name: ability_id, type: u32, doc: "Source SpellData.ability_id." }
       - { name: base_damage, type: i64, doc: "Raw integer HP points per pulse (NOT Q32.32 fixed-point)." }
@@ -223,6 +223,7 @@ types:
       - { name: armor_penetration_flat, type: i64, doc: "Raw integer armor/resistance points bypassed per pulse (NOT Q32.32 fixed-point)." }
       - { name: is_crit, type: bool, doc: "Mandatory Phase 1 crit flag snapshotted at application time." }
       - { name: crit_multiplier, type: q32_32, doc: "Q32.32 fixed-point crit multiplier clamped to [1.0, 5.0]." }
+      - { name: caster_arbiter_id, type: u32, doc: "Owning Arbiter ID of caster_id captured at status application time for single-hop best-effort remote LeechHeal / ReactiveProcRequest." }
 
   ActiveStatusEffect:
     kind: record
@@ -236,7 +237,7 @@ types:
       - { name: data_epoch, type: u32 }
       - { name: stacks, type: u16 }
       - { name: modifiers, type: "vec<StatModifier>", max_len: 4 }
-      - { name: pulse_payload, type: "option<bytes>", max_len: 48, doc: "Encoded ArpgDotPulsePayload (46 B + 2B version prefix = 48 B exact cap)." }
+      - { name: pulse_payload, type: "option<bytes>", max_len: 52, doc: "Encoded ArpgDotPulsePayload (50 B + 2B version prefix = 52 B exact cap)." }
 
   ActiveCastState:
     kind: record
@@ -292,28 +293,10 @@ types:
 
   ArpgSpawnMetadata:
     kind: record
-    doc: "Optional ARPG spawn metadata encoded inside engine SpawnEntity.spawn_metadata (game_schema_version = 6; 21 B + 2B prefix = 23 B <= 256 B)."
+    doc: "Optional ARPG spawn metadata encoded inside engine SpawnEntity.spawn_metadata (game_schema_version = 7; 21 B + 2B prefix = 23 B <= 256 B)."
     fields:
       - { name: transfer_id, type: "option<uuid>" }
       - { name: destination_instance_id, type: u32 }
-
-  ArpgClaimConstants:
-    kind: const_group
-    type: u32
-    doc: "Bounded deterministic cross-seam claim arbitration constants."
-    values:
-      - { name: CLAIM_WINDOW_TICKS, value: 2 }
-
-  PendingClaimEntry:
-    kind: record
-    doc: "Buffered local or remote claim request participating in a target's bounded claim arbitration window."
-    fields:
-      - { name: claim_id, type: uuid }
-      - { name: proposal_event_id, type: uuid, doc: "Original local ActionProposal.event_id (or zero UUID for remote claims) used to emit ActionOutcome.proposal_rejections for local losers." }
-      - { name: claimant_entity_id, type: EntityId }
-      - { name: claimant_character_id, type: uuid }
-      - { name: is_remote, type: bool }
-      - { name: source_arbiter_id, type: u32, doc: "Populated from engine OpaqueRelay.source_arbiter_id for remote claims." }
 
   ArpgMetaCommandType:
     kind: const_group
@@ -329,7 +312,7 @@ types:
   ArpgMetaCommand:
     kind: enum
     tag_type: u16
-    doc: "ARPG Meta-to-Arbiter opaque command payload (game_schema_version = 6) unified via GameMetaCommand (<= 4096 B incl. 2B version prefix)."
+    doc: "ARPG Meta-to-Arbiter opaque command payload (game_schema_version = 7) unified via GameMetaCommand (<= 4096 B incl. 2B version prefix)."
     variants:
       - id: 0
         name: UpdateBaseStats
@@ -396,7 +379,7 @@ types:
   ArpgArbiterMetaRequest:
     kind: enum
     tag_type: u16
-    doc: "ARPG Arbiter-to-Meta request payload (game_schema_version = 6) carried inside PluginMetaRequest.payload over WireMessageType::PLUGIN_META_REQUEST (15) (<= 1024 B incl. 2B version prefix)."
+    doc: "ARPG Arbiter-to-Meta request payload (game_schema_version = 7) carried inside PluginMetaRequest.payload over WireMessageType::PLUGIN_META_REQUEST (15) (<= 1024 B incl. 2B version prefix)."
     variants:
       - id: 0
         name: DebitConsumable
@@ -409,7 +392,7 @@ types:
 
   ArpgWorldLootExt:
     kind: record
-    doc: "Canonical world-drop extension payload encoded inside SpawnEntityDirective.ext_payload and EntityRecord.game_ext when EntityCore.archetype_id == WORLD_LOOT_ARCHETYPE_ID (game_schema_version = 6; 3116 B + 2B prefix = 3118 B <= 4096 B). Claim/despawn expiry removes the entity via ActionOutcome.despawn_entities."
+    doc: "Canonical world-drop extension payload encoded inside SpawnEntityDirective.ext_payload and EntityRecord.game_ext when EntityCore.archetype_id == WORLD_LOOT_ARCHETYPE_ID (game_schema_version = 7; 2127 B + 2B prefix = 2129 B <= 4096 B). Immediate single-tick claim or despawn expiry removes the entity via ActionOutcome.despawn_entities."
     fields:
       - { name: drop_id, type: uuid }
       - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID (0 for stackables / SQL NULL)." }
@@ -422,22 +405,18 @@ types:
       - { name: loot_distribution_mode, type: LootDistributionMode }
       - { name: assigned_character_id, type: "option<uuid>" }
       - { name: assignment_expires_at_tick, type: u64 }
-      - { name: pending_claim_resolve_tick, type: "option<u64>", doc: "Tick (first_claim_tick + CLAIM_WINDOW_TICKS) when buffered claims arbitrate inside tick_entity." }
-      - { name: pending_claims, type: "vec<PendingClaimEntry>", max_len: 16, doc: "Buffered local and remote claims for bounded deterministic arbitration." }
 
   ArpgInteractableExt:
     kind: record
-    doc: "Canonical interactable world object (chest/shrine/door) extension payload when EntityCore.archetype_id == WORLD_INTERACTABLE_ARCHETYPE_ID (game_schema_version = 6; 1008 B + 2B prefix = 1010 B <= 4096 B)."
+    doc: "Canonical interactable world object (chest/shrine/door) extension payload when EntityCore.archetype_id == WORLD_INTERACTABLE_ARCHETYPE_ID (game_schema_version = 7; 19 B + 2B prefix = 21 B <= 4096 B). Immediate single-tick claim sets is_consumed = true."
     fields:
       - { name: interactable_id, type: uuid }
       - { name: interactable_kind, type: u16 }
       - { name: is_consumed, type: bool }
-      - { name: pending_claim_resolve_tick, type: "option<u64>" }
-      - { name: pending_claims, type: "vec<PendingClaimEntry>", max_len: 16 }
 
   ArpgClaimRelayPayload:
     kind: record
-    doc: "Cross-seam claim request wrapped in ArpgRelayPayload::ClaimRequest inside OpaqueRelay.payload (game_schema_version = 6; 57 B raw payload)."
+    doc: "Cross-seam claim request wrapped in ArpgRelayPayload::ClaimRequest inside OpaqueRelay.payload (game_schema_version = 7; 57 B raw payload)."
     fields:
       - { name: claim_id, type: uuid }
       - { name: target_entity_id, type: EntityId }
@@ -448,7 +427,7 @@ types:
 
   ArpgClaimResultRelayPayload:
     kind: record
-    doc: "Cross-seam claim outcome wrapped in ArpgRelayPayload::ClaimResult inside OpaqueRelay.payload (game_schema_version = 6; 35 B raw payload). reject_reason_code is 0 on win or an ArpgRejectReason code (0x0100..=0xFFFF) on loss."
+    doc: "Cross-seam claim outcome wrapped in ArpgRelayPayload::ClaimResult inside OpaqueRelay.payload (game_schema_version = 7; 35 B raw payload). reject_reason_code is 0 on win or an ArpgRejectReason code (0x0100..=0xFFFF) on loss."
     fields:
       - { name: claim_id, type: uuid }
       - { name: target_entity_id, type: EntityId }
@@ -475,7 +454,7 @@ types:
 
   ArpgNpcExt:
     kind: record
-    doc: "Canonical combat NPC/boss extension payload encoded inside EntityRecord.game_ext when EntityCore.archetype_id == COMBAT_NPC_ARCHETYPE_ID (game_schema_version = 6; 3796 B + 2B prefix = 3798 B <= 4096 B). Tracks up to 64 damage/healing participants sorted by ((damage_dealt + healing_done) DESC, entity_id ASC)."
+    doc: "Canonical combat NPC/boss extension payload encoded inside EntityRecord.game_ext when EntityCore.archetype_id == COMBAT_NPC_ARCHETYPE_ID (game_schema_version = 7; 3820 B + 2B prefix = 3822 B <= 4096 B). Tracks up to 64 damage/healing participants sorted by ((damage_dealt + healing_done) DESC, entity_id ASC)."
     fields:
       - { name: monster_type_id, type: u32 }
       - { name: hp, type: i64 }
@@ -503,7 +482,7 @@ types:
 
   ArpgEntityExt:
     kind: record
-    doc: "Opaque ARPG player extension carried inside engine EntityRecord.game_ext (ADR-0003 §6.1, game_schema_version = 6). Exact worst-case encoded size with 2-byte game_schema_version prefix is 3737 bytes <= 4096 bytes."
+    doc: "Opaque ARPG player extension carried inside engine EntityRecord.game_ext (ADR-0003 §6.1, game_schema_version = 7). Exact worst-case encoded size with 2-byte game_schema_version prefix is 3785 bytes <= 4096 bytes."
     fields:
       - { name: character_id, type: uuid, doc: "Real character UUID for players." }
       - { name: monster_type_id, type: u32, doc: "0 for players (combat NPCs use ArpgNpcExt under COMBAT_NPC_ARCHETYPE_ID = 100003)." }
@@ -534,7 +513,7 @@ types:
 
   ArpgEntityDelta:
     kind: record
-    doc: "Compact observer-replicated ARPG state projection returned by filter_ext_for_observer for remote observers (exact worst-case 68 bytes incl. 2B version prefix; self-view may send full ArpgEntityExt <= 3737 B inside 4096 B EntityDeltaSnapshot.game_ext_delta)."
+    doc: "Compact observer-replicated ARPG state projection returned by filter_ext_for_observer for remote observers (exact worst-case 68 bytes incl. 2B version prefix; self-view may send full ArpgEntityExt <= 3785 B inside 4096 B EntityDeltaSnapshot.game_ext_delta)."
     fields:
       - { name: hp, type: i64 }
       - { name: max_hp, type: i64 }

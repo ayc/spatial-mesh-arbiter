@@ -2,12 +2,14 @@
   "schema_version": 1,
   "description": "Frozen canonical SHA-256 layout digests keyed by wire_protocol_version (engine) and game_schema_versions (games). Bump version and update digest on any field/variant layout change.",
   "engine": {
-    "8": "49e7d67c390921dfeda9f3c5dc98b52fcbfeab9d3743b76eba0db6adf45d3960"
+    "8": "49e7d67c390921dfeda9f3c5dc98b52fcbfeab9d3743b76eba0db6adf45d3960",
+    "9": "75477929ee4e07061c4a909ec17d4351d151157b1e7b0097b33e8b6d9ef6500b"
   },
   "games": {
     "arpg": {
       "5": "9f37350d28933f9ef13e2ac6abf9e8ea051344e1e01b32814bc5e6d9bc188dd2",
-      "6": "58086bf7bb4868c05eb587854940faea2b1bdb7ebea1618272b0bd10c0c046e0"
+      "6": "58086bf7bb4868c05eb587854940faea2b1bdb7ebea1618272b0bd10c0c046e0",
+      "7": "4425511363f9956eebf97fbf31464475d5b9186da8dd96f78679501004003d17"
     }
   }
 }

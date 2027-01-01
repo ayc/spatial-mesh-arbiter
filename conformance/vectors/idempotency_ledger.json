@@ -448,7 +448,8 @@
         "event_id": "99999999-0000-4000-8000-000000000077",
         "entity_id": 55,
         "recorded_tick": 100,
-        "issued_tick": 100
+        "issued_tick": 100,
+        "outcome_code": 0
       }
     ],
     "import_at_tick": 120,
@@ -488,10 +489,11 @@
       "event_id": "99999999-0000-4000-8000-000000000901",
       "entity_id": 77,
       "recorded_tick": 100,
-      "issued_tick": 115
+      "issued_tick": 115,
+      "outcome_code": 0
     },
-    "wire_bytes": 40,
-    "wire_hex": "999999990000400080000000000009014d0000000000000064000000000000007300000000000000",
+    "wire_bytes": 42,
+    "wire_hex": "999999990000400080000000000009014d00000000000000640000000000000073000000000000000000",
     "import_at_tick": 120,
     "expected_import_report": {
       "imported": 1,
@@ -502,6 +504,44 @@
     },
     "replay_at_3700_expected": "Duplicate",
     "replay_at_3715_expected": "Expired"
+  },
+  "merge_overflow_handoff_preserves_ring_latch": {
+    "merge_report_on_a": {
+      "imported": 0,
+      "duplicates": 0,
+      "expired": 0,
+      "queue_full": 1,
+      "ring_saturation_latch_expires_at_tick": 3700
+    },
+    "exported_entries_601": [
+      {
+        "event_id": "99999999-0000-4000-8000-000000004001",
+        "entity_id": 601,
+        "recorded_tick": 100,
+        "issued_tick": 100,
+        "outcome_code": 0
+      }
+    ],
+    "projected_entity_latch_601": 3700,
+    "arbiter_b_import_601": {
+      "imported": 1,
+      "duplicates": 0,
+      "expired": 0,
+      "queue_full": 0,
+      "global_ring_latched": false,
+      "entity_event_dedupe_latch_expires_at_tick": 3700
+    },
+    "arbiter_b_601_new_cmd": "QueueFull",
+    "arbiter_b_unrelated_999_new_cmd": "Inserted",
+    "arbiter_c_snapshot_import": {
+      "imported": 1,
+      "duplicates": 0,
+      "expired": 0,
+      "queue_full": 0,
+      "entity_event_dedupe_latches": {
+        "601": 3700
+      }
+    }
   },
   "event_dedupe_per_entity_latch_isolation": {
     "entity_501_exported_count": 64,
@@ -533,16 +573,6 @@
       "global_ring_latched": false
     },
     "arbiter_c_502_new_cmd": "Inserted"
-  },
-  "deferred_terminal_outcome_lifecycle": {
-    "resolve_tick": 102,
-    "premature_acks_before_resolve": 0,
-    "winner_acks": 1,
-    "loser_rejects": 1,
-    "winner_outcome_code": 0,
-    "loser_outcome_code": 259,
-    "retry_winner_result": "CoalescedPending",
-    "retry_loser_result": "ReplayedReject:0x0103"
   },
   "zone_hit_id_unified_vectors": {
     "domain_tag": "SMA-ZONE-HIT-V1",

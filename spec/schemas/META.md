@@ -54,7 +54,7 @@ Every entry under `types:` MUST declare `kind:` as one of four closed forms:
 EntityId:
   kind: newtype
   inner: u64
-  doc: "Generational index: [32-bit index | 32-bit generation]."
+  doc: "Generational ID: [0 | 31-bit index | 32-bit generation] for persistent entities (bit 63 == 0); (1 << 63) | (arbiter_id << 32) | local_seq for transient actors (bit 63 == 1)."
 ```
 
 ### 3.2 `record` (Ordered Field List)

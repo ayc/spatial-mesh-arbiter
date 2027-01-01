@@ -11,7 +11,7 @@ Enforces:
   2. Worst-case canonical LE encoded wire-size invariants (ADR-0004 + MEM-01):
      - ArpgEntityExt + 2B prefix <= EntityRecord.game_ext / EntityDelta.game_ext_delta / EntityDeltaSnapshot.game_ext_delta (4096)
      - ArpgEntityDelta + 2B prefix <= EntityDeltaSnapshot.game_ext_delta (4096)
-     - ArpgDotPulsePayload + 2B prefix <= ActiveStatusEffect.pulse_payload (48)
+     - ArpgDotPulsePayload + 2B prefix <= ActiveStatusEffect.pulse_payload (52)
      - ArpgProjectilePayload/ArpgZonePayload + 2B <= ProjectileActor/ZoneActor.game_payload (2048)
      - ArpgGlobalEventPayload/ArpgCrossSeamHitPayload/AbilityCastPayload + 2B <= 4096
      - ArpgHardEvent + 2B <= HardEventRecord.payload (16384); HardEventRecord/ArbiterCrashedEvent <= DeadLetterRecord.original_payload (40960)
@@ -851,6 +851,7 @@ def validate_critical_constants_cross_check(
         "LeaseAndCutoverLimits": {
             "ARBITER_LEASE_DURATION_MS": 10000,
             "CONTROLLER_REASSIGN_LEASE_MS": 12000,
+            "CONTROLLER_GRANT_FRESHNESS_MS": 2000,
             "PREPARE_SHADOW_TTL_TICKS": 420,
             "SPLIT_CUTOVER_TIMEOUT_TICKS": 600,
             "EVENT_DEDUPE_TTL_TICKS": 3600,
@@ -859,7 +860,7 @@ def validate_critical_constants_cross_check(
             "CONTROLLER_NEW_LEADER_GRACE_MS": 12000,
         },
         "HandoffCacheLimits": {
-            "COMPLETED_HANDOFF_CACHE_TTL_TICKS": 3600,
+            "COMPLETED_HANDOFF_CACHE_TTL_TICKS": 1200,
             "COMPLETED_HANDOFF_CACHE_MAX_ENTRIES": 4096,
         },
         "RudpLimits": {
@@ -1103,14 +1104,6 @@ def validate_critical_enum_ids_and_arpg_constants(
             )
     else:
         errors.append("ARPG schema error: missing required discriminated enum 'ArpgRelayPayload'.")
-    if "ArpgClaimConstants" in index.types:
-        cw = _const_val("ArpgClaimConstants", "CLAIM_WINDOW_TICKS")
-        if cw != 2:
-            errors.append(
-                f"Canonical constant drift: ArpgClaimConstants::CLAIM_WINDOW_TICKS = {cw!r}, expected 2."
-            )
-    else:
-        errors.append("ARPG schema error: missing required const_group 'ArpgClaimConstants'.")
 
 
 def _check_canonical_constants_and_defaults(
@@ -2473,8 +2466,32 @@ CANONICAL_PLUGIN_CALLBACKS = (
 )
 
 
-def compute_wire_layout_digest(schema_files: list[pathlib.Path]) -> str:
-    """Compute canonical SHA-256 layout digest over YAML types (preserving field/variant order and IDs)."""
+FROZEN_HISTORICAL_WIRE_DIGESTS: dict[str, Any] = {
+    "engine": {
+        "8": "49e7d67c390921dfeda9f3c5dc98b52fcbfeab9d3743b76eba0db6adf45d3960",
+    },
+    "games": {
+        "arpg": {
+            "5": "9f37350d28933f9ef13e2ac6abf9e8ea051344e1e01b32814bc5e6d9bc188dd2",
+            "6": "58086bf7bb4868c05eb587854940faea2b1bdb7ebea1618272b0bd10c0c046e0",
+        },
+    },
+}
+
+
+def compute_wire_layout_digest(
+    schema_files: list[pathlib.Path],
+    *,
+    include_defaults: bool = True,
+    proto_files: list[pathlib.Path] | None = None,
+) -> str:
+    """Compute canonical SHA-256 layout digest over YAML types (field/variant order, IDs, max_len, optional defaults) and optional .proto files."""
+    def _field_entry(f: dict[str, Any]) -> list[Any]:
+        base = [f["name"], str(f["type"]), f.get("max_len")]
+        if include_defaults and "default" in f:
+            base.append(f["default"])
+        return base
+
     types_map: dict[str, Any] = {}
     for sf in sorted(schema_files):
         doc = yaml.safe_load(sf.read_text(encoding="utf-8")) or {}
@@ -2491,10 +2508,7 @@ def compute_wire_layout_digest(schema_files: list[pathlib.Path]) -> str:
             elif kind == "record":
                 types_map[tname] = {
                     "kind": "record",
-                    "fields": [
-                        [f["name"], str(f["type"]), f.get("max_len")]
-                        for f in (tdef.get("fields") or [])
-                    ],
+                    "fields": [_field_entry(f) for f in (tdef.get("fields") or [])],
                 }
             elif kind == "enum":
                 types_map[tname] = {
@@ -2504,15 +2518,20 @@ def compute_wire_layout_digest(schema_files: list[pathlib.Path]) -> str:
                         [
                             v["id"],
                             v["name"],
-                            [
-                                [f["name"], str(f["type"]), f.get("max_len")]
-                                for f in (v.get("fields") or [])
-                            ],
+                            [_field_entry(f) for f in (v.get("fields") or [])],
                         ]
                         for v in (tdef.get("variants") or [])
                     ],
                 }
-    canonical = [[k, types_map[k]] for k in sorted(types_map.keys())]
+    canonical: Any = [[k, types_map[k]] for k in sorted(types_map.keys())]
+    if proto_files:
+        proto_hashes = [
+            [pf.name, hashlib.sha256(pf.read_bytes()).hexdigest()]
+            for pf in sorted(proto_files)
+            if pf.exists()
+        ]
+        if proto_hashes:
+            canonical = {"types": canonical, "protos": proto_hashes}
     encoded = json.dumps(canonical, sort_keys=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -2524,11 +2543,17 @@ def validate_wire_layout_digests(
     schemas_dir: pathlib.Path | None = None,
     version_file: pathlib.Path | None = None,
     digests_file: pathlib.Path | None = None,
+    enforce_historical_immutability: bool | None = None,
 ) -> None:
-    """Enforce live YAML layout digests match frozen WIRE_LAYOUT_DIGESTS.json entries for current versions."""
+    """Enforce live YAML/.proto layout digests match frozen WIRE_LAYOUT_DIGESTS.json entries and preserve historical digests."""
     sdir = schemas_dir if schemas_dir is not None else (root / "spec" / "schemas")
     vfile = version_file if version_file is not None else (root / "spec" / "VERSION")
     dfile = digests_file if digests_file is not None else (sdir / "WIRE_LAYOUT_DIGESTS.json")
+    check_hist = (
+        enforce_historical_immutability
+        if enforce_historical_immutability is not None
+        else (dfile == REPO_ROOT / "spec" / "schemas" / "WIRE_LAYOUT_DIGESTS.json")
+    )
     if not vfile.exists():
         errors.append("spec/VERSION: missing for wire layout digest verification.")
         return
@@ -2541,10 +2566,35 @@ def validate_wire_layout_digests(
     except (ValueError, yaml.YAMLError) as exc:
         errors.append(f"WIRE_LAYOUT_DIGESTS.json: failed to parse manifest: {exc}")
         return
-    wpv = str(vdata.get("wire_protocol_version"))
+    if check_hist:
+        eng_manifest = ddata.get("engine") or {}
+        for hver, hdig in sorted(FROZEN_HISTORICAL_WIRE_DIGESTS["engine"].items()):
+            if eng_manifest.get(hver) != hdig:
+                errors.append(
+                    f"WIRE_LAYOUT_DIGESTS.json: historical engine[{hver!r}] digest was mutated or deleted "
+                    f"(got {eng_manifest.get(hver)!r}, expected {hdig!r})."
+                )
+        games_manifest = ddata.get("games") or {}
+        for gname, ghist in sorted(FROZEN_HISTORICAL_WIRE_DIGESTS["games"].items()):
+            gmap = games_manifest.get(gname) or {}
+            for hver, hdig in sorted(ghist.items()):
+                if gmap.get(hver) != hdig:
+                    errors.append(
+                        f"WIRE_LAYOUT_DIGESTS.json: historical games.{gname}[{hver!r}] digest was mutated or deleted "
+                        f"(got {gmap.get(hver)!r}, expected {hdig!r})."
+                    )
+    wpv_raw = vdata.get("wire_protocol_version")
+    wpv = str(wpv_raw)
+    wpv_int = int(wpv_raw) if _is_strict_int(wpv_raw) else 0
     eng_dir = sdir / "engine"
     if eng_dir.exists():
-        live_eng = compute_wire_layout_digest(sorted(eng_dir.glob("*.yaml")))
+        use_defaults = wpv_int >= 9
+        proto_files = sorted(eng_dir.glob("*.proto")) if wpv_int >= 9 else None
+        live_eng = compute_wire_layout_digest(
+            sorted(eng_dir.glob("*.yaml")),
+            include_defaults=use_defaults,
+            proto_files=proto_files,
+        )
         frozen_eng = (ddata.get("engine") or {}).get(wpv)
         if frozen_eng is None:
             errors.append(
@@ -2561,7 +2611,12 @@ def validate_wire_layout_digests(
         gdir = sdir / "templates" / str(gname)
         if not gdir.exists():
             continue
-        live_game = compute_wire_layout_digest(sorted(gdir.glob("*.yaml")))
+        gver_int = int(gver) if _is_strict_int(gver) else 0
+        game_use_defaults = not (str(gname) == "arpg" and gver_int <= 6)
+        live_game = compute_wire_layout_digest(
+            sorted(gdir.glob("*.yaml")),
+            include_defaults=game_use_defaults,
+        )
         frozen_game = (games_digests.get(str(gname)) or {}).get(str(gver))
         if frozen_game is None:
             errors.append(

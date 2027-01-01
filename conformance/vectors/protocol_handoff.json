@@ -21,10 +21,10 @@
         "prepare_expiry_tick": 1027,
         "sender_action": "CommitPromoted",
         "peer_status": "Committed",
-        "effective_commit_tick": 607,
         "commit_ack_accepted": true,
         "final_owner": "Receiver",
-        "session_reconnect_required": false
+        "session_reconnect_required": false,
+        "effective_commit_tick": 607
       }
     },
     {
@@ -42,10 +42,10 @@
         "prepare_expiry_tick": 1027,
         "sender_action": "CommitPromoted",
         "peer_status": "Committed",
-        "effective_commit_tick": 847,
         "commit_ack_accepted": true,
         "final_owner": "Receiver",
-        "session_reconnect_required": false
+        "session_reconnect_required": false,
+        "effective_commit_tick": 847
       }
     },
     {
@@ -163,10 +163,10 @@
         "prepare_expiry_tick": 1027,
         "sender_action": "CommitPromoted",
         "peer_status": "Committed",
-        "effective_commit_tick": 607,
         "commit_ack_accepted": true,
         "final_owner": "Receiver",
-        "session_reconnect_required": false
+        "session_reconnect_required": false,
+        "effective_commit_tick": 607
       }
     },
     {
@@ -224,10 +224,10 @@
         "prepare_expiry_tick": 1027,
         "sender_action": "CommitPromotedViaControllerProbe",
         "peer_status": "Committed",
-        "effective_commit_tick": 607,
         "commit_ack_accepted": true,
         "final_owner": "Receiver",
-        "session_reconnect_required": false
+        "session_reconnect_required": false,
+        "effective_commit_tick": 607
       }
     },
     {
@@ -249,6 +249,26 @@
         "final_owner": "Sender",
         "session_reconnect_required": false
       }
+    },
+    {
+      "name": "commit_probe_after_cache_ttl_returns_unknown",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 606,
+      "commit_arrival_tick": null,
+      "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": null,
+      "peer_committed": null,
+      "controller_probe_tick": 1808,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "DiscardedOnUnknown",
+        "peer_status": "Unknown",
+        "commit_ack_accepted": null,
+        "final_owner": "Discarded",
+        "session_reconnect_required": true
+      }
     }
   ],
   "probe_commit_race_cases": [
@@ -264,6 +284,7 @@
       },
       "expected": {
         "prepare_expiry_tick": 520,
+        "probe_reply_status": "NotCommitted",
         "probe_reply_committed": false,
         "tombstone_written": true,
         "delayed_commit_ack_accepted": false,
@@ -284,6 +305,7 @@
       },
       "expected": {
         "prepare_expiry_tick": 520,
+        "probe_reply_status": "NotCommitted",
         "probe_reply_committed": false,
         "tombstone_written": true,
         "delayed_commit_ack_accepted": false,
@@ -448,14 +470,14 @@
       "name": "full_unexpired_rejects_cache_full",
       "input": {
         "max_entries": 4,
-        "ttl_ticks": 3600,
+        "ttl_ticks": 1200,
         "existing_completed_ticks": [
           100,
           200,
           300,
           400
         ],
-        "prepare_tick": 3700
+        "prepare_tick": 1300
       },
       "expected": {
         "evicted_expired_count": 0,
@@ -468,14 +490,14 @@
       "name": "ttl_expired_evicts_and_accepts",
       "input": {
         "max_entries": 4,
-        "ttl_ticks": 3600,
+        "ttl_ticks": 1200,
         "existing_completed_ticks": [
           100,
           200,
           300,
           400
         ],
-        "prepare_tick": 3701
+        "prepare_tick": 1301
       },
       "expected": {
         "evicted_expired_count": 1,

@@ -35,7 +35,7 @@ Per-client NPC replication classifies visible NPCs into three distance rings wit
 
 ### 2.2 Deterministic Staggering
 
-To spread CPU load evenly across frames without introducing nondeterminism (`DET-03`), an entity with tier period `P` runs `tick_local_npc` on tick `current_tick` iff (extracting the 32-bit slot index from `[32-bit index | 32-bit generation]` so entities with the same generation distribute evenly across ticks):
+To spread CPU load evenly across frames without introducing nondeterminism (`DET-03`), an entity with tier period `P` runs `tick_local_npc` on tick `current_tick` iff (extracting the 31-bit slot index from `[0 | 31-bit index | 32-bit generation]` per [`primitives.yaml`](../../schemas/engine/primitives.yaml) so entities with the same generation distribute evenly across ticks):
 
 ```text
 slot_index = (entity_id >> 32) & 0x7FFF_FFFF

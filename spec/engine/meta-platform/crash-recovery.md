@@ -14,12 +14,14 @@ In **v1**, Spatial Arbiter crashes are modeled strictly as **bounded-loss (total
 
 ### 1.1 Meta Platform Responsibilities on `ArbiterCrashedEvent`
 
-When the Mesh Controller detects missed `ArbiterHeartbeat` frames and publishes `ArbiterCrashedEvent` to `controller.mesh.events` (`ADR-0002`):
+When the Mesh Controller detects missed `ArbiterHeartbeat` frames, revokes the crashed Arbiter's broker producer, persists `OwnershipEpochFence` (`new_epoch = fenced_epoch + 1`), captures `partition_end_offsets` across every partition of `sma.stack.{stack_id}.hard_state`, and publishes `ArbiterCrashedEvent` to `sma.stack.{stack_id}.controller.events` (`ADR-0002`, `ADR-0007`):
 
-1. **Idempotent Consumption:** Meta Platform's crash-recovery consumer deduplicates by `ArbiterCrashedEvent.event_id` and commits its Redpanda offset only after durable state updates succeed (`event-bus-and-dlq.md`).
+1. **Idempotent Consumption & Fence-First Lookup:** Meta Platform's crash-recovery consumer deduplicates by `ArbiterCrashedEvent.event_id`, persists `partition_end_offsets`, and commits its Redpanda offset only after durable state updates succeed (`event-bus-and-dlq.md`). All consumers perform **fence-first lookup** in `meta.ownership_epoch_fences` keyed by `(stack_id, cell_id, fenced_epoch)` (with **no** cross-cell `current_epoch` comparison).
 2. **Stale `SessionMapping` Teardown:** Meta queries/invalidates all active `SessionMapping` entries referencing `crashed_arbiter_id` (and `affected_entities`), preventing stale reconnect attempts from routing to the dead node.
-3. **Game-Template Durable Reconciliation (`BOUND-01`):** Meta notifies template-level durable reconciliation handlers (e.g., pending durable transactions or deferred claims linked to `crashed_arbiter_id` / `last_known_tick`) using opaque `handle_hard_event` hooks so economic/persistent invariants hold despite ephemeral soft-state loss.
-4. **Clean Reconnect & Respawn:** Affected players disconnect cleanly and re-enter via the standard Spawn Handshake (`spawn-handshake.md`) at a persistent safe location once the Mesh Controller re-provisions the lost `Rect`.
+3. **Broker End-Offset Crash Drain Barrier & Durable Reconciliation (`BOUND-01`, `ADR-0007` §2.3):**
+   - **Transaction refunds:** Meta's crash reconciliation worker waits until consumer committed offsets satisfy `committed_offset >= end_offset` for **EVERY** partition in `ArbiterCrashedEvent.partition_end_offsets` (including empty partitions = `0`) **AND** zero un-triaged DLQ `PendingTransactionResult` records exist for `crashed_arbiter_id`. Only after both barriers clear does it conditionally transition matching transactions `WHERE status = 'PENDING'` to `'REFUNDED'` (preventing double economic outcome against delayed pre-crash `Confirmed` records).
+   - **Spatial loot deferral:** Loot deferral matches `loot.drops.(location_x, location_y)` directly inside `ArbiterCrashedEvent.lost_bounds` (no `TopologyCommittedEvent` required).
+4. **Clean Reconnect & Respawn:** Affected players disconnect cleanly and re-enter via the standard Spawn Handshake (`spawn-handshake.md`) at a persistent safe location once the Mesh Controller re-provisions the lost `Rect` (or marks the cell `Unassigned` while waiting for a `Ready` Arbiter if the warm pool is empty).
 
 Full cross-process steps (Controller `AbortPendingHandoffs`, Ghost cleanup, and warm-pool replacement) are normative in [`../../protocols/arbiter-crash.md`](../../protocols/arbiter-crash.md).
 

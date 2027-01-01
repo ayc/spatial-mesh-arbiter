@@ -14,16 +14,17 @@ types:
 
   EventDedupeEntry:
     kind: record
-    doc: "Transferable EventDedupeRing entry (40 bytes) preserving exact max(recorded_tick, issued_tick) + EVENT_DEDUPE_TTL_TICKS expiry across handoffs, splits, and merges (MEM-01)."
+    doc: "Transferable EventDedupeRing entry (42 bytes) preserving exact max(recorded_tick, issued_tick) + EVENT_DEDUPE_TTL_TICKS expiry and idempotent outcome_code across handoffs, splits, and merges (MEM-01)."
     fields:
       - { name: event_id, type: uuid }
       - { name: entity_id, type: EntityId }
       - { name: recorded_tick, type: u64 }
       - { name: issued_tick, type: u64 }
+      - { name: outcome_code, type: u16, doc: "0 = Accepted/Applied; 1..=255 = Engine RejectReason or SpawnRejectReason discriminant + 1." }
 
   CompletedHandoffEntry:
     kind: record
-    doc: "Completed handoff cache entry retained for COMPLETED_HANDOFF_CACHE_TTL_TICKS (3600) so duplicate Commit frames receive idempotent CommitAck replies."
+    doc: "Completed handoff cache entry retained for COMPLETED_HANDOFF_CACHE_TTL_TICKS (1200) so duplicate Commit frames receive idempotent CommitAck replies."
     fields:
       - { name: handoff_id, type: uuid }
       - { name: handoff_seq, type: u64 }

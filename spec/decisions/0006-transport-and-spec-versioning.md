@@ -24,8 +24,8 @@ All cross-process transports MUST be defined in language-agnostic wire terms car
 | **Edge ↔ Arbiter** | UDP (canonical RUDP) | Canonical 69-byte RUDP header + HMAC-SHA256 + canonical envelope. |
 | **Arbiter ↔ Arbiter** | UDP (canonical RUDP) | Canonical 69-byte RUDP header + HMAC-SHA256 + canonical envelope. |
 | **Arbiter ↔ Arbiter (bulk)** | TCP | 4-byte `u32` LE length prefix + canonical envelope (`ADR-0004`) for bulk `SplitSnapshot`/`MergeSnapshot` and `WalDelta` catch-up streams. |
-| **Meta ↔ Arbiter** | TCP / Event Bus | 4-byte `u32` LE length prefix + canonical envelope (`ADR-0004`) for synchronous `GameMetaCommand` / `PluginMetaRequest` (`WireMessageType::PLUGIN_META_REQUEST = 15`) / `SpawnEntityResult` (`WireMessageType::SPAWN_ENTITY_RESULT = 16`; or Event Bus `arbiter.{arbiter_id}.commands` + `hard_state.arbiter.{arbiter_id}`). |
-| **Controller ↔ Meta** | TCP / Event Bus | 4-byte `u32` LE length prefix + canonical envelope (`ADR-0004`) for R-Tree lookup and `UpdateSessionOwner` relays, plus Event Bus `controller.mesh.events` (`ADR-0002`, including `OwnershipEpochFence`). |
+| **Meta ↔ Arbiter** | TCP / Event Bus | 4-byte `u32` LE length prefix + canonical envelope (`ADR-0004`) for synchronous `GameMetaCommand` / `PluginMetaRequest` (`WireMessageType::PLUGIN_META_REQUEST = 15`) / `SpawnEntityResult` (`WireMessageType::SPAWN_ENTITY_RESULT = 16`; or Event Bus `sma.stack.{stack_id}.commands` + `sma.stack.{stack_id}.hard_state`). |
+| **Controller ↔ Meta** | TCP / Event Bus | 4-byte `u32` LE length prefix + canonical envelope (`ADR-0004`) for R-Tree lookup and `UpdateSessionOwner` relays, plus Event Bus `sma.stack.{stack_id}.controller.events` (`ADR-0002`, including `OwnershipEpochFence` and `ArbiterCrashedEvent`). |
 
 ### 2.2 Canonical Intra-Mesh RUDP Packet Header & Auth (`NET-03`)
 
@@ -33,7 +33,7 @@ Every UDP datagram on **Edge ↔ Arbiter** and **Arbiter ↔ Arbiter** links MUS
 
 | Offset | Field | Type | Bytes | Semantics |
 | :--- | :--- | :--- | :--- | :--- |
-| `0` | `wire_version` | `u16` LE | 2 | Must match supported `wire_protocol_version` (`8`). |
+| `0` | `wire_version` | `u16` LE | 2 | Must match supported `wire_protocol_version` (`9`). |
 | `2` | `channel` | `u8` | 1 | `0` = `Unreliable` (Ghosts, movement); `1` = `ReliableUnordered` (proposals, impacts, handoffs). Other values rejected. |
 | `3` | `auth_epoch` | `u32` LE | 4 | Key-rotation epoch; accepts `current_auth_epoch` and `current_auth_epoch - 1` during the 2-epoch grace window (`RotateAuthKey`), rejecting all older or unknown epochs. |
 | `7` | `sender_kind` | `u8` | 1 | `NodeKind` discriminator (`0` = `Arbiter`, `1` = `Edge`, `2` = `Controller`, `3` = `AiNode`, `4` = `Meta`). Prevents cross-role `sender_id` collision (e.g., Edge `5` vs Arbiter `5`). |

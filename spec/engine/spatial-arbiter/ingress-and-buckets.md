@@ -33,11 +33,11 @@ Inbound packets execute in the following strict non-reorderable pipeline order (
 3. **Intra-mesh auth (`NET-03`):** Every `MeshInternalEvent` and Edge-to-Arbiter `ActionProposal` arriving over UDP MUST pass the 69-byte `MeshAuthHeader` verification (valid `dest_kind == local_node_kind`, `dest_id == local_node_id`, `auth_epoch`, mandatory channel per `WireMessageType` and inner variant, unconditional `seq >= 1` for non-`RUDP_ACK_ONLY`, replay check keyed by `(sender_kind, sender_id, auth_epoch)` retaining the previous epoch during rotation grace, constant-time HMAC-SHA256 over `header[0..37] || payload_bytes`) per [`ADR-0006`](../../decisions/0006-transport-and-spec-versioning.md) §2.2 **before** touching `internal_inbox`, `external_inbox`, or RUDP retransmission buffers.
 4. **Allowed external actions:** `external_inbox` accepts only the three `EngineAction` variants (`Movement`, `InitiateLogout`, `GameIntent`). Authoritative internal envelopes (`OpaqueRelay`, handoff messages, `SpawnEntity`, `GameMetaCommand`) arriving from an Edge path MUST be rejected immediately.
 5. **Routing, lifecycle & duplicate-outcome check BEFORE token-bucket admission:**
-   - If the Arbiter is in sticky `LeaseFenced`, reject ingress deterministically (`ActionFailed` / `RejectReason::TopologyChanged`).
+   - If the Arbiter's fail-stop lease has expired (`host_monotonic_ms - last_acked_sent_monotonic_ms >= ARBITER_LEASE_DURATION_MS`), it halts ticks, closes RUDP/Edge sockets, revokes its Event Bus producer, wipes state, and re-registers under a new monotonic `arbiter_id` (no readmission per `ADR-0007`).
    - If the Arbiter is in `CutoverFrozen` awaiting `FinalizeSplit`/`AbortSplit` (forwarding **ONLY** proposals targeting `child_bounds`, keeping `parent_bounds` local!) or `FinalizeMerge`/`AbortMerge` (forwarding proposals targeting the retiring cell's bounds to `absorbing_arbiter_id`), OR if `entity_id` is inside a `MAX_EVENT_AGE_TICKS` post-cutover/post-handoff forwarding drain window, forward the `ActionProposal` directly to the new owning Arbiter **without consuming tokens or emitting `ActionFailed(EntityNotFound)`**.
    - On a split child, merge absorber, or handoff receiver holding an active `ShadowPendingCommit`, enqueue arriving/forwarded proposals into the bounded `pre_promotion_queue` (`PRE_PROMOTION_BUFFER_CAP = 1024`; overflow rejects explicitly with `ActionFailed` / `RejectReason::QueueFull`, abort/expiry rejects with `ActionFailed` / `RejectReason::TopologyChanged`) without token penalty until promotion drains it.
    - Otherwise, if `entity_id` is not locally owned, reject immediately with `RejectReason::EntityNotFound` (`7`) **before** allocating any token-bucket entry (`MEM-01`).
-   - **Duplicate / cached-outcome & deferred coalescing check BEFORE rate-limit deduction:** For non-movement proposals matching an in-progress deferred `event_id` (`ActionOutcome.deferred_pending == true`), coalesce silently without charging extra tokens or emitting premature `ActionAck` (terminal `ActionAck` or `ActionFailed` emits later when `proposal_accepts` / `proposal_rejections` resolves). For non-movement proposals matching a completed `(event_id, entity_id)` entry in the ledger via `lookup_cached_outcome` (including entries imported across handoff via `EntityLedgerKey.outcome_code: u16`), immediately replay the original terminal outcome (`ActionAck` for `outcome_code == 0`, `ActionFailed` with engine `RejectReason = outcome_code - 1` for `1..=255`, or game-plugin `ActionRejection.reason_code` for `0x0100..=0xFFFF`) **without** deducting tokens or returning `RateLimited`.
+   - **Duplicate / cached-outcome check BEFORE rate-limit deduction:** For non-movement proposals matching a completed `(event_id, entity_id)` entry in the ledger (bucket tick = executing Arbiter's **`current_tick`**, never `client_tick`) via `lookup_cached_outcome` (including entries imported across handoff via `EntityLedgerKey.outcome_code: u16`), immediately replay the original terminal outcome (`ActionAck` for `outcome_code == 0`, `ActionFailed` with engine `RejectReason = outcome_code - 1` for `1..=255`, or game-plugin `ActionRejection.reason_code` for `0x0100..=0xFFFF`) **without** deducting tokens or returning `RateLimited`.
 6. **Per-entity token bucket admission (`MEM-03`) & epoch gates (§3, §4):** Consume tokens only after step 5 confirms local ownership and non-duplicate `event_id`, then check `topology_epoch` / `data_epoch` and queue into `external_inbox` or `stale_proposals_buffer`.
 
 ---
@@ -83,10 +83,11 @@ function bucket_try_consume(bucket, now_tick: u64, cost: u16, cfg: BootConfig) -
 
 Every `ActionProposal` carries both `topology_epoch: u32` and `data_epoch: u32`. An Arbiter MUST validate both epochs before executing a proposal:
 
-- **`topology_epoch` gate (Scenario E):**
+- **`topology_epoch` gate & Scenario E buffering unification:**
   - **If `entity_id` is currently locally owned by this Arbiter:** **ACCEPT and process the proposal regardless of `msg.topology_epoch`** (whether `<` or `>` — ownership is already fenced by per-entity `handoff_seq`, and `topology_epoch` is cell-local; preserves Scenario A `dropped_movement_proposals == 0` and prevents higher-epoch → lower-epoch handoff lockout).
-  - **Only when `entity_id` is NOT locally owned (or is in a pre-promotion split/merge/handoff shadow):**
-    - If `proposal.topology_epoch > current_topology_epoch`: buffer in `next_tick_stale_buffer` (subject to `max_event_age_ticks` and `stale_proposals_capacity` in §4.2, emitting explicit `ActionFailed` with `RejectReason::QueueFull` or `RejectReason::TopologyMismatch` on saturation or timeout — zero silent drops).
+  - **If `entity_id` has an in-flight handoff, split, or merge shadow:** buffer arriving proposals in **`pre_promotion_queue`** (`PRE_PROMOTION_BUFFER_CAP = 1024`; overflow rejects explicitly with `ActionFailed` / `RejectReason::QueueFull`, abort/expiry rejects with `ActionFailed` / `RejectReason::TopologyChanged`).
+  - **If `entity_id` is unowned (no local entity and no active shadow):**
+    - If `proposal.topology_epoch > current_topology_epoch`: buffer in **`stale_proposals_buffer`** (re-evaluated via `next_tick_stale_buffer`, subject to `max_event_age_ticks` and `stale_proposals_capacity` in §4.2, emitting explicit `ActionFailed` with `RejectReason::QueueFull` on saturation or `RejectReason::TopologyMismatch` on timeout — zero silent drops).
     - If `proposal.topology_epoch < current_topology_epoch`: forward to the new owner if `entity_id` is inside an active split/merge/handoff `MAX_EVENT_AGE_TICKS` forwarding drain window; otherwise reject non-movement proposals with `ActionFailed` (`RejectReason::TopologyMismatch`) and drop movement silently.
 - **`data_epoch` gate (Scenario D):**
 
@@ -106,7 +107,10 @@ Each buffered proposal records `local_arrival_tick = current_tick` on first defe
 
 ```text
 if u64_sub_sat(current_tick, local_arrival_tick) >= cfg.max_event_age_ticks:
-    emit ActionFailed(proposal.event_id, RejectReason::DataEpochMismatch, "data_epoch_sync_timeout")
+    if proposal.topology_epoch > current_topology_epoch:
+        emit ActionFailed(proposal.event_id, RejectReason::TopologyMismatch, "topology_epoch_sync_timeout")
+    else:
+        emit ActionFailed(proposal.event_id, RejectReason::DataEpochMismatch, "data_epoch_sync_timeout")
 else if len(next_tick_stale_buffer) >= cfg.stale_proposals_capacity:
     emit ActionFailed(proposal.event_id, RejectReason::QueueFull, "stale_buffer_full")
 else:

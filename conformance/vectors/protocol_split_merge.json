@@ -6,6 +6,7 @@
   "pre_promotion_buffer_cap": 1024,
   "arbiter_lease_duration_ms": 10000,
   "controller_reassign_lease_ms": 12000,
+  "controller_grant_freshness_ms": 2000,
   "controller_new_leader_grace_ms": 12000,
   "split_multipart_wal_cutover_barrier": {
     "input": {
@@ -1028,8 +1029,10 @@
       "dropped_outbound_flushes": 0,
       "stale_outputs_after_reassign": 0,
       "final_lease_fenced": false,
-      "readmit_grant_accepted": null,
-      "readmit_reject_reason": null,
+      "fail_stop_wiped": false,
+      "sockets_closed": false,
+      "producer_revoked": false,
+      "reregistered_arbiter_id": null,
       "final_ownership_epoch": 1,
       "final_grant_seq": 1
     }
@@ -1070,8 +1073,10 @@
       "dropped_outbound_flushes": 0,
       "stale_outputs_after_reassign": 0,
       "final_lease_fenced": true,
-      "readmit_grant_accepted": null,
-      "readmit_reject_reason": null,
+      "fail_stop_wiped": true,
+      "sockets_closed": true,
+      "producer_revoked": true,
+      "reregistered_arbiter_id": null,
       "final_ownership_epoch": 1,
       "final_grant_seq": 1
     }
@@ -1085,7 +1090,7 @@
       "reassign_lease_ms": 12000,
       "use_host_monotonic_clock": true,
       "sticky_fence": true,
-      "readmit_at_ms": null,
+      "reregister_at_ms": null,
       "observe_duration_ms": 13000
     },
     "expected": {
@@ -1110,8 +1115,10 @@
       "dropped_outbound_flushes": 0,
       "stale_outputs_after_reassign": 0,
       "final_lease_fenced": true,
-      "readmit_grant_accepted": null,
-      "readmit_reject_reason": null,
+      "fail_stop_wiped": true,
+      "sockets_closed": true,
+      "producer_revoked": true,
+      "reregistered_arbiter_id": null,
       "final_ownership_epoch": 1,
       "final_grant_seq": 1
     }
@@ -1151,13 +1158,15 @@
       "dropped_outbound_flushes": 1,
       "stale_outputs_after_reassign": 0,
       "final_lease_fenced": true,
-      "readmit_grant_accepted": null,
-      "readmit_reject_reason": null,
+      "fail_stop_wiped": true,
+      "sockets_closed": true,
+      "producer_revoked": true,
+      "reregistered_arbiter_id": null,
       "final_ownership_epoch": 1,
       "final_grant_seq": 1
     }
   },
-  "arbiter_delayed_readmit_grant_rejected": {
+  "arbiter_fail_stop_reregister_new_id": {
     "input": {
       "controller_clock_ms": 0,
       "arbiter_clock_ms": 0,
@@ -1166,10 +1175,9 @@
       "reassign_lease_ms": 12000,
       "use_host_monotonic_clock": true,
       "sticky_fence": true,
-      "readmit_at_ms": 13000,
-      "readmit_request_sent_ms": 2000,
-      "readmit_ownership_epoch": 2,
-      "readmit_grant_seq": 2,
+      "initial_arbiter_id": 7,
+      "reregister_at_ms": 13000,
+      "next_monotonic_arbiter_id": 42,
       "observe_duration_ms": 14000
     },
     "expected": {
@@ -1194,53 +1202,45 @@
       "dropped_outbound_flushes": 0,
       "stale_outputs_after_reassign": 0,
       "final_lease_fenced": true,
-      "readmit_grant_accepted": false,
-      "readmit_reject_reason": "ExpiredGrant",
+      "fail_stop_wiped": true,
+      "sockets_closed": true,
+      "producer_revoked": true,
+      "reregistered_arbiter_id": 42,
       "final_ownership_epoch": 1,
       "final_grant_seq": 1
     }
   },
-  "arbiter_fresh_readmit_grant_accepted": {
+  "finalize_split_stale_heartbeat_aborts_pre_commit": {
     "input": {
-      "controller_clock_ms": 0,
-      "arbiter_clock_ms": 0,
-      "ack_delivery_delay_ms": 11000,
-      "lease_duration_ms": 10000,
-      "reassign_lease_ms": 12000,
-      "use_host_monotonic_clock": true,
-      "sticky_fence": true,
-      "readmit_at_ms": 10600,
-      "readmit_request_sent_ms": 10500,
-      "readmit_ownership_epoch": 2,
-      "readmit_grant_seq": 2,
-      "observe_duration_ms": 11500
+      "now_ms": 5000,
+      "child_last_hb_arrival_ms": 2999,
+      "child_last_hb_sent_ms": 2900,
+      "freshness_ms": 2000
     },
     "expected": {
-      "controller_clock_ms": 0,
-      "arbiter_clock_ms": 0,
-      "arbiter_pause_ms": 0,
-      "arbiter_tick_rate_hz": 60,
-      "ack_delivery_delay_ms": 11000,
-      "election_duration_ms": 0,
-      "lease_duration_ms": 10000,
-      "reassign_lease_ms": 12000,
-      "new_leader_grace_ms": 12000,
-      "use_host_monotonic_clock": true,
-      "clock_freezes_on_pause": false,
-      "sticky_fence": true,
-      "pre_flush_check": true,
-      "arbiter_self_fenced_at_ms": 10000,
-      "controller_reassigned_at_ms": null,
-      "safety_margin_ms": null,
-      "fenced_steps": 60,
-      "dual_active_ticks": 0,
-      "dropped_outbound_flushes": 0,
-      "stale_outputs_after_reassign": 0,
-      "final_lease_fenced": false,
-      "readmit_grant_accepted": true,
-      "readmit_reject_reason": null,
-      "final_ownership_epoch": 2,
-      "final_grant_seq": 2
+      "hb_age_ms": 2001,
+      "raft_outcome": "AbortedPreCommit",
+      "abort_reason": "StaleChildHeartbeat",
+      "deadline_reset": false,
+      "child_accepted_finalize": null,
+      "stranded_split": false
+    }
+  },
+  "finalize_split_fresh_heartbeat_commits": {
+    "input": {
+      "now_ms": 5000,
+      "child_last_hb_arrival_ms": 3000,
+      "child_last_hb_sent_ms": 2950,
+      "freshness_ms": 2000,
+      "child_host_ms_on_receive": 5100
+    },
+    "expected": {
+      "hb_age_ms": 2000,
+      "raft_outcome": "Committed",
+      "abort_reason": null,
+      "deadline_reset": true,
+      "child_accepted_finalize": true,
+      "stranded_split": false
     }
   },
   "arbiter_exact_10000ms_ack_fences_first": {
@@ -1276,8 +1276,10 @@
       "dropped_outbound_flushes": 0,
       "stale_outputs_after_reassign": 0,
       "final_lease_fenced": true,
-      "readmit_grant_accepted": null,
-      "readmit_reject_reason": null,
+      "fail_stop_wiped": true,
+      "sockets_closed": true,
+      "producer_revoked": true,
+      "reregistered_arbiter_id": null,
       "final_ownership_epoch": 1,
       "final_grant_seq": 1
     }

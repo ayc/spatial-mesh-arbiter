@@ -152,10 +152,11 @@ types:
   LeaseAndCutoverLimits:
     kind: const_group
     type: u64
-    doc: "Canonical host-monotonic lease, handoff shadow, cutover timeout, and EventDedupeRing TTL constants (Pass 5.6a)."
+    doc: "Canonical host-monotonic lease, handoff shadow, cutover timeout, and EventDedupeRing TTL constants (Option A+)."
     values:
-      - { name: ARBITER_LEASE_DURATION_MS, value: 10000, doc: "10s host-monotonic Arbiter lease duration (strictly > max 5s Raft election + 1s heartbeat cadence, strictly < CONTROLLER_REASSIGN_LEASE_MS)." }
+      - { name: ARBITER_LEASE_DURATION_MS, value: 10000, doc: "10s host-monotonic fail-stop Arbiter lease duration (strictly > max 5s Raft election + 1s heartbeat cadence, strictly < CONTROLLER_REASSIGN_LEASE_MS)." }
       - { name: CONTROLLER_REASSIGN_LEASE_MS, value: 12000, doc: "12s Controller dead-Arbiter reassignment lease (2000 ms safety margin over ARBITER_LEASE_DURATION_MS)." }
+      - { name: CONTROLLER_GRANT_FRESHNESS_MS, value: 2000, doc: "2s maximum heartbeat arrival age checked by Controller before Raft-committing AssignJurisdiction or FinalizeSplit." }
       - { name: PREPARE_SHADOW_TTL_TICKS, value: 420, doc: "7s handoff receiver shadow TTL (240-tick slack past COMMIT_ACK_RETRY_TICKS)." }
       - { name: SPLIT_CUTOVER_TIMEOUT_TICKS, value: 600, doc: "10s single-decider Controller wait window for Split/Merge promotion (exceeds 2-5s Raft election)." }
       - { name: EVENT_DEDUPE_TTL_TICKS, value: 3600, doc: "60s retention horizon in EventDedupeRing independent of arrival tick." }
@@ -170,10 +171,10 @@ types:
   HandoffCacheLimits:
     kind: const_group
     type: u64
-    doc: "Canonical receiver completed-handoff cache retention and capacity bounds (Pass 5.6a)."
+    doc: "Canonical receiver completed-handoff cache retention and capacity bounds (Option A+)."
     values:
-      - { name: COMPLETED_HANDOFF_CACHE_TTL_TICKS, value: 3600, doc: "60s receiver retention window for CompletedHandoffEntry idempotent CommitAck replies." }
-      - { name: COMPLETED_HANDOFF_CACHE_MAX_ENTRIES, value: 4096, doc: "Hard entry cap on receiver completed-handoff cache." }
+      - { name: COMPLETED_HANDOFF_CACHE_TTL_TICKS, value: 1200, doc: "20s receiver retention window for CompletedHandoffEntry idempotent CommitAck replies (600-tick fail-stop lease + 180-tick retry = 780 < 1200)." }
+      - { name: COMPLETED_HANDOFF_CACHE_MAX_ENTRIES, value: 4096, doc: "Hard entry cap on receiver completed-handoff cache (slots reserved at Prepare)." }
 
   RudpLimits:
     kind: const_group

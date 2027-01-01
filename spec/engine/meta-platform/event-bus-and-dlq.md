@@ -7,17 +7,16 @@
 
 ---
 
-## 1. Redpanda Topic Architecture (`ADR-0002`)
+## 1. Redpanda Topic Architecture (`ADR-0002`, `ADR-0007`)
 
-The durable asynchronous Event Bus uses a **Kafka-compatible streaming API (Redpanda)**. Broker auto-topic-creation MUST be disabled; all topics, ACLs, and retention policies MUST be provisioned explicitly:
+The durable asynchronous Event Bus uses a **Kafka-compatible streaming API (Redpanda)**. Broker auto-topic-creation MUST be disabled; all topics, ACLs, and retention policies MUST be provisioned explicitly per deployment stack (retiring per-Arbiter topic proliferation/leaks):
 
 | Topic Pattern | Partition Key | Producer | Purpose |
 | :--- | :--- | :--- | :--- |
-| `hard_state.arbiter.{arbiter_id}` | `HardEventRecord.partition_key` | Arbiter off-tick publisher | Per-Arbiter durable `HardEventRecord` stream; isolates hotspot surge traffic. |
-| `arbiter.{arbiter_id}.commands` | `entity_id` / `event_id` | Meta Platform | Asynchronous inbound control/spawn commands targeted at an Arbiter. |
-| `controller.mesh.events` | `crashed_arbiter_id` | Mesh Controller | Control-plane lifecycle events (including `ArbiterCrashedEvent`). |
-| `deadletter.meta.{service}.hard_state` | `DeadLetterRecord.event_id` | Meta consumers | Quarantined poison/exhausted records for `consumer_service`. |
-| `deadletter.mesh.commands` | `DeadLetterRecord.event_id` | Arbiter / mesh consumers | Quarantined poison/exhausted mesh command records. |
+| `sma.stack.{stack_id}.hard_state` | `HardEventRecord.partition_key` (e.g. `entity_id` / `transaction_id`) | Arbiter off-tick publisher | Fixed provisioned partitioned durable `HardEventRecord` stream per stack. |
+| `sma.stack.{stack_id}.commands` | `entity_id` / `event_id` | Meta Platform | Asynchronous inbound control/spawn commands targeted at Arbiters in `stack_id`. |
+| `sma.stack.{stack_id}.controller.events` | `cell_id` / `crashed_arbiter_id` | Mesh Controller | Control-plane lifecycle events (`ArbiterCrashedEvent`, `OwnershipEpochFence`). |
+| `sma.stack.{stack_id}.deadletter.{service}` | `DeadLetterRecord.event_id` | Meta / mesh consumers | Quarantined poison/exhausted records for `consumer_service`. |
 
 All Event Bus payloads MUST be encoded using canonical binary framing (`ADR-0004`) and carry a unique `event_id: uuid`. Ordering is guaranteed **per topic partition only**.
 
@@ -27,17 +26,17 @@ All Event Bus payloads MUST be encoded using canonical binary framing (`ADR-0004
 
 1. **Bounded Outbound Channel:** Inside `tick()`, `ActionOutcome.hard_events` (`vec<HardEventRecord>`, `max_len: 256`) is pushed onto a **bounded, non-blocking** in-memory channel to an off-loop publisher worker. The 60Hz loop MUST NEVER block on broker network I/O or disk fsync (`NO-IO-01`).
 2. **Saturation Policy (`MEM-02`):** If the bounded publisher channel reaches capacity under extreme outage, `tick()` MUST NOT block or silently drop durable `HardEventRecord`s: the off-loop publisher spills pending batches to a bounded durable local outbox (capped on disk) and triggers a fail-closed admission pause rejecting further irreversible external commands with `ActionFailed` (`RejectReason::QueueFull`) until backlog drains below watermark.
-3. **Idempotent Producer:** The off-loop publisher drains batches and produces to `hard_state.arbiter.{arbiter_id}` with broker idempotence enabled and `acks=all`.
+3. **Idempotent Producer:** The off-loop publisher drains batches and produces to `sma.stack.{stack_id}.hard_state` (partitioned by `partition_key`) with broker idempotence enabled and `acks=all`.
 
 ---
 
 ## 3. At-Least-Once Consumer Durability
 
-Meta Platform services consume `hard_state.arbiter.{arbiter_id}` and `controller.mesh.events` using consumer groups with **at-least-once** delivery:
+Meta Platform services consume `sma.stack.{stack_id}.hard_state` and `sma.stack.{stack_id}.controller.events` using consumer groups with **at-least-once** delivery:
 
 1. **Commit-After-Persist:** A consumer MUST NOT commit its Kafka/Redpanda offset before the corresponding durable Postgres transaction commits.
 2. **Shared SQL Idempotency Table (`T2-05` Resolution):** Every consumer service executes `INSERT INTO transactions.idempotency_keys (event_id, consumer_group, processed_at) VALUES ($1, $2, now()) ON CONFLICT (event_id, consumer_group) DO NOTHING` atomically inside its durable Postgres transaction; if zero rows insert, treat as an at-least-once replay and commit offset without re-applying.
-3. **Game Plugin Dispatch & Durable `OwnershipEpochFence` Cutoff (`BOUND-01`):** Consumers MUST NOT blindly reject `record.ownership_epoch < current_cell_ownership_epoch` (which would drop valid lagged pre-crash or pre-merge backlog). Instead, durable fences are keyed by **`(stack_id, cell_id, fenced_epoch)`** and persisted in PostgreSQL table **`ownership_epoch_fences`** (readable by ALL Meta Event Bus consumer workers across partitions so blue/green stacks never collide on `(cell_id, ownership_epoch)` and every worker observes identical fences!). Controller emits `OwnershipEpochFence { event_id, stack_id, cell_id, fenced_epoch, new_epoch, new_arbiter_id, max_valid_tick }` to `controller.mesh.events` **after** revoking the previous owner's broker producer epoch/credentials (`cutover_tick - 1` for retiring Merge cell or readmission; `last_observed_heartbeat_tick + 660` ticks for crash reassignment, covering lagging catch-up up to 638 ticks during a 10s lease; **never** fencing a Split parent, which retains `(parent_cell_id, parent_ownership_epoch)` while its child starts fresh on `(child_cell_id, child_ownership_epoch = 1)`). Historical records from `e < current_epoch` with `record.tick <= max_valid_tick[stack_id][cell_id][e]` are **ACCEPTED**; post-cutoff zombie writes with `record.tick > max_valid_tick[stack_id][cell_id][e]` are **REJECTED/fenced** before persisting durable writes. Engine-owned lifecycle events (such as `ArbiterCrashedEvent` and `OwnershipEpochFence`) are handled by Meta Platform (`crash-recovery.md`). Game-owned `HardEventRecord` payloads (`event_type`, `payload: bytes`) are dispatched opaquely to `handle_hard_event(event_type, payload)` (`../game-plugin/interface.md`).
+3. **Game Plugin Dispatch & Fence-First `OwnershipEpochFence` Lookup (`BOUND-01`, `ADR-0007` §2.3):** Controller **synchronously persists** `OwnershipEpochFence { event_id, stack_id, cell_id, fenced_epoch, new_epoch: fenced_epoch + 1, new_arbiter_id, max_valid_tick }` in PostgreSQL table **`meta.ownership_epoch_fences`** (keyed by `(stack_id, cell_id, fenced_epoch)`) and publishes it to `sma.stack.{stack_id}.controller.events` **before** completing crash or merge cutover so every partition consumer worker observes consistent fences immediately (`cutover_tick - 1` for retiring Merge cell; `last_known_tick + 660` ticks for crash reassignment; **never** fencing a Split parent). Consumers perform **fence-first lookup** keyed strictly by `(stack_id, record.cell_id, record.ownership_epoch)` with **no** cross-cell `current_epoch` comparison: if no fence exists for that tuple, accept; if a fence exists, accept historical backlog with `record.tick <= fence.max_valid_tick` and reject post-cutoff zombie writes with `record.tick > fence.max_valid_tick`. Engine-owned lifecycle events (`ArbiterCrashedEvent`, `OwnershipEpochFence`) are handled by Meta Platform (`crash-recovery.md`). Game-owned `HardEventRecord` payloads (`event_type`, `payload: bytes`) are dispatched opaquely to `handle_hard_event(event_type, payload)` (`../game-plugin/interface.md`).
 
 ---
 

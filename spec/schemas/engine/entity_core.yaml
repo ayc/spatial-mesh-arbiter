@@ -161,22 +161,6 @@ types:
       - { name: reason_code, type: u16 }
       - { name: detail, type: string, max_len: 128 }
 
-  ProposalAcceptance:
-    kind: record
-    doc: "Per-proposal deferred terminal acceptance emitted by callbacks (e.g., tick_entity resolving a contention window) so the engine writes outcome_code=0 and emits exactly one ActionAck."
-    fields:
-      - { name: event_id, type: uuid }
-      - { name: target_entity, type: EntityId }
-
-  ProposalRejection:
-    kind: record
-    doc: "Per-proposal deterministic rejection emitted by callbacks (e.g., tick_entity resolving deferred contention) while still applying winning entity_mutations and despawn_entities."
-    fields:
-      - { name: event_id, type: uuid }
-      - { name: target_entity, type: EntityId }
-      - { name: reason_code, type: u16 }
-      - { name: detail, type: string, max_len: 128 }
-
   SpawnEntityDirective:
     kind: record
     doc: "Game-blind directive returned by a plugin callback to spawn a new entity atomically in ascending entity_id order."
@@ -198,12 +182,9 @@ types:
 
   ActionOutcome:
     kind: record
-    doc: "Pure deterministic output returned by game-plugin callbacks on the 60Hz tick."
+    doc: "Pure deterministic output returned by game-plugin callbacks on the 60Hz tick (immediate single-tick resolution per ADR-0007)."
     fields:
       - { name: rejection, type: "option<ActionRejection>", doc: "When Some, engine emits DownstreamPayload::ActionFailed and applies zero entity mutations." }
-      - { name: deferred_pending, type: bool, default: false, doc: "When true (and rejection is None), engine tracks event_id as in-progress deferred without emitting ActionAck or recording terminal outcome_code=0 yet." }
-      - { name: proposal_accepts, type: "vec<ProposalAcceptance>", max_len: 16, doc: "Per-proposal deferred terminal acceptances emitted when resolving deferred contention windows (engine records outcome_code=0 and emits exactly one ActionAck per entry)." }
-      - { name: proposal_rejections, type: "vec<ProposalRejection>", max_len: 64, doc: "Per-proposal rejections emitted alongside winning entity_mutations and despawn_entities (e.g., deferred contention losers)." }
       - { name: entity_mutations, type: "ordered_map<EntityId, EntityRecord>", max_len: 256 }
       - { name: spawn_projectiles, type: "vec<ProjectileActor>", max_len: 64 }
       - { name: spawn_zones, type: "vec<ZoneActor>", max_len: 16 }
