@@ -2441,7 +2441,20 @@ sim_composition = _load_module("sim_composition", REPO_ROOT / "tools" / "spec-or
 
 def test_composition_fuzz_regression() -> None:
     caught = sim_composition.reproduce_5_8_bugs()
-    assert len(caught) == 21, f"expected 21/21 Phase 5.8–5.15 bugs caught, got {len(caught)}: {sorted(caught)}"
+    assert len(caught) == 23, f"expected 23/23 Phase 5.8–5.16 bugs caught, got {len(caught)}: {sorted(caught)}"
+    # Phase 5.16 (Astra P2-2): oracle evaluate_event_bus_fence MUST converge duplicate (stack_id, cell_id, fenced_epoch) rows
+    # order-independently via min(max_valid_tick) (both [896, 239] and [239, 896] reject tick 240 and accept tick 239)!
+    f_crash = {"stack_id": 1, "cell_id": 2, "fenced_epoch": 1, "max_valid_tick": 896, "new_arbiter_id": 0}
+    f_merge = {"stack_id": 1, "cell_id": 2, "fenced_epoch": 1, "max_valid_tick": 239, "new_arbiter_id": 3}
+    for ordered_fences in ([f_crash, f_merge], [f_merge, f_crash]):
+        assert oracle.evaluate_event_bus_fence(
+            fences=ordered_fences,
+            record={"stack_id": 1, "cell_id": 2, "ownership_epoch": 1, "tick": 240},
+        ) == "RejectedFenced", f"Order-dependent fence failure on {ordered_fences}"
+        assert oracle.evaluate_event_bus_fence(
+            fences=ordered_fences,
+            record={"stack_id": 1, "cell_id": 2, "ownership_epoch": 1, "tick": 239},
+        ) == "Accepted", f"Order-dependent fence failure on {ordered_fences}"
     sim_composition.run_spec_timing_window_check()
     sim_composition.run_option_a_plus_fuzz(num_traces=100, ticks_per_trace=260)
     sim_composition.run_no_crash_conservation_fuzz(num_traces=100, ticks_per_trace=260)

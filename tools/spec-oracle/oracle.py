@@ -2954,20 +2954,35 @@ def evaluate_event_bus_fence(
     current_epoch_by_cell: dict[tuple[int, int], int] | None = None,
     record: dict[str, Any],
 ) -> str:
-    """Option A+ fence-first durable OwnershipEpochFence lookup keyed by (stack_id, cell_id, fenced_epoch) — no cross-cell current_epoch comparison."""
+    """Option A+ fence-first durable OwnershipEpochFence lookup keyed by (stack_id, cell_id, fenced_epoch) — no cross-cell current_epoch comparison.
+    Duplicate rows for the same (stack_id, cell_id, fenced_epoch) converge order-independently via min(max_valid_tick) and canonical new_arbiter_id selection."""
     del current_epoch_by_cell
     stack_id = int(record["stack_id"])
     cell_id = int(record["cell_id"])
     epoch = int(record["ownership_epoch"])
     tick = int(record["tick"])
-    cutoff_map = {
-        (int(f["stack_id"]), int(f["cell_id"]), int(f["fenced_epoch"])): int(f["max_valid_tick"])
-        for f in fences
-    }
-    max_valid = cutoff_map.get((stack_id, cell_id, epoch))
-    if max_valid is None:
+    cutoff_map: dict[tuple[int, int, int], tuple[int, int]] = {}
+    for f in fences:
+        key = (int(f["stack_id"]), int(f["cell_id"]), int(f["fenced_epoch"]))
+        mvt = int(f["max_valid_tick"])
+        naid = int(f.get("new_arbiter_id", 0))
+        prev = cutoff_map.get(key)
+        if prev is None:
+            cutoff_map[key] = (mvt, naid)
+        else:
+            prev_tick, prev_aid = prev
+            new_tick = min(prev_tick, mvt)
+            if mvt < prev_tick and naid != 0:
+                merged_aid = naid
+            elif prev_aid == 0:
+                merged_aid = naid
+            else:
+                merged_aid = prev_aid
+            cutoff_map[key] = (new_tick, merged_aid)
+    converged = cutoff_map.get((stack_id, cell_id, epoch))
+    if converged is None:
         return "Accepted"
-    return "Accepted" if tick <= max_valid else "RejectedFenced"
+    return "Accepted" if tick <= converged[0] else "RejectedFenced"
 
 
 class SplitMergeSimulator:
