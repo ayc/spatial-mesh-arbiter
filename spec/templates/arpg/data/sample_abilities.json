@@ -1,6 +1,6 @@
 {
-  "schema_version": 3,
-  "game_schema_version": 3,
+  "schema_version": 4,
+  "game_schema_version": 4,
   "data_epoch": 1,
   "fixed_point_format": "q32_32_raw_i64_round_half_away_from_zero",
   "q32_32_scale": 4294967296,
@@ -60,6 +60,8 @@
       "homing": false,
       "pulse_interval_ticks": null,
       "duration_ticks": null,
+      "falloff_curve": "None",
+      "falloff_radius_q32_32": 0,
       "target_filters": []
     },
     {
@@ -88,6 +90,8 @@
       "homing": false,
       "pulse_interval_ticks": null,
       "duration_ticks": null,
+      "falloff_curve": "None",
+      "falloff_radius_q32_32": 0,
       "target_filters": []
     },
     {
@@ -116,6 +120,8 @@
       "homing": false,
       "pulse_interval_ticks": null,
       "duration_ticks": null,
+      "falloff_curve": "None",
+      "falloff_radius_q32_32": 0,
       "target_filters": []
     },
     {
@@ -144,6 +150,8 @@
       "homing": false,
       "pulse_interval_ticks": null,
       "duration_ticks": null,
+      "falloff_curve": "None",
+      "falloff_radius_q32_32": 0,
       "target_filters": []
     },
     {
@@ -172,6 +180,8 @@
       "homing": true,
       "pulse_interval_ticks": null,
       "duration_ticks": null,
+      "falloff_curve": "None",
+      "falloff_radius_q32_32": 0,
       "target_filters": []
     },
     {
@@ -200,6 +210,8 @@
       "homing": false,
       "pulse_interval_ticks": null,
       "duration_ticks": null,
+      "falloff_curve": "None",
+      "falloff_radius_q32_32": 0,
       "target_filters": []
     },
     {
@@ -229,6 +241,8 @@
       "homing": false,
       "pulse_interval_ticks": null,
       "duration_ticks": null,
+      "falloff_curve": "None",
+      "falloff_radius_q32_32": 0,
       "target_filters": []
     },
     {
@@ -257,6 +271,8 @@
       "homing": false,
       "pulse_interval_ticks": 60,
       "duration_ticks": 240,
+      "falloff_curve": "None",
+      "falloff_radius_q32_32": 0,
       "target_filters": []
     },
     {
@@ -285,6 +301,8 @@
       "homing": false,
       "pulse_interval_ticks": null,
       "duration_ticks": null,
+      "falloff_curve": "None",
+      "falloff_radius_q32_32": 0,
       "target_filters": []
     },
     {
@@ -313,6 +331,8 @@
       "homing": false,
       "pulse_interval_ticks": null,
       "duration_ticks": null,
+      "falloff_curve": "None",
+      "falloff_radius_q32_32": 0,
       "target_filters": []
     },
     {
@@ -346,6 +366,8 @@
       "homing": false,
       "pulse_interval_ticks": null,
       "duration_ticks": null,
+      "falloff_curve": "None",
+      "falloff_radius_q32_32": 0,
       "target_filters": []
     },
     {
@@ -374,6 +396,8 @@
       "homing": false,
       "pulse_interval_ticks": null,
       "duration_ticks": null,
+      "falloff_curve": "None",
+      "falloff_radius_q32_32": 0,
       "target_filters": []
     },
     {
@@ -408,6 +432,8 @@
       "homing": false,
       "pulse_interval_ticks": null,
       "duration_ticks": null,
+      "falloff_curve": "None",
+      "falloff_radius_q32_32": 0,
       "target_filters": []
     },
     {
@@ -436,6 +462,8 @@
       "homing": false,
       "pulse_interval_ticks": null,
       "duration_ticks": null,
+      "falloff_curve": "None",
+      "falloff_radius_q32_32": 0,
       "target_filters": []
     },
     {
@@ -464,6 +492,8 @@
       "homing": false,
       "pulse_interval_ticks": 10,
       "duration_ticks": 600,
+      "falloff_curve": "None",
+      "falloff_radius_q32_32": 0,
       "target_filters": []
     },
     {
@@ -492,6 +522,8 @@
       "homing": false,
       "pulse_interval_ticks": null,
       "duration_ticks": null,
+      "falloff_curve": "None",
+      "falloff_radius_q32_32": 0,
       "target_filters": [],
       "visuals": {
         "telegraph_type": "RADIAL_FILL",
@@ -529,6 +561,8 @@
       "homing": false,
       "pulse_interval_ticks": null,
       "duration_ticks": null,
+      "falloff_curve": "None",
+      "falloff_radius_q32_32": 0,
       "target_filters": [],
       "visuals": {
         "telegraph_type": "CONE_FILL",

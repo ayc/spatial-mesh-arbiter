@@ -47,7 +47,8 @@ ONE = 1 << 32
 PI_Q32 = 13493037705
 HALF_PI_Q32 = 6746518852
 TWO_PI_Q32 = 26986075409
-ARPG_GAME_SCHEMA_VERSION = int((VERSION_DATA.get("game_schema_versions") or {}).get("arpg", 3))
+ARPG_GAME_SCHEMA_VERSION = int((VERSION_DATA.get("game_schema_versions") or {}).get("arpg", 4))
+CLAIM_WINDOW_TICKS = 2
 SPLIT_CUTOVER_TIMEOUT_TICKS = 600
 PRE_PROMOTION_BUFFER_CAP = 1024
 ARBITER_LEASE_DURATION_MS = 10000
@@ -96,6 +97,10 @@ def fx_to_i32_floor(a: int) -> int:
     if shifted > I32_MAX:
         return I32_MAX
     return shifted
+
+
+def fx_to_i64_floor(a: int) -> int:
+    return _clamp_i64(a >> 32)
 
 
 def fx_add_sat(a: int, b: int) -> int:
@@ -2419,21 +2424,141 @@ def deterministic_roll_q32(
     return struct.unpack("<I", hashlib.sha256(raw).digest()[:4])[0]
 
 
+ARPG_PHYSICAL_DAMAGE_TYPES = ("Slashing", "Piercing", "Crushing")
+ARPG_ELEMENTAL_DAMAGE_TYPES = ("Fire", "Cold", "Lightning", "Poison", "Holy", "Shadow")
+ARPG_DAMAGE_TYPE_BY_ID: dict[int, str] = {
+    0: "Slashing",
+    1: "Piercing",
+    2: "Crushing",
+    3: "Fire",
+    4: "Cold",
+    5: "Lightning",
+    6: "Poison",
+    7: "Holy",
+    8: "Shadow",
+    99: "TrueDamage",
+    100: "Healing",
+}
+
+
+def deterministic_phase1_crit_roll_q32(
+    tick_seed: int, crit_roll_seed: int, attacker_id: int, cast_seq: int
+) -> int:
+    """Phase 1 crit roll (NO victim_id so projectiles/zones freeze deterministically before impact)."""
+    raw = (
+        b"SMA-ROLL-V1"
+        + struct.pack("<QQQQ", tick_seed, crit_roll_seed, attacker_id, cast_seq)
+        + b"CRIT"
+    )
+    return struct.unpack("<I", hashlib.sha256(raw).digest()[:4])[0]
+
+
+def preroll_arpg_combat_context(
+    *,
+    base_damage: int,
+    damage_type: str,
+    offensive: dict[str, int],
+    tick_seed: int = 100,
+    crit_roll_seed: int = 0,
+    attacker_id: int = 1,
+    cast_seq: int = 0,
+    conversion_table: list[int] | None = None,
+    data_epoch: int = 1,
+    damage_origin: str = "DirectCast",
+    proc_depth: int = 0,
+    falloff_curve: str = "None",
+    falloff_radius: int = 0,
+    armor_penetration_pct: int = 0,
+    armor_penetration_flat: int = 0,
+) -> dict[str, Any]:
+    """Phase 1 Pre-Roll: global + typed multipliers, single-pass conversion (<=1.0), cast-scoped crit once."""
+    scaled = max(0, base_damage)
+    breakdown: dict[str, int] = {damage_type: scaled}
+    if damage_type not in ("Healing", "TrueDamage"):
+        scaled = fx_mul_floor_sat(scaled, max(0, offensive.get("global_damage_multiplier", ONE)))
+        if damage_type in ARPG_PHYSICAL_DAMAGE_TYPES:
+            scaled = fx_mul_floor_sat(scaled, max(0, offensive.get("physical_damage_multiplier", ONE)))
+        elif damage_type in ARPG_ELEMENTAL_DAMAGE_TYPES:
+            scaled = fx_mul_floor_sat(scaled, max(0, offensive.get("spell_damage_multiplier", ONE)))
+            scaled = fx_mul_floor_sat(scaled, max(0, offensive.get("elemental_damage_multiplier", ONE)))
+        conv = conversion_table or [0] * 16
+        if len(conv) != 16:
+            raise ValueError("conversion_table must have length 16")
+        pos_conv = [max(0, c) for c in conv]
+        total_conv = sum(pos_conv)
+        if total_conv > 0:
+            norm_conv = (
+                [fx_div_trunc_sat(c, total_conv) for c in pos_conv]
+                if total_conv > ONE
+                else pos_conv
+            )
+            used_frac = min(ONE, sum(norm_conv))
+            rem = fx_mul_floor_sat(scaled, fx_sub_sat(ONE, used_frac))
+            new_breakdown: dict[str, int] = {}
+            if rem > 0:
+                new_breakdown[damage_type] = new_breakdown.get(damage_type, 0) + rem
+            for idx, frac in enumerate(norm_conv):
+                if frac > 0 and idx in ARPG_DAMAGE_TYPE_BY_ID:
+                    tgt = ARPG_DAMAGE_TYPE_BY_ID[idx]
+                    part = fx_mul_floor_sat(scaled, frac)
+                    if part > 0:
+                        new_breakdown[tgt] = new_breakdown.get(tgt, 0) + part
+            breakdown = new_breakdown
+            scaled = sum(breakdown.values())
+        else:
+            breakdown = {damage_type: scaled}
+    elif damage_type == "TrueDamage":
+        scaled = fx_mul_floor_sat(scaled, max(0, offensive.get("global_damage_multiplier", ONE)))
+        breakdown = {damage_type: scaled}
+
+    did_crit = False
+    if damage_type != "Healing":
+        crit_c = fx_clamp(offensive.get("crit_chance", 0), 0, fx_parse_decimal("0.75"))
+        crit_m = fx_clamp(offensive.get("crit_multiplier", fx_parse_decimal("1.5")), ONE, fx_from_i32(5))
+        if crit_c > 0 and deterministic_phase1_crit_roll_q32(tick_seed, crit_roll_seed, attacker_id, cast_seq) < crit_c:
+            did_crit = True
+            scaled = fx_mul_floor_sat(scaled, crit_m)
+            breakdown = {k: fx_mul_floor_sat(v, crit_m) for k, v in breakdown.items()}
+
+    return {
+        "data_epoch": data_epoch,
+        "attacker_id": attacker_id,
+        "cast_seq": cast_seq,
+        "base_damage": scaled,
+        "damage_type": damage_type,
+        "damage_breakdown": breakdown,
+        "is_critical_strike": did_crit,
+        "armor_penetration_pct": fx_clamp(armor_penetration_pct, 0, ONE),
+        "armor_penetration_flat": max(0, armor_penetration_flat),
+        "damage_origin": damage_origin,
+        "proc_depth": proc_depth,
+        "falloff_curve": falloff_curve,
+        "falloff_radius": falloff_radius,
+        "impact_distance": 0,  # Computed dynamically at Phase 2 impact time.
+    }
+
+
 def compile_arpg_stats(
     level: int, vigor: int, agility: int, endurance: int, intellect: int, perception: int, willpower: int, spirit: int, attunement: int, fortune: int,
     modifiers: list[tuple[str, str, int]] | None = None,
+    *,
+    resolve: int = 0,
+    presence: int = 0,
+    cunning: int = 0,
 ) -> dict[str, int]:
-    """Exact Q32.32 stat compilation (all 9 combat attrs + level_mult) & 4-pass StatModifier layering + cap/floor clamping (T1-01 & T1-05)."""
+    """Complete Q32.32 stat compilation (all 12 PrimaryAttributes, 16 resistances, every Offense/Defense/Core field) & 4-pass layering (T1-01 & T1-05)."""
+    _ = presence  # Presence drives aura/threat/vendor modifiers off-tick or via Buffs.
     level_mult = fx_add_sat(ONE, max(level - 1, 0) * fx_parse_decimal("0.02"))
     base_hp = 100 + level * 20 + endurance * 12 + vigor * 3
     base_res = 50 + level * 5 + intellect * 8 + spirit * 4
-    max_hp = max(0, fx_to_i32_floor(fx_mul_floor_sat(fx_from_i32(base_hp), level_mult)))
-    max_resource = max(0, fx_to_i32_floor(fx_mul_floor_sat(fx_from_i32(base_res), level_mult)))
     evasion_rating = agility * fx_from_i32(5)
     eff: dict[str, int] = {
-        "max_hp": max_hp,
-        "max_resource": max_resource,
+        "max_hp_bonus": 0,
+        "max_resource_bonus": 0,
+        "hp_regen_per_tick": endurance * fx_parse_decimal("0.01"),
+        "resource_regen_per_tick": (intellect + spirit) * fx_parse_decimal("0.01"),
         "level_mult": level_mult,
+        "global_damage_multiplier": ONE,
         "physical_damage_multiplier": fx_add_sat(ONE, vigor * fx_parse_decimal("0.015")),
         "spell_damage_multiplier": fx_add_sat(ONE, intellect * fx_parse_decimal("0.015")),
         "elemental_damage_multiplier": fx_add_sat(ONE, attunement * fx_parse_decimal("0.015")),
@@ -2442,58 +2567,104 @@ def compile_arpg_stats(
             fx_from_i32(5),
             fx_add_sat(min(agility, 100) * fx_parse_decimal("0.02"), max(0, agility - 100) * fx_parse_decimal("0.005")),
         ),
+        "weight": fx_add_sat(ONE, endurance * fx_parse_decimal("0.02")),
+        "time_scale": ONE,
         "crit_chance": fx_add_sat(fx_parse_decimal("0.05"), perception * fx_parse_decimal("0.004")),
         "crit_multiplier": fx_add_sat(fx_parse_decimal("1.5"), fortune * fx_parse_decimal("0.01")),
+        "armor_penetration_pct": perception * fx_parse_decimal("0.002"),
+        "armor_penetration_flat": perception * fx_parse_decimal("0.5"),
         "cooldown_reduction": intellect * fx_parse_decimal("0.003"),
+        "lifesteal_pct": 0,
+        "spell_vamp_pct": 0,
+        "status_effect_duration": fx_add_sat(ONE, spirit * fx_parse_decimal("0.005")),
+        "aoe_radius_multiplier": fx_add_sat(ONE, perception * fx_parse_decimal("0.002")),
+        "projectile_speed_multiplier": fx_add_sat(ONE, agility * fx_parse_decimal("0.002")),
+        "proc_chance_multiplier": fx_add_sat(ONE, fortune * fx_parse_decimal("0.005")),
+        "debuff_bonus_damage": cunning * fx_parse_decimal("0.5"),
+        "ambush_damage_multiplier": fx_add_sat(ONE, cunning * fx_parse_decimal("0.01")),
+        "counter_attack_chance": cunning * fx_parse_decimal("0.003"),
         "evasion_rating": evasion_rating,
         "evasion_chance": compute_evasion_chance(evasion_rating),
         "block_chance": vigor * fx_parse_decimal("0.002"),
         "block_effectiveness": fx_parse_decimal("0.5"),
+        "thorns_damage": attunement * fx_from_i32(1),
         "damage_reduction_pct": 0,
         "damage_threshold": 0,
         "incoming_damage_amp": ONE,
-        "lifesteal_pct": 0,
-        "spell_vamp_pct": 0,
         "healing_received_multiplier": fx_add_sat(ONE, spirit * fx_parse_decimal("0.005")),
-        "proc_chance_multiplier": fx_add_sat(ONE, fortune * fx_parse_decimal("0.005")),
         "status_effect_resistance": willpower * fx_parse_decimal("0.005"),
+        "curse_resistance": resolve * fx_parse_decimal("0.005"),
         "poise": fx_mul_floor_sat(fx_from_i32(endurance), fx_from_i32(2)),
-        "resistance_fire": attunement * fx_parse_decimal("0.25"),
-        "resistance_physical": fx_add_sat(attunement * fx_parse_decimal("0.25"), endurance * fx_parse_decimal("0.2")),
     }
+    for ridx in range(16):
+        rbase = attunement * fx_parse_decimal("0.25")
+        if ridx in (0, 1, 2):
+            rbase = fx_add_sat(rbase, endurance * fx_parse_decimal("0.2"))
+        eff[f"resistance_{ridx}"] = rbase
+
+    def _canon_field(fld: str) -> str:
+        if fld == "resistance_fire":
+            return "resistance_3"
+        if fld == "resistance_physical":
+            return "resistance_0"
+        return fld
+
     mods = modifiers or []
     for op, fld, val in mods:
         if op == "FlatAdd":
-            eff[fld] = fx_add_sat(eff[fld], val)
+            cf = _canon_field(fld)
+            eff[cf] = fx_add_sat(eff[cf], val)
     for op, fld, val in mods:
         if op == "Multiplicative":
-            eff[fld] = fx_mul_floor_sat(eff[fld], val)
+            cf = _canon_field(fld)
+            eff[cf] = fx_mul_floor_sat(eff[cf], val)
     for op, fld, val in mods:
         if op == "Override":
-            eff[fld] = val
+            cf = _canon_field(fld)
+            eff[cf] = val
+
+    eff["max_hp"] = max(0, fx_to_i64_floor(fx_add_sat(fx_mul_floor_sat(fx_from_i32(base_hp), level_mult), eff["max_hp_bonus"])))
+    eff["max_resource"] = max(0, fx_to_i64_floor(fx_add_sat(fx_mul_floor_sat(fx_from_i32(base_res), level_mult), eff["max_resource_bonus"])))
+    eff["hp_regen_per_tick"] = max(eff["hp_regen_per_tick"], 0)
+    eff["resource_regen_per_tick"] = max(eff["resource_regen_per_tick"], 0)
+    eff["global_damage_multiplier"] = max(eff["global_damage_multiplier"], 0)
     eff["physical_damage_multiplier"] = max(eff["physical_damage_multiplier"], 0)
     eff["spell_damage_multiplier"] = max(eff["spell_damage_multiplier"], 0)
     eff["elemental_damage_multiplier"] = max(eff["elemental_damage_multiplier"], 0)
     eff["attack_speed"] = max(eff["attack_speed"], fx_parse_decimal("0.1"))
     eff["move_speed"] = fx_clamp(eff["move_speed"], 0, fx_from_i32(100))
+    eff["weight"] = max(eff["weight"], fx_parse_decimal("0.1"))
+    eff["time_scale"] = fx_clamp(eff["time_scale"], fx_parse_decimal("0.1"), fx_from_i32(4))
     eff["crit_chance"] = fx_clamp(eff["crit_chance"], 0, fx_parse_decimal("0.75"))
     eff["crit_multiplier"] = fx_clamp(eff["crit_multiplier"], ONE, fx_from_i32(5))
+    eff["armor_penetration_pct"] = fx_clamp(eff["armor_penetration_pct"], 0, ONE)
+    eff["armor_penetration_flat"] = max(eff["armor_penetration_flat"], 0)
     eff["cooldown_reduction"] = fx_clamp(eff["cooldown_reduction"], 0, fx_parse_decimal("0.50"))
+    eff["lifesteal_pct"] = fx_clamp(eff["lifesteal_pct"], 0, fx_parse_decimal("0.25"))
+    eff["spell_vamp_pct"] = fx_clamp(eff["spell_vamp_pct"], 0, fx_parse_decimal("0.25"))
+    eff["status_effect_duration"] = max(eff["status_effect_duration"], 0)
+    eff["aoe_radius_multiplier"] = max(eff["aoe_radius_multiplier"], 0)
+    eff["projectile_speed_multiplier"] = max(eff["projectile_speed_multiplier"], 0)
+    eff["proc_chance_multiplier"] = max(eff["proc_chance_multiplier"], 0)
+    eff["debuff_bonus_damage"] = max(eff["debuff_bonus_damage"], 0)
+    eff["ambush_damage_multiplier"] = max(eff["ambush_damage_multiplier"], 0)
+    eff["counter_attack_chance"] = fx_clamp(eff["counter_attack_chance"], 0, fx_parse_decimal("0.75"))
     eff["evasion_rating"] = max(eff["evasion_rating"], 0)
     eff["evasion_chance"] = compute_evasion_chance(eff["evasion_rating"])
     eff["block_chance"] = fx_clamp(eff["block_chance"], 0, fx_parse_decimal("0.75"))
     eff["block_effectiveness"] = fx_clamp(eff["block_effectiveness"], 0, ONE)
+    eff["thorns_damage"] = max(eff["thorns_damage"], 0)
     eff["damage_reduction_pct"] = fx_clamp(eff["damage_reduction_pct"], 0, fx_parse_decimal("0.50"))
     eff["damage_threshold"] = max(eff["damage_threshold"], 0)
     eff["incoming_damage_amp"] = max(eff["incoming_damage_amp"], 0)
-    eff["lifesteal_pct"] = fx_clamp(eff["lifesteal_pct"], 0, fx_parse_decimal("0.25"))
-    eff["spell_vamp_pct"] = fx_clamp(eff["spell_vamp_pct"], 0, fx_parse_decimal("0.25"))
     eff["healing_received_multiplier"] = max(eff["healing_received_multiplier"], 0)
-    eff["proc_chance_multiplier"] = max(eff["proc_chance_multiplier"], 0)
     eff["status_effect_resistance"] = fx_clamp(eff["status_effect_resistance"], 0, ONE)
+    eff["curse_resistance"] = fx_clamp(eff["curse_resistance"], 0, ONE)
     eff["poise"] = max(eff["poise"], 0)
-    eff["resistance_fire"] = fx_clamp(eff["resistance_fire"], fx_from_i32(-100), fx_from_i32(85))
-    eff["resistance_physical"] = fx_clamp(eff["resistance_physical"], fx_from_i32(-100), fx_from_i32(85))
+    for ridx in range(16):
+        eff[f"resistance_{ridx}"] = fx_clamp(eff[f"resistance_{ridx}"], fx_from_i32(-100), fx_from_i32(85))
+    eff["resistance_fire"] = eff["resistance_3"]
+    eff["resistance_physical"] = eff["resistance_0"]
     return eff
 
 
@@ -2531,12 +2702,22 @@ def resolve_arpg_hit_pipeline(
     victim_barrier_hp: int = 0,
     healing_received_multiplier: int = ONE,
     lifesteal_pct: int = 0,
+    spell_vamp_pct: int = 0,
     thorns_available: bool = False,
+    thorns_damage: int = 0,
     counter_attack_chance: int = 0,
+    defender_base_attack: int = 0,
     on_hit_proc: bool = False,
+    debuff_bonus_damage: int = 0,
+    knockback_force: int = 0,
+    victim_monster_type_id: int = 0,
+    victim_pos: dict[str, int] | None = None,
+    participating_entities: list[int] | None = None,
     current_tick: int = 1,
     procs_this_tick: int = 0,
     procs_last_tick: int = 1,
+    attacker_procs_this_tick: int = 0,
+    attacker_procs_last_tick: int | None = None,
     status_effect_id: int | None = None,
     status_effect_kind: str = "Debuff",
     status_base_duration_ticks: int = 0,
@@ -2544,32 +2725,41 @@ def resolve_arpg_hit_pipeline(
     status_effect_resistance: int = 0,
     curse_resistance: int = 0,
 ) -> dict[str, Any]:
-    """Exact 13-step ARPG combat resolution pipeline matching combat-pipeline.md §2."""
-    effective_procs = procs_this_tick if current_tick == procs_last_tick else 0
+    """Exact 13-step ARPG Phase 2 combat resolution pipeline matching combat-pipeline.md §2."""
+    victim_effective_procs = procs_this_tick if current_tick == procs_last_tick else 0
+    attacker_effective_procs = (
+        (attacker_procs_this_tick if current_tick == attacker_procs_last_tick else 0)
+        if attacker_procs_last_tick is not None
+        else victim_effective_procs
+    )
     # Step 1: Immunity & Healing
     if is_dead or (is_invulnerable and damage_type != "Healing"):
         return {
             "incoming_q32": 0, "incoming_int": 0, "absorbed": 0,
             "hp_loss": 0, "hp_after": victim_hp, "barrier_after": victim_barrier_hp,
-            "leech_hp": 0, "healed": 0, "immune": is_invulnerable, "dodged": False,
-            "blocked": False, "is_critical_strike": False,
-            "fired_procs": [], "procs_fired": 0, "reactive_proc_enqueued": False,
-            "procs_this_tick_after": effective_procs, "procs_last_tick_after": current_tick,
+            "leech_hp": 0, "spell_vamp_hp": 0, "healed": 0, "knockback_applied": 0,
+            "immune": is_invulnerable, "dodged": False, "blocked": False, "is_critical_strike": False,
+            "fired_procs": [], "follow_up_procs": [], "procs_fired": 0, "reactive_proc_enqueued": False,
+            "procs_this_tick_after": victim_effective_procs, "procs_last_tick_after": current_tick,
+            "victim_procs_this_tick_after": victim_effective_procs, "victim_procs_last_tick_after": current_tick,
+            "attacker_procs_this_tick_after": attacker_effective_procs, "attacker_procs_last_tick_after": current_tick,
             "status_applied": False, "status_duration_ticks": 0,
-            "killed": False, "is_dead_after": is_dead,
+            "killed": False, "is_dead_after": is_dead, "emitted_hard_events": [],
         }
     if damage_type == "Healing":
-        healed = max(0, fx_to_i32_floor(fx_mul_floor_sat(base_damage, max(0, healing_received_multiplier))))
+        healed = max(0, fx_to_i64_floor(fx_mul_floor_sat(base_damage, max(0, healing_received_multiplier))))
         hp_after = min(victim_max_hp, victim_hp + healed)
         return {
-            "incoming_q32": base_damage, "incoming_int": max(0, fx_to_i32_floor(base_damage)), "absorbed": 0,
+            "incoming_q32": base_damage, "incoming_int": max(0, fx_to_i64_floor(base_damage)), "absorbed": 0,
             "hp_loss": 0, "hp_after": hp_after, "barrier_after": victim_barrier_hp,
-            "leech_hp": 0, "healed": hp_after - victim_hp, "immune": False, "dodged": False,
-            "blocked": False, "is_critical_strike": False,
-            "fired_procs": [], "procs_fired": 0, "reactive_proc_enqueued": False,
-            "procs_this_tick_after": effective_procs, "procs_last_tick_after": current_tick,
+            "leech_hp": 0, "spell_vamp_hp": 0, "healed": hp_after - victim_hp, "knockback_applied": 0,
+            "immune": False, "dodged": False, "blocked": False, "is_critical_strike": False,
+            "fired_procs": [], "follow_up_procs": [], "procs_fired": 0, "reactive_proc_enqueued": False,
+            "procs_this_tick_after": victim_effective_procs, "procs_last_tick_after": current_tick,
+            "victim_procs_this_tick_after": victim_effective_procs, "victim_procs_last_tick_after": current_tick,
+            "attacker_procs_this_tick_after": attacker_effective_procs, "attacker_procs_last_tick_after": current_tick,
             "status_applied": False, "status_duration_ticks": 0,
-            "killed": False, "is_dead_after": is_dead,
+            "killed": False, "is_dead_after": is_dead, "emitted_hard_events": [],
         }
     # Step 2: Avoidance (Evasion via rating -> probability + SHA-256 roll)
     if damage_type != "TrueDamage" and evasion_rating > 0:
@@ -2579,24 +2769,26 @@ def resolve_arpg_hit_pipeline(
             return {
                 "incoming_q32": 0, "incoming_int": 0, "absorbed": 0,
                 "hp_loss": 0, "hp_after": victim_hp, "barrier_after": victim_barrier_hp,
-                "leech_hp": 0, "healed": 0, "immune": False, "dodged": True,
-                "blocked": False, "is_critical_strike": False,
-                "fired_procs": [], "procs_fired": 0, "reactive_proc_enqueued": False,
-                "procs_this_tick_after": effective_procs, "procs_last_tick_after": current_tick,
+                "leech_hp": 0, "spell_vamp_hp": 0, "healed": 0, "knockback_applied": 0,
+                "immune": False, "dodged": True, "blocked": False, "is_critical_strike": False,
+                "fired_procs": [], "follow_up_procs": [], "procs_fired": 0, "reactive_proc_enqueued": False,
+                "procs_this_tick_after": victim_effective_procs, "procs_last_tick_after": current_tick,
+                "victim_procs_this_tick_after": victim_effective_procs, "victim_procs_last_tick_after": current_tick,
+                "attacker_procs_this_tick_after": attacker_effective_procs, "attacker_procs_last_tick_after": current_tick,
                 "status_applied": False, "status_duration_ticks": 0,
-                "killed": False, "is_dead_after": is_dead,
+                "killed": False, "is_dead_after": is_dead, "emitted_hard_events": [],
             }
-    # Step 3: Crit (Phase 1 roll preserved in Phase 2)
+    # Step 3: Crit validation — Phase 2 NEVER re-multiplies pre-rolled base_damage!
     incoming = max(0, base_damage)
     if is_critical_strike is None:
         crit_c = fx_clamp(crit_chance, 0, fx_parse_decimal("0.75"))
         crit_roll = deterministic_roll_q32(tick_seed, crit_roll_seed, attacker_id, victim_id, b"CRIT")
         did_crit = crit_c > 0 and crit_roll < crit_c
+        if did_crit:
+            incoming = fx_mul_floor_sat(incoming, fx_clamp(crit_multiplier, ONE, fx_from_i32(5)))
     else:
         did_crit = bool(is_critical_strike)
-    if did_crit:
-        incoming = fx_mul_floor_sat(incoming, fx_clamp(crit_multiplier, ONE, fx_from_i32(5)))
-    # Step 4: Conditionals (ascending array order, max 8)
+    # Step 4: Conditionals (ascending array order, max 8, full i64-safe HP math)
     conds = conditionals or []
     if len(conds) > 8:
         raise ValueError("CombatContext.conditionals exceeds max_len 8")
@@ -2604,31 +2796,32 @@ def resolve_arpg_hit_pipeline(
         var = cond["variant"]
         if var == "MultiplyDamageIfTargetHpBelow":
             if victim_max_hp > 0:
-                hp_ratio = fx_div_trunc_sat(fx_from_i32(victim_hp), fx_from_i32(victim_max_hp))
+                hp_ratio = _clamp_i64((victim_hp << 32) // victim_max_hp)
                 if hp_ratio < cond["threshold_pct"]:
                     incoming = fx_mul_floor_sat(incoming, cond["multiplier"])
         elif var == "MultiplyDamageIfTargetMaxHpGreater":
             if victim_max_hp > cond["attacker_max_hp"]:
-                diff_k = fx_div_trunc_sat(fx_from_i32(victim_max_hp - cond["attacker_max_hp"]), fx_from_i32(1000))
+                diff_k = _clamp_i64(((victim_max_hp - cond["attacker_max_hp"]) << 32) // 1000)
                 mult = fx_add_sat(ONE, fx_mul_floor_sat(diff_k, cond["mult_per_1000"]))
                 incoming = fx_mul_floor_sat(incoming, mult)
         elif var == "AddDamageTargetMaxHpPct":
-            bonus = fx_mul_floor_sat(fx_from_i32(victim_max_hp), cond["pct_as_damage"])
+            bonus = _clamp_i64(victim_max_hp * cond["pct_as_damage"])
             incoming = fx_add_sat(incoming, bonus)
         else:
             raise ValueError(f"unknown OffensiveCondition variant '{var}'")
-    # Step 5: Distance falloff
+    # Step 5: Distance falloff (impact_distance computed dynamically at Phase 2 impact time)
     incoming = fx_mul_floor_sat(incoming, compute_falloff_multiplier(falloff_curve, impact_distance, falloff_radius))
     # Step 6: Victim-side incoming damage amplification
     incoming = fx_mul_floor_sat(incoming, max(0, incoming_damage_amp))
-    # Step 7: Block, Armor Penetration + Resistance & Damage Reduction
+    # Step 7: Block, Armor Penetration (clamped [0.0, 1.0]) + Resistance & Damage Reduction
     blocked = False
     if damage_type != "TrueDamage":
         bc = fx_clamp(block_chance, 0, fx_parse_decimal("0.75"))
         if bc > 0 and deterministic_roll_q32(tick_seed, crit_roll_seed, attacker_id, victim_id, b"BLOCK") < bc:
             blocked = True
             incoming = fx_mul_floor_sat(incoming, fx_sub_sat(ONE, fx_clamp(block_effectiveness, 0, ONE)))
-        eff_res = fx_mul_floor_sat(base_res, fx_sub_sat(ONE, armor_pen_pct))
+        pen_pct = fx_clamp(armor_pen_pct, 0, ONE)
+        eff_res = fx_mul_floor_sat(base_res, fx_sub_sat(ONE, pen_pct))
         eff_res = fx_sub_sat(eff_res, armor_pen_flat)
         eff_res = fx_clamp(eff_res, fx_from_i32(-100), fx_from_i32(85))
         res_factor = fx_sub_sat(ONE, fx_div_trunc_sat(eff_res, fx_from_i32(100)))
@@ -2637,35 +2830,76 @@ def resolve_arpg_hit_pipeline(
         incoming = fx_mul_floor_sat(incoming, fx_sub_sat(ONE, dr))
     # Step 8: Flat damage_threshold soak (floor 0)
     incoming = max(0, fx_sub_sat(incoming, max(0, damage_threshold)))
-    # Step 9: Barrier absorption & actual HP loss (capped by victim_hp)
-    incoming_int = max(0, fx_to_i32_floor(incoming))
+    # Step 9: Barrier absorption & actual HP loss (full i64-safe arithmetic)
+    incoming_int = max(0, fx_to_i64_floor(incoming))
     absorbed = min(victim_barrier_hp, incoming_int)
     barrier_after = victim_barrier_hp - absorbed
     hp_loss = min(victim_hp, incoming_int - absorbed)
-    # Step 10: HP delta
+    # Step 10: HP delta & knockback
     hp_after = victim_hp - hp_loss
-    # Step 11: Leech & Reactive procs (strictly actual hp_loss > 0, proc_depth == 0, procs_this_tick < 4)
+    knockback_applied = knockback_force
+    # Step 11: Leech / Spell Vamp & Independent Attacker vs Victim Reactive Proc Budgets
     fired_procs: list[str] = []
+    follow_up_procs: list[dict[str, Any]] = []
     leech_hp = 0
-    if hp_loss > 0 and proc_depth == 0 and damage_origin in ("DirectCast", "PeriodicEffect") and effective_procs < 4:
-        ls = fx_clamp(lifesteal_pct, 0, fx_parse_decimal("0.25"))
-        if ls > 0:
-            leech_hp = max(0, fx_to_i32_floor(fx_mul_floor_sat(fx_from_i32(hp_loss), ls)))
-        remaining_budget = 4 - effective_procs
-        if thorns_available and remaining_budget > 0:
+    spell_vamp_hp = 0
+    victim_procs_after = victim_effective_procs
+    attacker_procs_after = attacker_effective_procs
+    if hp_loss > 0 and proc_depth == 0 and damage_origin in ("DirectCast", "PeriodicEffect"):
+        if damage_type in ARPG_ELEMENTAL_DAMAGE_TYPES:
+            sv = fx_clamp(spell_vamp_pct, 0, fx_parse_decimal("0.25"))
+            if sv > 0:
+                spell_vamp_hp = max(0, (hp_loss * sv) >> 32)
+                leech_hp = spell_vamp_hp
+        else:
+            ls = fx_clamp(lifesteal_pct, 0, fx_parse_decimal("0.25"))
+            if ls > 0:
+                leech_hp = max(0, (hp_loss * ls) >> 32)
+        victim_remaining = max(0, 4 - victim_effective_procs)
+        attacker_remaining = max(0, 4 - attacker_effective_procs)
+        if thorns_available and victim_remaining > 0:
             fired_procs.append("Thorns")
-            remaining_budget -= 1
-        if counter_attack_chance > 0 and remaining_budget > 0:
+            follow_up_procs.append({
+                "proc": "Thorns",
+                "attacker_id": victim_id,
+                "target_id": attacker_id,
+                "damage": max(0, thorns_damage),
+                "damage_type": "TrueDamage",
+                "damage_origin": "ReactiveProc",
+                "proc_depth": 1,
+            })
+            victim_remaining -= 1
+            victim_procs_after += 1
+        if counter_attack_chance > 0 and victim_remaining > 0:
             cc = fx_clamp(counter_attack_chance, 0, ONE)
             if deterministic_roll_q32(tick_seed, crit_roll_seed, attacker_id, victim_id, b"COUNTER") < cc:
                 fired_procs.append("CounterAttack")
-                remaining_budget -= 1
-        if on_hit_proc and remaining_budget > 0:
+                follow_up_procs.append({
+                    "proc": "CounterAttack",
+                    "attacker_id": victim_id,
+                    "target_id": attacker_id,
+                    "damage": max(0, fx_mul_floor_sat(defender_base_attack, fx_parse_decimal("0.5"))),
+                    "damage_type": "Slashing",
+                    "damage_origin": "ReactiveProc",
+                    "proc_depth": 1,
+                })
+                victim_remaining -= 1
+                victim_procs_after += 1
+        if on_hit_proc and attacker_remaining > 0:
             fired_procs.append("OnHit")
-            remaining_budget -= 1
+            follow_up_procs.append({
+                "proc": "OnHit",
+                "attacker_id": attacker_id,
+                "target_id": victim_id,
+                "damage": max(0, debuff_bonus_damage),
+                "damage_type": damage_type,
+                "damage_origin": "ReactiveProc",
+                "proc_depth": 1,
+            })
+            attacker_remaining -= 1
+            attacker_procs_after += 1
     procs_fired = len(fired_procs)
     reactive = any(p in ("Thorns", "CounterAttack") for p in fired_procs)
-    procs_this_tick_after = effective_procs + procs_fired
     # Step 12: Status effect application
     status_applied = False
     status_duration_ticks = 0
@@ -2676,10 +2910,27 @@ def resolve_arpg_hit_pipeline(
             fx_mul_floor_sat(fx_from_i32(status_base_duration_ticks), max(0, status_effect_duration_mult)),
             fx_sub_sat(ONE, res_clamped),
         )
-        status_duration_ticks = max(0, fx_to_i32_floor(scaled))
+        status_duration_ticks = max(0, fx_to_i64_floor(scaled))
         status_applied = status_duration_ticks > 0
-    # Step 13: Death transition
-    killed = hp_after == 0
+    # Step 13: Death transition & hard events
+    killed = hp_after == 0 and not is_dead
+    emitted_hard_events: list[dict[str, Any]] = []
+    if killed:
+        if victim_monster_type_id == 0:
+            emitted_hard_events.append({
+                "variant": "PlayerDied",
+                "killer": attacker_id,
+                "victim": victim_id,
+            })
+        else:
+            emitted_hard_events.append({
+                "variant": "MonsterDied",
+                "killer": attacker_id,
+                "monster_id": victim_id,
+                "monster_type_id": victim_monster_type_id,
+                "location": victim_pos if victim_pos is not None else {"x": 0, "y": 0},
+                "participating_entities": sorted(participating_entities if participating_entities is not None else [attacker_id]),
+            })
     return {
         "incoming_q32": incoming,
         "incoming_int": incoming_int,
@@ -2688,20 +2939,28 @@ def resolve_arpg_hit_pipeline(
         "hp_after": hp_after,
         "barrier_after": barrier_after,
         "leech_hp": leech_hp,
+        "spell_vamp_hp": spell_vamp_hp,
         "healed": 0,
+        "knockback_applied": knockback_applied,
         "immune": False,
         "dodged": False,
         "blocked": blocked,
         "is_critical_strike": did_crit,
         "fired_procs": fired_procs,
+        "follow_up_procs": follow_up_procs,
         "procs_fired": procs_fired,
         "reactive_proc_enqueued": reactive,
-        "procs_this_tick_after": procs_this_tick_after,
+        "procs_this_tick_after": victim_procs_after,
         "procs_last_tick_after": current_tick,
+        "victim_procs_this_tick_after": victim_procs_after,
+        "victim_procs_last_tick_after": current_tick,
+        "attacker_procs_this_tick_after": attacker_procs_after,
+        "attacker_procs_last_tick_after": current_tick,
         "status_applied": status_applied,
         "status_duration_ticks": status_duration_ticks,
         "killed": killed,
         "is_dead_after": is_dead or killed,
+        "emitted_hard_events": emitted_hard_events,
     }
 
 
@@ -2711,8 +2970,9 @@ def execute_global_event_chunk(
     duration_ticks: int | None,
     chunk_index: int,
     affected_entity_ids: list[int],
+    is_wide_multi_cell: bool = False,
 ) -> dict[str, Any]:
-    """Model global-events.md §2: persistent events spawn zone on chunk 0 and NO-OP on chunk >= 1."""
+    """Model global-events.md §2: persistent events (duration > 0 AND pulse > 0) spawn zone on chunk 0 and NO-OP on chunk >= 1."""
     is_persistent = (
         duration_ticks is not None
         and duration_ticks > 0
@@ -2721,9 +2981,27 @@ def execute_global_event_chunk(
     )
     if is_persistent:
         if chunk_index == 0:
-            return {"mode": "persistent_zone", "spawned_zones": 1, "hit_entity_ids": [], "noop": False}
-        return {"mode": "persistent_zone", "spawned_zones": 0, "hit_entity_ids": [], "noop": True}
-    return {"mode": "instant", "spawned_zones": 0, "hit_entity_ids": sorted(affected_entity_ids), "noop": False}
+            return {
+                "mode": "persistent_zone",
+                "spawned_zones": 1,
+                "local_clipped_only": is_wide_multi_cell,
+                "hit_entity_ids": [],
+                "noop": False,
+            }
+        return {
+            "mode": "persistent_zone",
+            "spawned_zones": 0,
+            "local_clipped_only": False,
+            "hit_entity_ids": [],
+            "noop": True,
+        }
+    return {
+        "mode": "instant",
+        "spawned_zones": 0,
+        "local_clipped_only": False,
+        "hit_entity_ids": sorted(affected_entity_ids),
+        "noop": False,
+    }
 
 
 def resolve_claim_contention(
@@ -2732,21 +3010,85 @@ def resolve_claim_contention(
     target_entity_id: int,
     local_claims: list[dict[str, Any]],
     remote_claims: list[dict[str, Any]],
+    claim_window_ticks: int = CLAIM_WINDOW_TICKS,
+    pending_cap: int = 16,
 ) -> dict[str, Any]:
-    """Model npc-and-interactions.md §4.3: pool local + remote claims, lowest claimant_entity_id wins."""
-    pool: list[dict[str, Any]] = []
+    """Model npc-and-interactions.md §4.3: bounded T..T+CLAIM_WINDOW_TICKS arbitration window + late Conflict rejection."""
+    tagged: list[dict[str, Any]] = []
     for c in local_claims:
-        if c["target_entity_id"] == target_entity_id and c["claim_tick"] == current_tick:
-            pool.append(dict(c, source="local"))
+        if c["target_entity_id"] == target_entity_id:
+            tagged.append(dict(c, source="local", arrival_tick=c.get("delivered_tick", c["claim_tick"])))
     for c in remote_claims:
-        if c["target_entity_id"] == target_entity_id and c["claim_tick"] == current_tick:
-            pool.append(dict(c, source="remote"))
-    pool.sort(key=lambda c: c["claimant_entity_id"])
-    if not pool:
-        return {"winner": None, "local_rejections": [], "remote_relay_results": []}
-    winner = pool[0]
+        if c["target_entity_id"] == target_entity_id:
+            tagged.append(dict(c, source="remote", arrival_tick=c.get("delivered_tick", c["claim_tick"])))
+    if not tagged:
+        return {
+            "resolved": False,
+            "window_open_tick": None,
+            "pending_claim_resolve_tick": None,
+            "winner": None,
+            "despawn_entity_ids": [],
+            "local_rejections": [],
+            "remote_relay_results": [],
+            "late_local_rejections": [],
+            "late_remote_relay_results": [],
+        }
+
+    tagged.sort(key=lambda c: (c["arrival_tick"], c["claimant_entity_id"], c["claim_id"]))
+    window_open_tick = tagged[0]["arrival_tick"]
+    resolve_tick = window_open_tick + claim_window_ticks
+
+    pool: list[dict[str, Any]] = []
+    overflow: list[dict[str, Any]] = []
+    late: list[dict[str, Any]] = []
+    for c in tagged:
+        if c["arrival_tick"] <= resolve_tick:
+            if len(pool) < pending_cap:
+                pool.append(c)
+            else:
+                overflow.append(c)
+        else:
+            late.append(c)
+
     local_rejections: list[dict[str, Any]] = []
     remote_relay_results: list[dict[str, Any]] = []
+    late_local_rejections: list[dict[str, Any]] = []
+    late_remote_relay_results: list[dict[str, Any]] = []
+
+    def _reject(item: dict[str, Any], loc_out: list[dict[str, Any]], rem_out: list[dict[str, Any]]) -> None:
+        if item["source"] == "local":
+            loc_out.append({
+                "claim_id": item["claim_id"],
+                "claimant_entity_id": item["claimant_entity_id"],
+                "reject_reason_code": 3,  # ArpgMetaErrorCode::Conflict
+            })
+        else:
+            rem_out.append({
+                "claim_id": item["claim_id"],
+                "target_entity_id": target_entity_id,
+                "claimant_entity_id": item["claimant_entity_id"],
+                "won": False,
+                "reject_reason_code": 3,  # ArpgMetaErrorCode::Conflict
+            })
+
+    for item in overflow:
+        _reject(item, local_rejections, remote_relay_results)
+
+    if current_tick < resolve_tick:
+        return {
+            "resolved": False,
+            "window_open_tick": window_open_tick,
+            "pending_claim_resolve_tick": resolve_tick,
+            "winner": None,
+            "despawn_entity_ids": [],
+            "local_rejections": local_rejections,
+            "remote_relay_results": remote_relay_results,
+            "late_local_rejections": [],
+            "late_remote_relay_results": [],
+        }
+
+    pool.sort(key=lambda c: (c["claimant_entity_id"], c["claim_id"]))
+    winner = pool[0]
     if winner["source"] == "remote":
         remote_relay_results.append({
             "claim_id": winner["claim_id"],
@@ -2756,28 +3098,24 @@ def resolve_claim_contention(
             "reject_reason_code": 0,
         })
     for loser in pool[1:]:
-        if loser["source"] == "local":
-            local_rejections.append({
-                "claim_id": loser["claim_id"],
-                "claimant_entity_id": loser["claimant_entity_id"],
-                "reject_reason_code": 3,  # ArpgMetaErrorCode::Conflict
-            })
-        else:
-            remote_relay_results.append({
-                "claim_id": loser["claim_id"],
-                "target_entity_id": target_entity_id,
-                "claimant_entity_id": loser["claimant_entity_id"],
-                "won": False,
-                "reject_reason_code": 3,  # ArpgMetaErrorCode::Conflict
-            })
+        _reject(loser, local_rejections, remote_relay_results)
+    for item in late:
+        _reject(item, late_local_rejections, late_remote_relay_results)
+
     return {
+        "resolved": True,
+        "window_open_tick": window_open_tick,
+        "pending_claim_resolve_tick": resolve_tick,
         "winner": {
             "claim_id": winner["claim_id"],
             "claimant_entity_id": winner["claimant_entity_id"],
             "source": winner["source"],
         },
+        "despawn_entity_ids": [target_entity_id],
         "local_rejections": local_rejections,
         "remote_relay_results": remote_relay_results,
+        "late_local_rejections": late_local_rejections,
+        "late_remote_relay_results": late_remote_relay_results,
     }
 
 
@@ -2785,22 +3123,23 @@ def paginate_recovery_inbox(
     entries: list[dict[str, Any]],
     cursor_entry_id: str | None = None,
     limit: int = 100,
+    now_unix_s: int | None = None,
 ) -> dict[str, Any]:
-    """Model inventory-and-loot.md §3.2: deterministic <=100-entry cursor pagination preserving instance_id."""
+    """Model inventory-and-loot.md §3.2: key-based ascending entry_id cursor pagination filtering claimed & expired rows."""
     clamped_limit = max(1, min(100, limit))
-    unclaimed = sorted(
-        (e for e in entries if not e.get("claimed", False)),
-        key=lambda e: (e["created_at"], e["entry_id"]),
+    eligible = sorted(
+        (
+            e for e in entries
+            if not e.get("claimed", False)
+            and (now_unix_s is None or e["expires_unix_s"] > now_unix_s)
+        ),
+        key=lambda e: e["entry_id"],
     )
-    start_idx = 0
-    if cursor_entry_id is not None:
-        for i, e in enumerate(unclaimed):
-            if e["entry_id"] == cursor_entry_id:
-                start_idx = i + 1
-                break
-        else:
-            start_idx = len(unclaimed)
-    remaining = unclaimed[start_idx:]
+    remaining = (
+        [e for e in eligible if e["entry_id"] > cursor_entry_id]
+        if cursor_entry_id is not None
+        else eligible
+    )
     page = [
         {
             "entry_id": e["entry_id"],
@@ -2817,7 +3156,7 @@ def paginate_recovery_inbox(
     return {
         "entries": page,
         "next_cursor": next_cursor,
-        "total_unclaimed": len(unclaimed),
+        "total_unclaimed": len(eligible),
     }
 
 
@@ -4789,10 +5128,18 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     }
     sample_active_cast = {
         "ability_id": 1001,
+        "data_epoch": 2,
         "target_pos": {"x": fx_from_i32(12), "y": fx_from_i32(-4)},
         "target_id": 20,
         "remaining_ticks": 15,
         "interruptible": True,
+    }
+    sample_pending_claim_entry = {
+        "claim_id": "33333333-4444-4555-8666-777777777710",
+        "claimant_entity_id": 10,
+        "claimant_character_id": "77777777-8888-4999-8aaa-bbbbbbbbbbbb",
+        "is_remote": True,
+        "source_arbiter_id": 2,
     }
     sample_threat_entry = {
         "entity_id": 10,
@@ -4812,8 +5159,10 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "quality_tier": 3,
         "quantity": 1,
         "source_monster_id": 20,
-        "eligible_entity_ids": [10, 11],
+        "eligible_entity_ids": list(range(10, 27)),  # 17 raid participants (proves >16 cap)
         "despawn_tick": 4200,
+        "pending_claim_resolve_tick": 1207,
+        "pending_claims": [sample_pending_claim_entry],
     }
     sample_arbiter_meta_req = {
         "variant": "DebitConsumable",
@@ -4849,6 +5198,8 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "level": 42,
         "faction_id": 1,
         "is_dead": False,
+        "base_move_speed": fx_from_i32(6),
+        "base_weight": fx_from_i32(1),
         "offensive": sample_offensive,
         "defensive": sample_defensive,
         "active_effects": [],
@@ -4905,9 +5256,13 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "secondary": sample_secondary,
             "max_hp": 1400,
             "max_resource": 350,
+            "base_move_speed": fx_from_i32(6),
+            "base_weight": fx_from_i32(1),
+            "level": 42,
         },
         {
             "variant": "SpawnWorldLoot",
+            "entity_id": (1 << 63) | (1 << 32) | 500,
             "drop_id": "33333333-4444-4555-8666-777777777701",
             "instance_id": 9001,
             "base_item_id": 501,
@@ -4915,7 +5270,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "quantity": 1,
             "position": {"x": fx_from_i32(15), "y": fx_from_i32(-8)},
             "source_monster_id": 20,
-            "eligible_entity_ids": [10, 11],
+            "eligible_entity_ids": list(range(10, 27)),  # 17 raid participants
             "despawn_tick": 4200,
         },
         {
@@ -4925,6 +5280,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "restore_hp": 250,
             "restore_resource": 50,
             "apply_effect_id": 101,
+            "expires_at_tick": 1500,
         },
         {
             "variant": "RetireForInstanceTransfer",
@@ -4977,7 +5333,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "despawn_tick": 4200,
         },
         {"variant": "ZoneCaptured", "faction": 1, "region": 4, "captured_by": 10},
-        {"variant": "MonsterDied", "killer": 10, "monster_id": 20, "monster_type_id": 300, "participating_entities": [10, 11]},
+        {"variant": "MonsterDied", "killer": 10, "monster_id": 20, "monster_type_id": 65536, "location": {"x": fx_from_i32(15), "y": fx_from_i32(-8)}, "participating_entities": list(range(10, 27))},
         {"variant": "BossSpawned", "boss_id": 50, "boss_type_id": 999, "location": {"x": 0, "y": fx_from_i32(-50)}, "spawn_tick": 605},
         {"variant": "LootClaimed", "drop_id": "33333333-4444-4555-8666-777777777701", "character_id": "77777777-8888-4999-8aaa-bbbbbbbbbbbb", "instance_id": 9001},
         {
@@ -4993,6 +5349,14 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "entity_id": 10,
             "character_id": "77777777-8888-4999-8aaa-bbbbbbbbbbbb",
             "source_arbiter_id": 3,
+            "destination_instance_id": 42,
+        },
+        {
+            "variant": "InstanceTransferSpawned",
+            "transfer_id": "33333333-4444-4555-8666-777777777720",
+            "entity_id": 10,
+            "character_id": "77777777-8888-4999-8aaa-bbbbbbbbbbbb",
+            "destination_arbiter_id": 7,
             "destination_instance_id": 42,
         },
     ]
@@ -5037,6 +5401,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     arpg_valid = [
         encode_roundtrip("ArpgEntityExt", arpg_ext_val),
         encode_roundtrip("ActiveCastState", sample_active_cast),
+        encode_roundtrip("PendingClaimEntry", sample_pending_claim_entry),
         encode_roundtrip("ThreatEntry", sample_threat_entry),
         encode_roundtrip("NpcThreatState", sample_npc_threat),
         encode_roundtrip("ArpgWorldLootExt", sample_world_loot_ext),
@@ -5057,21 +5422,21 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         *[encode_roundtrip("ArpgHardEvent", ahe) for ahe in all_arpg_hard_events],
     ]
 
-    v3_ext_bytes = encode_arpg_versioned(codec, "ArpgEntityExt", arpg_ext_val, ARPG_GAME_SCHEMA_VERSION)
-    assert decode_arpg_versioned(codec, "ArpgEntityExt", v3_ext_bytes) == arpg_ext_val
-    v2_ext_bytes = encode_arpg_versioned(codec, "ArpgEntityExt", arpg_ext_val, 2)
+    v4_ext_bytes = encode_arpg_versioned(codec, "ArpgEntityExt", arpg_ext_val, ARPG_GAME_SCHEMA_VERSION)
+    assert decode_arpg_versioned(codec, "ArpgEntityExt", v4_ext_bytes) == arpg_ext_val
+    v3_ext_bytes = encode_arpg_versioned(codec, "ArpgEntityExt", arpg_ext_val, 3)
     try:
-        decode_arpg_versioned(codec, "ArpgEntityExt", v2_ext_bytes)
-        raise AssertionError("failed to reject old ARPG game_schema_version=2")
+        decode_arpg_versioned(codec, "ArpgEntityExt", v3_ext_bytes)
+        raise AssertionError("failed to reject old ARPG game_schema_version=3")
     except WireDecodeError as exc:
         assert exc.code == "UnsupportedVersion"
 
-    v3_cmd_bytes = encode_arpg_versioned(codec, "ArpgMetaCommand", all_arpg_meta_cmds[0], ARPG_GAME_SCHEMA_VERSION)
-    assert decode_arpg_versioned(codec, "ArpgMetaCommand", v3_cmd_bytes) == all_arpg_meta_cmds[0]
-    v2_cmd_bytes = encode_arpg_versioned(codec, "ArpgMetaCommand", all_arpg_meta_cmds[0], 2)
+    v4_cmd_bytes = encode_arpg_versioned(codec, "ArpgMetaCommand", all_arpg_meta_cmds[0], ARPG_GAME_SCHEMA_VERSION)
+    assert decode_arpg_versioned(codec, "ArpgMetaCommand", v4_cmd_bytes) == all_arpg_meta_cmds[0]
+    v3_cmd_bytes = encode_arpg_versioned(codec, "ArpgMetaCommand", all_arpg_meta_cmds[0], 3)
     try:
-        decode_arpg_versioned(codec, "ArpgMetaCommand", v2_cmd_bytes)
-        raise AssertionError("failed to reject old ARPG meta command game_schema_version=2")
+        decode_arpg_versioned(codec, "ArpgMetaCommand", v3_cmd_bytes)
+        raise AssertionError("failed to reject old ARPG meta command game_schema_version=3")
     except WireDecodeError as exc:
         assert exc.code == "UnsupportedVersion"
 
@@ -5117,28 +5482,28 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "game_schema_version": ARPG_GAME_SCHEMA_VERSION,
             "valid_records": arpg_valid,
             "versioned_payloads": {
-                "versioned_entity_ext_v3": {
+                "versioned_entity_ext_v4": {
                     "type": "ArpgEntityExt",
                     "game_schema_version": ARPG_GAME_SCHEMA_VERSION,
-                    "hex": v3_ext_bytes.hex(),
+                    "hex": v4_ext_bytes.hex(),
                     "expected_value": arpg_ext_val,
                 },
-                "versioned_entity_ext_v2_rejected": {
+                "versioned_entity_ext_v3_rejected": {
                     "type": "ArpgEntityExt",
-                    "game_schema_version": 2,
-                    "hex": v2_ext_bytes.hex(),
+                    "game_schema_version": 3,
+                    "hex": v3_ext_bytes.hex(),
                     "expected_error": "UnsupportedVersion",
                 },
-                "versioned_meta_command_v3": {
+                "versioned_meta_command_v4": {
                     "type": "ArpgMetaCommand",
                     "game_schema_version": ARPG_GAME_SCHEMA_VERSION,
-                    "hex": v3_cmd_bytes.hex(),
+                    "hex": v4_cmd_bytes.hex(),
                     "expected_value": all_arpg_meta_cmds[0],
                 },
-                "versioned_meta_command_v2_rejected": {
+                "versioned_meta_command_v3_rejected": {
                     "type": "ArpgMetaCommand",
-                    "game_schema_version": 2,
-                    "hex": v2_cmd_bytes.hex(),
+                    "game_schema_version": 3,
+                    "hex": v3_cmd_bytes.hex(),
                     "expected_error": "UnsupportedVersion",
                 },
             },
@@ -5667,6 +6032,11 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
 
     hit_params_list = [
         ("negative_resistance_minus_50_amplifies_1_5x", {"base_damage": fx_from_i32(100), "damage_type": "Fire", "base_res": fx_from_i32(-50), "victim_hp": 1000}),
+        ("phase2_preserves_phase1_crit_without_double_multiply", {"base_damage": fx_from_i32(150), "damage_type": "Slashing", "is_critical_strike": True, "crit_multiplier": fx_parse_decimal("1.5"), "victim_hp": 1000}),
+        ("armor_pen_150_pct_clamped_to_100_pct", {"base_damage": fx_from_i32(100), "damage_type": "Fire", "base_res": fx_from_i32(50), "armor_pen_pct": fx_parse_decimal("1.5"), "victim_hp": 1000}),
+        ("i64_hp_exceeding_i32_max", {"base_damage": fx_from_i32(250), "damage_type": "Slashing", "victim_hp": 5_000_000_000, "victim_max_hp": 6_000_000_000, "victim_barrier_hp": 100, "lifesteal_pct": fx_parse_decimal("0.1"), "conditionals": [{"variant": "MultiplyDamageIfTargetHpBelow", "threshold_pct": fx_parse_decimal("0.9"), "multiplier": fx_from_i32(2)}]}),
+        ("spell_vamp_and_independent_proc_budgets", {"base_damage": fx_from_i32(100), "damage_type": "Fire", "victim_hp": 1000, "spell_vamp_pct": fx_parse_decimal("0.2"), "thorns_available": True, "thorns_damage": 15, "on_hit_proc": True, "debuff_bonus_damage": fx_from_i32(20), "knockback_force": fx_from_i32(5), "current_tick": 10, "procs_this_tick": 4, "procs_last_tick": 10, "attacker_procs_this_tick": 0, "attacker_procs_last_tick": 10}),
+        ("monster_death_emits_u32_monster_type_and_location", {"base_damage": fx_from_i32(500), "damage_type": "TrueDamage", "victim_hp": 100, "victim_max_hp": 1000, "victim_monster_type_id": 65536, "victim_pos": {"x": fx_from_i32(15), "y": fx_from_i32(-8)}, "participating_entities": list(range(10, 27))}),
         ("barrier_full_absorption_suppresses_step11_procs_and_leech", {"base_damage": fx_from_i32(120), "damage_type": "Slashing", "victim_hp": 1000, "victim_barrier_hp": 200, "lifesteal_pct": fx_parse_decimal("0.1"), "thorns_available": True}),
         ("barrier_partial_overflow_fires_step11_procs_on_actual_hp_loss", {"base_damage": fx_from_i32(120), "damage_type": "Slashing", "victim_hp": 1000, "victim_barrier_hp": 50, "lifesteal_pct": fx_parse_decimal("0.1"), "thorns_available": True, "on_hit_proc": True}),
         ("invulnerable_ignores_damage_allows_healing", {"base_damage": fx_from_i32(100), "damage_type": "Slashing", "is_invulnerable": True, "victim_hp": 500, "victim_max_hp": 1000}),
@@ -5704,6 +6074,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "victim_hp": 400,
             "victim_max_hp": 2000,
             "counter_attack_chance": fx_parse_decimal("0.5"),
+            "defender_base_attack": fx_from_i32(40),
             "status_effect_id": 109,
             "status_effect_kind": "Curse",
             "status_base_duration_ticks": 120,
@@ -5715,6 +6086,29 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         {"name": hname, "params": hparams, "expected": resolve_arpg_hit_pipeline(**hparams)}
         for hname, hparams in hit_params_list
     ]
+
+    preroll_cases = [
+        {
+            "name": "phase1_preroll_global_typed_conversion_and_cast_scoped_crit",
+            "input": {
+                "base_damage": fx_from_i32(100),
+                "damage_type": "Slashing",
+                "offensive": {
+                    "global_damage_multiplier": fx_parse_decimal("1.2"),
+                    "physical_damage_multiplier": fx_parse_decimal("1.5"),
+                    "crit_chance": fx_parse_decimal("0.75"),
+                    "crit_multiplier": fx_from_i32(2),
+                },
+                "conversion_table": [0, 0, 0, fx_parse_decimal("0.7"), fx_parse_decimal("0.7")] + [0] * 11,
+                "tick_seed": 100,
+                "crit_roll_seed": 1,
+                "attacker_id": 1,
+                "cast_seq": 7,
+            },
+        }
+    ]
+    for pc in preroll_cases:
+        pc["expected"] = preroll_arpg_combat_context(**pc["input"])
 
     chunked_ge_cases = [
         {
@@ -5728,11 +6122,46 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "expected": execute_global_event_chunk(pulse_interval_ticks=60, duration_ticks=180, chunk_index=1, affected_entity_ids=[257]),
         },
         {
+            "name": "wide_persistent_zone_sets_local_clipped_only",
+            "input": {"pulse_interval_ticks": 60, "duration_ticks": 3600, "chunk_index": 0, "affected_entity_ids": [1, 2], "is_wide_multi_cell": True},
+            "expected": execute_global_event_chunk(pulse_interval_ticks=60, duration_ticks=3600, chunk_index=0, affected_entity_ids=[1, 2], is_wide_multi_cell=True),
+        },
+        {
+            "name": "pulse_interval_zero_treated_as_instant",
+            "input": {"pulse_interval_ticks": 0, "duration_ticks": 180, "chunk_index": 0, "affected_entity_ids": [9, 3]},
+            "expected": execute_global_event_chunk(pulse_interval_ticks=0, duration_ticks=180, chunk_index=0, affected_entity_ids=[9, 3]),
+        },
+        {
             "name": "instant_257_chunk1_hits_entity",
             "input": {"pulse_interval_ticks": None, "duration_ticks": 0, "chunk_index": 1, "affected_entity_ids": [257]},
             "expected": execute_global_event_chunk(pulse_interval_ticks=None, duration_ticks=0, chunk_index=1, affected_entity_ids=[257]),
         },
     ]
+
+    wide_zone_split_merge = SplitMergeSimulator.run_merge(
+        snapshot_tick=600,
+        cutover_tick=601,
+        topology_epoch=4,
+        retiring_entities=[{"entity_id": 200, "handoff_seq": 1}],
+        absorbing_entities=[{"entity_id": 100, "handoff_seq": 1}],
+        committed_handoff_seqs={},
+        attached_zones=[],
+        static_zones=[
+            {"zone_id": (1 << 63) | (1 << 32) | 77, "attached_entity": None, "local_clipped_only": True},
+            {"zone_id": (1 << 63) | (1 << 32) | 77, "attached_entity": None, "local_clipped_only": True},
+        ],
+    )
+    wide_zone_split_case = {
+        "name": "local_clipped_wide_zone_replicates_across_split_and_merges_cleanly",
+        "zone_id": (1 << 63) | (1 << 32) | 77,
+        "local_clipped_only": True,
+        "parent_owned_entity_ids": [100],
+        "child_owned_entity_ids": [200],
+        "pulsed_on_parent": [100],
+        "pulsed_on_child": [200],
+        "merge_single_owner_zone_pulse": wide_zone_split_merge["single_owner_zone_pulse"],
+        "merge_transferred_static_zone_ids": wide_zone_split_merge["transferred_static_zone_ids"],
+    }
 
     claim_local = [
         {"claim_id": "44444444-0000-4000-8000-000000000002", "target_entity_id": 500, "claimant_entity_id": 20, "claim_tick": 1205},
@@ -5744,8 +6173,20 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     ]
     claim_case = {
         "name": "remote_lowest_claimant_entity_id_beats_local_and_higher_remote",
-        "input": {"current_tick": 1205, "target_entity_id": 500, "local_claims": claim_local, "remote_claims": claim_remote},
-        "expected": resolve_claim_contention(current_tick=1205, target_entity_id=500, local_claims=claim_local, remote_claims=claim_remote),
+        "input": {"current_tick": 1207, "target_entity_id": 500, "local_claims": claim_local, "remote_claims": claim_remote},
+        "expected": resolve_claim_contention(current_tick=1207, target_entity_id=500, local_claims=claim_local, remote_claims=claim_remote),
+    }
+    claim_win_local = [
+        {"claim_id": "44444444-0000-4000-8000-000000000012", "target_entity_id": 600, "claimant_entity_id": 20, "claim_tick": 10, "delivered_tick": 10},
+        {"claim_id": "44444444-0000-4000-8000-000000000019", "target_entity_id": 600, "claimant_entity_id": 1, "claim_tick": 13, "delivered_tick": 13},
+    ]
+    claim_win_remote = [
+        {"claim_id": "44444444-0000-4000-8000-000000000011", "target_entity_id": 600, "claimant_entity_id": 10, "claim_tick": 10, "delivered_tick": 11},
+    ]
+    claim_window_case = {
+        "name": "relayed_t_plus_1_claim_wins_via_window_and_late_claim_gets_conflict",
+        "input": {"current_tick": 12, "target_entity_id": 600, "local_claims": claim_win_local, "remote_claims": claim_win_remote},
+        "expected": resolve_claim_contention(current_tick=12, target_entity_id=600, local_claims=claim_win_local, remote_claims=claim_win_remote),
     }
 
     inbox_entries = [
@@ -5761,8 +6202,20 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         }
         for i in range(1, 102)
     ]
-    inbox_page_1 = paginate_recovery_inbox(inbox_entries, cursor_entry_id=None, limit=100)
-    inbox_page_2 = paginate_recovery_inbox(inbox_entries, cursor_entry_id=inbox_page_1["next_cursor"], limit=100)
+    inbox_page_1 = paginate_recovery_inbox(inbox_entries, cursor_entry_id=None, limit=100, now_unix_s=1700000000)
+    # Claim entry #100 (last item on page 1) AND expire entry #102 to prove cursor stability + expiry filter!
+    inbox_after_claim = [dict(e, claimed=True) if i == 99 else dict(e) for i, e in enumerate(inbox_entries)]
+    inbox_after_claim.append({
+        "entry_id": "55555555-0000-4000-8000-000000000102",
+        "item_id": 502,
+        "instance_id": None,
+        "quantity": 1,
+        "reason": "CrashRefund",
+        "expires_unix_s": 1699999999,
+        "claimed": False,
+        "created_at": 1699000000,
+    })
+    inbox_page_2 = paginate_recovery_inbox(inbox_after_claim, cursor_entry_id=inbox_page_1["next_cursor"], limit=100, now_unix_s=1700000000)
     inbox_pagination_case = {
         "total_input_entries": len(inbox_entries),
         "page_1_count": len(inbox_page_1["entries"]),
@@ -5820,9 +6273,12 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "evasion_formula_cases": evasion_cases,
             "stat_compilation_cases": stat_cases,
             "falloff_curve_cases": falloff_cases,
+            "preroll_cases": preroll_cases,
             "hit_pipeline_cases": hit_cases,
             "chunked_global_event_cases": chunked_ge_cases,
-            "claim_arbitration_cases": [claim_case],
+            "wide_zone_split_replication_case": wide_zone_split_case,
+            "claim_arbitration_cases": [claim_case, claim_window_case],
+            "claim_window_ticks": CLAIM_WINDOW_TICKS,
             "recovery_inbox_pagination_case": inbox_pagination_case,
             "arpg_entity_ext_byte_size_proof": {
                 "raw_payload_max_bytes": arpg_ext_raw_max,

@@ -243,6 +243,7 @@ types:
     doc: "In-progress channeled/cast ability state tracked inside ArpgEntityExt across ticks and cell transfers."
     fields:
       - { name: ability_id, type: u32 }
+      - { name: data_epoch, type: u32, doc: "Data epoch pinned when the cast/channel began; preserved across handoffs." }
       - { name: target_pos, type: Vec2F }
       - { name: target_id, type: "option<EntityId>" }
       - { name: remaining_ticks, type: u32 }
@@ -251,9 +252,26 @@ types:
   ArpgArchetypeConstants:
     kind: const_group
     type: u32
-    doc: "Reserved ARPG entity archetype IDs passed in SpawnEntityDirective.archetype_id."
+    doc: "Reserved ARPG entity archetype IDs passed in SpawnEntityDirective.archetype_id and EntityCore.archetype_id."
     values:
       - { name: WORLD_LOOT_ARCHETYPE_ID, value: 100001 }
+
+  ArpgClaimConstants:
+    kind: const_group
+    type: u32
+    doc: "Bounded deterministic cross-seam claim arbitration constants."
+    values:
+      - { name: CLAIM_WINDOW_TICKS, value: 2 }
+
+  PendingClaimEntry:
+    kind: record
+    doc: "Buffered local or remote claim request participating in a target's bounded claim arbitration window."
+    fields:
+      - { name: claim_id, type: uuid }
+      - { name: claimant_entity_id, type: EntityId }
+      - { name: claimant_character_id, type: uuid }
+      - { name: is_remote, type: bool }
+      - { name: source_arbiter_id, type: u32 }
 
   ArpgMetaCommandType:
     kind: const_group
@@ -268,7 +286,7 @@ types:
   ArpgMetaCommand:
     kind: enum
     tag_type: u16
-    doc: "ARPG Meta-to-Arbiter opaque command payload (game_schema_version = 3) unified via GameMetaCommand (<= 4096 B incl. 2B version prefix)."
+    doc: "ARPG Meta-to-Arbiter opaque command payload (game_schema_version = 4) unified via GameMetaCommand (<= 4096 B incl. 2B version prefix)."
     variants:
       - id: 0
         name: UpdateBaseStats
@@ -278,17 +296,21 @@ types:
           - { name: secondary, type: SecondaryAttributes }
           - { name: max_hp, type: i64 }
           - { name: max_resource, type: i64 }
+          - { name: base_move_speed, type: q32_32 }
+          - { name: base_weight, type: q32_32 }
+          - { name: level, type: u16 }
       - id: 1
         name: SpawnWorldLoot
         fields:
+          - { name: entity_id, type: EntityId, doc: "Meta-minted EntityId used directly in SpawnEntityDirective (zero Arbiter ID minting)." }
           - { name: drop_id, type: uuid }
-          - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID matching PostgreSQL BIGINT CHECK (instance_id >= 0)." }
-          - { name: base_item_id, type: u16 }
+          - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID (0 for stackables / SQL NULL) matching PostgreSQL BIGINT CHECK (instance_id IS NULL OR instance_id >= 0)." }
+          - { name: base_item_id, type: u32 }
           - { name: quality_tier, type: u8 }
           - { name: quantity, type: u32 }
           - { name: position, type: Vec2F }
           - { name: source_monster_id, type: EntityId, doc: "0 when not dropped by a monster; mapped to option<EntityId> on LootSpawned." }
-          - { name: eligible_entity_ids, type: "vec<EntityId>", max_len: 16 }
+          - { name: eligible_entity_ids, type: "vec<EntityId>", max_len: 256 }
           - { name: despawn_tick, type: u64 }
       - id: 2
         name: ApplyConsumable
@@ -298,6 +320,7 @@ types:
           - { name: restore_hp, type: i64 }
           - { name: restore_resource, type: i64 }
           - { name: apply_effect_id, type: "option<u16>" }
+          - { name: expires_at_tick, type: u64, doc: "Arbiter rejects if current_tick >= expires_at_tick and emits PendingTransactionResult::Refunded; Meta waits strictly past expires_at_tick before timeout refund." }
       - id: 3
         name: RetireForInstanceTransfer
         fields:
@@ -308,14 +331,14 @@ types:
   ArpgArbiterMetaRequestType:
     kind: const_group
     type: u16
-    doc: "Canonical ARPG Arbiter-to-Meta command_type IDs carried via ActionOutcome.meta_requests (PluginMetaRequest)."
+    doc: "Canonical ARPG Arbiter-to-Meta command_type IDs carried via ActionOutcome.meta_requests (PluginMetaRequest over WireMessageType::PLUGIN_META_REQUEST = 15)."
     values:
       - { name: DEBIT_CONSUMABLE, value: 0 }
 
   ArpgArbiterMetaRequest:
     kind: enum
     tag_type: u16
-    doc: "ARPG Arbiter-to-Meta request payload (game_schema_version = 3) carried inside PluginMetaRequest.payload (<= 1024 B incl. 2B version prefix)."
+    doc: "ARPG Arbiter-to-Meta request payload (game_schema_version = 4) carried inside PluginMetaRequest.payload over WireMessageType::PLUGIN_META_REQUEST (15) (<= 1024 B incl. 2B version prefix)."
     variants:
       - id: 0
         name: DebitConsumable
@@ -328,20 +351,22 @@ types:
 
   ArpgWorldLootExt:
     kind: record
-    doc: "Canonical world-drop extension payload encoded inside SpawnEntityDirective.ext_payload and EntityRecord.game_ext when archetype_id == WORLD_LOOT_ARCHETYPE_ID (game_schema_version = 3; 179 B + 2B prefix = 181 B <= 4096 B)."
+    doc: "Canonical world-drop extension payload encoded inside SpawnEntityDirective.ext_payload and EntityRecord.game_ext when EntityCore.archetype_id == WORLD_LOOT_ARCHETYPE_ID (game_schema_version = 4; 2834 B + 2B prefix = 2836 B <= 4096 B). Claim/despawn expiry removes the entity via ActionOutcome.despawn_entities."
     fields:
       - { name: drop_id, type: uuid }
-      - { name: instance_id, type: u64 }
-      - { name: base_item_id, type: u16 }
+      - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID (0 for stackables / SQL NULL)." }
+      - { name: base_item_id, type: u32 }
       - { name: quality_tier, type: u8 }
       - { name: quantity, type: u32 }
       - { name: source_monster_id, type: EntityId }
-      - { name: eligible_entity_ids, type: "vec<EntityId>", max_len: 16 }
+      - { name: eligible_entity_ids, type: "vec<EntityId>", max_len: 256 }
       - { name: despawn_tick, type: u64 }
+      - { name: pending_claim_resolve_tick, type: "option<u64>", doc: "Tick (first_claim_tick + CLAIM_WINDOW_TICKS) when buffered claims arbitrate inside tick_entity." }
+      - { name: pending_claims, type: "vec<PendingClaimEntry>", max_len: 16, doc: "Buffered local and remote claims for bounded deterministic arbitration." }
 
   ArpgClaimRelayPayload:
     kind: record
-    doc: "Cross-seam claim request carried inside OpaqueRelay.payload (game_schema_version = 3; 57 B + 2B prefix = 59 B <= 4096 B)."
+    doc: "Cross-seam claim request carried inside OpaqueRelay.payload (game_schema_version = 4; 57 B + 2B prefix = 59 B <= 4096 B)."
     fields:
       - { name: claim_id, type: uuid }
       - { name: target_entity_id, type: EntityId }
@@ -352,7 +377,7 @@ types:
 
   ArpgClaimResultRelayPayload:
     kind: record
-    doc: "Cross-seam claim outcome returned via OpaqueRelay.payload to the claimant's owning Arbiter (game_schema_version = 3; 35 B + 2B prefix = 37 B <= 4096 B)."
+    doc: "Cross-seam claim outcome returned via OpaqueRelay.payload to the claimant's owning Arbiter (game_schema_version = 4; 35 B + 2B prefix = 37 B <= 4096 B)."
     fields:
       - { name: claim_id, type: uuid }
       - { name: target_entity_id, type: EntityId }
@@ -379,7 +404,7 @@ types:
 
   ArpgEntityExt:
     kind: record
-    doc: "Opaque ARPG game extension carried inside engine EntityRecord.game_ext (ADR-0003 §6.1, game_schema_version = 3). Exact worst-case encoded size with 2-byte game_schema_version prefix is 3908 bytes <= 4096 bytes."
+    doc: "Opaque ARPG game extension carried inside engine EntityRecord.game_ext (ADR-0003 §6.1, game_schema_version = 4). Exact worst-case encoded size with 2-byte game_schema_version prefix is 3928 bytes <= 4096 bytes."
     fields:
       - { name: character_id, type: uuid, doc: "Real character UUID for players; zero UUID for NPCs and world drops." }
       - { name: monster_type_id, type: u32, doc: "0 for players; non-zero NPC archetype ID for monsters/bosses." }
@@ -391,6 +416,8 @@ types:
       - { name: level, type: u16 }
       - { name: faction_id, type: u16 }
       - { name: is_dead, type: bool }
+      - { name: base_move_speed, type: q32_32, doc: "Immutable base movement speed restored when temporary slows/buffs expire." }
+      - { name: base_weight, type: q32_32, doc: "Immutable base weight restored when temporary modifiers expire." }
       - { name: offensive, type: OffensiveStats }
       - { name: defensive, type: DefensiveStats }
       - { name: active_effects, type: "vec<ActiveStatusEffect>", max_len: 12 }
@@ -405,7 +432,7 @@ types:
 
   ArpgEntityDelta:
     kind: record
-    doc: "Compact observer-replicated ARPG state projection returned by filter_ext_for_observer for remote observers (exact worst-case 68 bytes incl. 2B version prefix; self-view may send full ArpgEntityExt <= 3908 B inside 4096 B EntityDeltaSnapshot.game_ext_delta)."
+    doc: "Compact observer-replicated ARPG state projection returned by filter_ext_for_observer for remote observers (exact worst-case 68 bytes incl. 2B version prefix; self-view may send full ArpgEntityExt <= 3928 B inside 4096 B EntityDeltaSnapshot.game_ext_delta)."
     fields:
       - { name: hp, type: i64 }
       - { name: max_hp, type: i64 }

@@ -87,7 +87,7 @@ CREATE TABLE inventory.item_instances (
 -- Rolled affixes on item instances. Uniques store fixed_affixes with slot_type = 'fixed'.
 CREATE TABLE inventory.item_affixes (
     instance_id         BIGINT NOT NULL CHECK (instance_id >= 0) REFERENCES inventory.item_instances ON DELETE CASCADE,
-    affix_id        TEXT NOT NULL,          -- References affixes.json
+    affix_id        INTEGER NOT NULL CHECK (affix_id >= 0 AND affix_id <= 65535), -- Matches wire ResolvedAffix.affix_id (u16)
     tier            SMALLINT NOT NULL,
     slot_type       TEXT NOT NULL,          -- 'prefix', 'suffix', 'implicit', 'fixed'
     ordinal         SMALLINT NOT NULL DEFAULT 0,
@@ -150,7 +150,7 @@ CREATE TABLE loot.drops (
     drop_id             UUID PRIMARY KEY,
     table_id            TEXT NOT NULL,      -- Which drop table produced this
     monster_type_id     INTEGER NOT NULL,
-    instance_id         BIGINT NOT NULL CHECK (instance_id >= 0),    -- References inventory.item_instances
+    instance_id         BIGINT CHECK (instance_id IS NULL OR instance_id >= 0),    -- NULL for stackables; references inventory.item_instances for equipment
     base_item_id        INTEGER NOT NULL,  -- Denormalized for quick queries
     quality_tier        INTEGER NOT NULL,
     quantity            INTEGER NOT NULL DEFAULT 1,
@@ -211,6 +211,7 @@ CREATE TABLE currency.auction_listings (
     listing_id      UUID PRIMARY KEY,
     seller_id       UUID NOT NULL,
     item_id         INTEGER NOT NULL,
+    instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id >= 0), -- Preserves rolled item affixes for listed equipment
     quantity        INTEGER NOT NULL,
     buyout_price    BIGINT NOT NULL,
     currency_id     TEXT NOT NULL DEFAULT 'gold',
@@ -228,6 +229,7 @@ CREATE TABLE transactions.pending (
     character_id    UUID NOT NULL,
     tx_type         TEXT NOT NULL,          -- e.g., 'ConsumeItem'
     item_id         INTEGER,
+    instance_id     BIGINT CHECK (instance_id IS NULL OR instance_id >= 0), -- Preserves rolled item affixes on refunds
     quantity        INTEGER NOT NULL DEFAULT 1,
     arbiter_id      INTEGER NOT NULL,
     status          TEXT NOT NULL DEFAULT 'PENDING', -- PENDING|CONFIRMED|REFUNDED

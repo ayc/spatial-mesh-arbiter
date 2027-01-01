@@ -42,8 +42,8 @@ types:
         name: LootSpawned
         fields:
           - { name: drop_id, type: uuid }
-          - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID (0..=9223372036854775807) matching PostgreSQL BIGINT CHECK (instance_id >= 0)." }
-          - { name: base_item_id, type: u16, doc: "Unsigned 16-bit item catalog ID (0..=65535) stored in PostgreSQL INTEGER." }
+          - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID (0 for stackables / SQL NULL) matching PostgreSQL BIGINT CHECK (instance_id IS NULL OR instance_id >= 0)." }
+          - { name: base_item_id, type: u32, doc: "Unsigned 32-bit item catalog ID (matching ArpgMetaCommand::SpawnWorldLoot and ArpgWorldLootExt)." }
           - { name: quality_tier, type: u8 }
           - { name: location, type: Vec2F }
           - { name: source_monster_id, type: "option<EntityId>" }
@@ -60,7 +60,8 @@ types:
         fields:
           - { name: killer, type: "option<EntityId>" }
           - { name: monster_id, type: EntityId }
-          - { name: monster_type_id, type: u16 }
+          - { name: monster_type_id, type: u32 }
+          - { name: location, type: Vec2F }
           - { name: participating_entities, type: "vec<EntityId>", max_len: 256 }
       - id: 5
         name: BossSpawned
@@ -74,7 +75,7 @@ types:
         fields:
           - { name: drop_id, type: uuid }
           - { name: character_id, type: uuid }
-          - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID (0..=9223372036854775807) matching PostgreSQL BIGINT CHECK (instance_id >= 0)." }
+          - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID (0 for stackables / SQL NULL) matching PostgreSQL BIGINT CHECK (instance_id IS NULL OR instance_id >= 0)." }
       - id: 7
         name: PendingTransactionResult
         fields:
@@ -89,4 +90,12 @@ types:
           - { name: entity_id, type: EntityId }
           - { name: character_id, type: uuid }
           - { name: source_arbiter_id, type: u32 }
+          - { name: destination_instance_id, type: u32 }
+      - id: 9
+        name: InstanceTransferSpawned
+        fields:
+          - { name: transfer_id, type: uuid }
+          - { name: entity_id, type: EntityId }
+          - { name: character_id, type: uuid }
+          - { name: destination_arbiter_id, type: u32 }
           - { name: destination_instance_id, type: u32 }

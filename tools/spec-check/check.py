@@ -945,6 +945,8 @@ def validate_critical_constants_cross_check(
                         f"{rel_md}: missing canonical `max_len: {expected_cap}` for {rec_name}.{field_name}."
                     )
 
+    validate_critical_enum_ids_and_arpg_constants(index, errors)
+
     # Cross-check KiDi reference curve table in kinematic-dilation.md against conformance/vectors/dilation_curve.json
     kidi_md = root / "spec" / "engine" / "spatial-arbiter" / "kinematic-dilation.md"
     dvec_path = root / "conformance" / "vectors" / "dilation_curve.json"
@@ -972,6 +974,50 @@ def validate_critical_constants_cross_check(
                     )
         if matched_rows < 5:
             errors.append("spec/engine/spatial-arbiter/kinematic-dilation.md: expected >= 5 verifiable KiDi table rows.")
+
+
+def validate_critical_enum_ids_and_arpg_constants(
+    index: SchemaIndex, errors: list[str]
+) -> None:
+    """Guard critical wire enum discriminants and non-zero sentinel ARPG constants."""
+    def _enum_variant_id(enum_name: str, variant_name: str) -> Any:
+        tdef = index.types.get(enum_name)
+        if not isinstance(tdef, dict) or tdef.get("kind") != "enum":
+            return None
+        for v in tdef.get("variants") or []:
+            if v.get("name") == variant_name:
+                return v.get("id")
+        return None
+
+    def _const_val(grp_name: str, const_name: str) -> Any:
+        tdef = index.types.get(grp_name)
+        if not isinstance(tdef, dict) or tdef.get("kind") != "const_group":
+            return None
+        for entry in tdef.get("values") or []:
+            if entry.get("name") == const_name:
+                return entry.get("value")
+        return None
+
+    if "RejectReason" in index.types:
+        tc_id = _enum_variant_id("RejectReason", "TopologyChanged")
+        if tc_id != 12:
+            errors.append(f"Canonical enum discriminant drift: RejectReason::TopologyChanged = {tc_id!r}, expected 12.")
+    if "ArpgMetaErrorCode" in index.types:
+        inv_id = _enum_variant_id("ArpgMetaErrorCode", "InventoryFull")
+        if inv_id != 5:
+            errors.append(f"Canonical enum discriminant drift: ArpgMetaErrorCode::InventoryFull = {inv_id!r}, expected 5.")
+    if "ArpgArchetypeConstants" in index.types:
+        wl_id = _const_val("ArpgArchetypeConstants", "WORLD_LOOT_ARCHETYPE_ID")
+        if not _is_strict_int(wl_id) or wl_id == 0:
+            errors.append(
+                f"Canonical constant drift: ArpgArchetypeConstants::WORLD_LOOT_ARCHETYPE_ID = {wl_id!r} must be a non-zero integer."
+            )
+    if "ArpgClaimConstants" in index.types:
+        cw = _const_val("ArpgClaimConstants", "CLAIM_WINDOW_TICKS")
+        if cw != 2:
+            errors.append(
+                f"Canonical constant drift: ArpgClaimConstants::CLAIM_WINDOW_TICKS = {cw!r}, expected 2."
+            )
 
 
 def _check_canonical_constants_and_defaults(
@@ -1156,7 +1202,7 @@ def validate_arpg_doc_consistency(
                 errors.append(
                     f"spec/templates/arpg/rules/attributes-and-stats.md: missing exact ArpgEntityExt worst-case size '`{worst}` bytes'."
                 )
-            for stale in ("3662", "3622", "3660"):
+            for stale in ("3662", "3622", "3660", "3906", "3908"):
                 if stale in atext:
                     errors.append(
                         f"spec/templates/arpg/rules/attributes-and-stats.md: contains stale ArpgEntityExt size '{stale}'."
@@ -1171,6 +1217,36 @@ def validate_arpg_doc_consistency(
                 actual = m.group(1) if m else "<missing>"
                 errors.append(
                     f"spec/templates/arpg/meta/character-and-progression.md: ArpgMetaRequest count {actual} != schema count {expected_cnt}."
+                )
+    ledger_md = root / "spec" / "MIGRATION_LEDGER.md"
+    if ledger_md.exists():
+        ltext = ledger_md.read_text(encoding="utf-8")
+        if "ArpgIntentId" in index.types:
+            ivals = [e["value"] for e in (index.types["ArpgIntentId"].get("values") or []) if _is_strict_int(e.get("value"))]
+            exp_icnt = len(ivals)
+            exp_imax = f"0x{max(ivals):04X}"
+            im = re.search(r"(\d+)\s+ARPG intents\s+\(`0x0110`–`(0x[0-9A-Fa-f]+)`\)", ltext)
+            if not im or int(im.group(1)) != exp_icnt or im.group(2).upper() != exp_imax.upper():
+                got = f"{im.group(1)} ({im.group(2)})" if im else "<missing>"
+                errors.append(
+                    f"spec/MIGRATION_LEDGER.md: ARPG intent count/max {got} != schema {exp_icnt} ({exp_imax})."
+                )
+        if "ArpgHardEvent" in index.types:
+            exp_he = len(index.types["ArpgHardEvent"].get("variants") or [])
+            hm = re.search(r"(\d+)\s+`ArpgHardEvent`\s+variants", ltext)
+            if not hm or int(hm.group(1)) != exp_he:
+                got_he = hm.group(1) if hm else "<missing>"
+                errors.append(
+                    f"spec/MIGRATION_LEDGER.md: ArpgHardEvent count {got_he} != schema count {exp_he}."
+                )
+        if "ArpgMetaRequest" in index.types and "ArpgMetaResponse" in index.types:
+            exp_req = len(index.types["ArpgMetaRequest"].get("variants") or [])
+            exp_resp = len(index.types["ArpgMetaResponse"].get("variants") or [])
+            mm = re.search(r"(\d+)\s+ARPG\s+`ArpgMetaRequest`\s+&\s+(\d+)\s+`ArpgMetaResponse`", ltext)
+            if not mm or int(mm.group(1)) != exp_req or int(mm.group(2)) != exp_resp:
+                got_mm = f"{mm.group(1)}/{mm.group(2)}" if mm else "<missing>"
+                errors.append(
+                    f"spec/MIGRATION_LEDGER.md: ArpgMetaRequest/Response count {got_mm} != schema {exp_req}/{exp_resp}."
                 )
     arpg_dir = root / "spec" / "templates" / "arpg"
     if arpg_dir.exists():
@@ -1853,6 +1929,64 @@ def validate_sql_text(rel_str: str, text: str, errors: list[str]) -> None:
             errors.append(f"{rel_str}: foreign key REFERENCES unknown table '{ref_tbl}'.")
 
 
+def validate_arpg_sql_contracts(rel_str: str, text: str, errors: list[str]) -> None:
+    """Enforce critical ARPG SQL schema parity columns, types, and nullability constraints."""
+    cleaned_lines = [re.sub(r"'([^']|'')*'", "''", ln.split("--", 1)[0]) for ln in text.splitlines()]
+    joined = "\n".join(cleaned_lines)
+
+    def _split_cols(body: str) -> dict[str, str]:
+        cols: dict[str, str] = {}
+        cur: list[str] = []
+        pdepth = 0
+        parts: list[str] = []
+        for ch in body:
+            if ch == "(":
+                pdepth += 1
+            elif ch == ")":
+                pdepth -= 1
+            if ch == "," and pdepth == 0:
+                parts.append("".join(cur))
+                cur = []
+            else:
+                cur.append(ch)
+        if cur:
+            parts.append("".join(cur))
+        for item in parts:
+            line = " ".join(item.strip().split())
+            if not line or re.match(r"^(?:PRIMARY\s+KEY|FOREIGN\s+KEY|CONSTRAINT|UNIQUE|CHECK|EXCLUDE)\b", line, re.IGNORECASE):
+                continue
+            cm = re.match(r"^([a-zA-Z_][a-zA-Z0-9_]*)\s+(.+)$", line)
+            if cm:
+                cols[cm.group(1).lower()] = cm.group(2)
+        return cols
+
+    tables: dict[str, dict[str, str]] = {}
+    for stmt in joined.split(";"):
+        s = stmt.strip()
+        ct_m = re.match(
+            r"^CREATE\s+(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_.]*)\s*\(",
+            s,
+            re.IGNORECASE,
+        )
+        if ct_m:
+            oi, ci = s.find("("), s.rfind(")")
+            if oi != -1 and ci > oi:
+                tables[ct_m.group(1).lower()] = _split_cols(s[oi + 1 : ci])
+
+    affix_def = tables.get("inventory.item_affixes", {}).get("affix_id")
+    if not affix_def or not re.match(r"^INTEGER\b", affix_def, re.IGNORECASE):
+        errors.append(f"{rel_str}: inventory.item_affixes.affix_id must be INTEGER (got {affix_def!r}).")
+
+    drops_inst = tables.get("loot.drops", {}).get("instance_id")
+    if not drops_inst or not re.match(r"^BIGINT\b", drops_inst, re.IGNORECASE) or re.search(r"\bNOT\s+NULL\b", drops_inst, re.IGNORECASE):
+        errors.append(f"{rel_str}: loot.drops.instance_id must be nullable BIGINT (got {drops_inst!r}).")
+
+    for tbl in ("transactions.recovery_inbox", "transactions.pending", "currency.auction_listings"):
+        inst_def = tables.get(tbl, {}).get("instance_id")
+        if not inst_def or not re.match(r"^BIGINT\b", inst_def, re.IGNORECASE):
+            errors.append(f"{rel_str}: {tbl}.instance_id must exist as BIGINT (got {inst_def!r}).")
+
+
 def validate_sample_abilities_text(
     rel_str: str,
     text: str,
@@ -1864,6 +1998,8 @@ def validate_sample_abilities_text(
     expected_game_schema_version: int | None = None,
     valid_target_filter_tags: dict[str, int] | None = None,
     primary_attribute_fields: set[str] | None = None,
+    valid_damage_type_pairs: dict[str, int] | None = None,
+    valid_falloff_curves: set[str] | None = None,
 ) -> None:
     def _forbid_float(s: str) -> Any:
         raise ValueError(f"DET-01 violation: JSON float literal '{s}' is forbidden; use raw q32_32 integer.")
@@ -1937,6 +2073,12 @@ def validate_sample_abilities_text(
     normalized_dmg_names = {d.upper() for d in (valid_damage_types or set())}
     if "TRUEDAMAGE" in normalized_dmg_names:
         normalized_dmg_names.add("TRUE")
+    normalized_dmg_pairs: dict[str, int] = {}
+    if valid_damage_type_pairs:
+        for dname, did in valid_damage_type_pairs.items():
+            normalized_dmg_pairs[dname.upper()] = did
+            if dname.upper() == "TRUEDAMAGE":
+                normalized_dmg_pairs["TRUE"] = did
 
     valid_tf_names = set(valid_target_filter_tags.keys()) if valid_target_filter_tags else None
     valid_tf_ids = set(valid_target_filter_tags.values()) if valid_target_filter_tags else None
@@ -1954,6 +2096,10 @@ def validate_sample_abilities_text(
         if not isinstance(filters, list):
             errors.append(f"{rel_str}: {label} target_filters must be a list.")
             return
+        if len(filters) > 16:
+            errors.append(
+                f"{rel_str}: {label} target_filters length {len(filters)} exceeds max_len 16."
+            )
         for tf in filters:
             if _is_strict_int(tf):
                 if valid_tf_ids is not None:
@@ -1973,6 +2119,28 @@ def validate_sample_abilities_text(
                     f"{rel_str}: {label} target_filters entry {tf!r} must be a canonical TargetFilterTag u16 ID or enum name."
                 )
 
+    def _validate_damage_pair(label: str, obj: dict[str, Any]) -> None:
+        dt_id = obj.get("damage_type_id")
+        dt_name = obj.get("damage_type")
+        if dt_id is not None:
+            if not _is_strict_int(dt_id):
+                errors.append(f"{rel_str}: {label} damage_type_id {dt_id!r} must be a strict integer (not bool).")
+            elif valid_damage_type_ids is not None and dt_id not in valid_damage_type_ids:
+                errors.append(f"{rel_str}: {label} has unknown damage_type_id {dt_id!r}.")
+        if normalized_dmg_names and isinstance(dt_name, str) and dt_name.upper() not in normalized_dmg_names:
+            errors.append(f"{rel_str}: {label} has unknown damage_type '{dt_name}'.")
+        if (
+            normalized_dmg_pairs
+            and isinstance(dt_name, str)
+            and dt_name.upper() in normalized_dmg_pairs
+            and _is_strict_int(dt_id)
+        ):
+            expected_id = normalized_dmg_pairs[dt_name.upper()]
+            if dt_id != expected_id:
+                errors.append(
+                    f"{rel_str}: {label} damage_type '{dt_name}' pairs with damage_type_id {dt_id} != canonical {expected_id}."
+                )
+
     for idx, ab in enumerate(abilities):
         aid = ab.get("ability_id", idx)
         geom = ab.get("geometry") or {}
@@ -1984,15 +2152,28 @@ def validate_sample_abilities_text(
         for dim_key in ("radius_q32_32", "width_q32_32", "length_q32_32", "angle_degrees_q32_32"):
             if dim_key in geom and (not _is_strict_int(geom[dim_key]) or geom[dim_key] < 0):
                 errors.append(f"{rel_str}: ability {aid} geometry.{dim_key} must be non-negative integer.")
-        for tick_key in ("fuse_ticks", "cooldown_ticks", "cast_time_ticks", "lifetime_ticks"):
-            if tick_key in ab and ab[tick_key] is not None and (not _is_strict_int(ab[tick_key]) or ab[tick_key] < 0):
-                errors.append(f"{rel_str}: ability {aid} {tick_key} must be non-negative integer.")
-        dt_id = ab.get("damage_type_id")
-        if valid_damage_type_ids is not None and dt_id is not None and dt_id not in valid_damage_type_ids:
-            errors.append(f"{rel_str}: ability {aid} has unknown damage_type_id {dt_id!r}.")
-        dt_name = ab.get("damage_type")
-        if normalized_dmg_names and isinstance(dt_name, str) and dt_name.upper() not in normalized_dmg_names:
-            errors.append(f"{rel_str}: ability {aid} has unknown damage_type '{dt_name}'.")
+        for tick_key in ("fuse_ticks", "cast_time_ticks", "lifetime_ticks"):
+            if tick_key in ab and ab[tick_key] is not None:
+                tv = ab[tick_key]
+                if not _is_strict_int(tv) or tv < 0 or tv > 0xFFFFFFFF:
+                    errors.append(f"{rel_str}: ability {aid} {tick_key} {tv!r} must be u32 integer in 0..=4294967295.")
+        if "cooldown_ticks" in ab and ab["cooldown_ticks"] is not None:
+            cv = ab["cooldown_ticks"]
+            if not _is_strict_int(cv) or cv < 0:
+                errors.append(f"{rel_str}: ability {aid} cooldown_ticks must be non-negative integer.")
+        if "pierce" in ab and ab["pierce"] is not None:
+            pv = ab["pierce"]
+            if not _is_strict_int(pv) or pv < 0 or pv > 65535:
+                errors.append(f"{rel_str}: ability {aid} pierce {pv!r} must be u16 integer in 0..=65535.")
+        if "falloff_curve" not in ab or not isinstance(ab.get("falloff_curve"), str):
+            errors.append(f"{rel_str}: ability {aid} missing required 'falloff_curve' string.")
+        elif valid_falloff_curves is not None and ab["falloff_curve"] not in valid_falloff_curves:
+            errors.append(
+                f"{rel_str}: ability {aid} has unknown falloff_curve '{ab['falloff_curve']}' (valid: {sorted(valid_falloff_curves)})."
+            )
+        if "falloff_radius_q32_32" in ab and (not _is_strict_int(ab["falloff_radius_q32_32"]) or ab["falloff_radius_q32_32"] < 0):
+            errors.append(f"{rel_str}: ability {aid} falloff_radius_q32_32 must be non-negative integer.")
+        _validate_damage_pair(f"ability {aid}", ab)
         tmode = ab.get("targeting_mode")
         if valid_targeting_modes and tmode is not None and tmode not in valid_targeting_modes:
             errors.append(
@@ -2040,9 +2221,7 @@ def validate_sample_abilities_text(
             errors.append(
                 f"{rel_str}: global_event {gid} references undefined status_effect_id {se}."
             )
-        dt_id = ge.get("damage_type_id")
-        if valid_damage_type_ids is not None and dt_id is not None and dt_id not in valid_damage_type_ids:
-            errors.append(f"{rel_str}: global_event {gid} has unknown damage_type_id {dt_id!r}.")
+        _validate_damage_pair(f"global_event {gid}", ge)
         _validate_target_filters(f"global_event {gid}", ge.get("target_filters"))
 
     seen_archetype_ids: set[int] = set()
@@ -2151,7 +2330,11 @@ def check_extra_artifacts(
     for proto in sorted(SCHEMAS_DIR.rglob("*.proto")):
         validate_proto_text(proto.relative_to(REPO_ROOT).as_posix(), proto.read_text(encoding="utf-8"), errors)
     for sql in sorted(SCHEMAS_DIR.rglob("*.sql")):
-        validate_sql_text(sql.relative_to(REPO_ROOT).as_posix(), sql.read_text(encoding="utf-8"), errors)
+        sql_rel = sql.relative_to(REPO_ROOT).as_posix()
+        sql_text = sql.read_text(encoding="utf-8")
+        validate_sql_text(sql_rel, sql_text, errors)
+        if sql.name == "meta_services.sql":
+            validate_arpg_sql_contracts(sql_rel, sql_text, errors)
 
     sample_json = SPEC_DIR / "templates" / "arpg" / "data" / "sample_abilities.json"
     if sample_json.exists():
@@ -2160,6 +2343,8 @@ def check_extra_artifacts(
         dmg_tdef = index.types.get("DamageType") or {}
         valid_dmg_names = {v["name"] for v in (dmg_tdef.get("variants") or [])} if dmg_tdef else None
         valid_dmg_ids = {v["id"] for v in (dmg_tdef.get("variants") or [])} if dmg_tdef else None
+        valid_dmg_pairs = {v["name"]: v["id"] for v in (dmg_tdef.get("variants") or [])} if dmg_tdef else None
+        valid_falloffs = set(index.enum_variants.get("FalloffCurve", {}).keys()) or None
         tf_tdef = index.types.get("TargetFilterTag") or {}
         valid_tf_tags = {e["name"]: e["value"] for e in (tf_tdef.get("values") or [])} if tf_tdef else None
         primary_attr_fields = set(index.record_fields.get("PrimaryAttributes", {}).keys()) or None
@@ -2174,6 +2359,8 @@ def check_extra_artifacts(
             expected_game_schema_version=expected_arpg_schema_version,
             valid_target_filter_tags=valid_tf_tags,
             primary_attribute_fields=primary_attr_fields,
+            valid_damage_type_pairs=valid_dmg_pairs,
+            valid_falloff_curves=valid_falloffs,
         )
 
     scenarios_json = scenarios_path if scenarios_path is not None else (REPO_ROOT / "conformance" / "scenarios" / "scenarios_a_to_t.json")

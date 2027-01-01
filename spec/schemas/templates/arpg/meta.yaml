@@ -86,7 +86,7 @@ types:
     doc: "Lightweight inventory slot summary for bag, equipment, and guild bank listings (instance_id is a positive 63-bit ID in [0, i64::MAX] for SQL BIGINT parity)."
     fields:
       - { name: slot, type: u8 }
-      - { name: base_item_id, type: u16 }
+      - { name: base_item_id, type: u32 }
       - { name: quantity, type: u32 }
       - { name: instance_id, type: "option<u64>" }
       - { name: quality_tier, type: u8 }
@@ -121,7 +121,7 @@ types:
     kind: record
     doc: "Full item instance inspection payload."
     fields:
-      - { name: base_item_id, type: u16 }
+      - { name: base_item_id, type: u32 }
       - { name: instance_id, type: u64 }
       - { name: quality_tier, type: u8 }
       - { name: affixes, type: "vec<ResolvedAffix>", max_len: 16 }
@@ -237,10 +237,10 @@ types:
 
   RecoveryInboxEntry:
     kind: record
-    doc: "Single bounded recovery inbox item summary (paginated in <= 100-entry windows per T3-09)."
+    doc: "Single bounded recovery inbox item summary (paginated in <= 100-entry key-ordered windows filtering expired rows per T3-09)."
     fields:
       - { name: entry_id, type: uuid }
-      - { name: item_id, type: u16 }
+      - { name: item_id, type: u32 }
       - { name: instance_id, type: "option<u64>", doc: "Preserved positive 63-bit item instance ID for equipment/affixed items (None for stackables)." }
       - { name: quantity, type: u32 }
       - { name: reason, type: string, max_len: 32 }
@@ -428,6 +428,7 @@ types:
           - { name: accept, type: bool }
       - id: 38
         name: ListRecoveryInbox
+        doc: "Key-based cursor pagination over unclaimed non-expired entries sorted by ascending entry_id (resumes at entry_id > cursor_entry_id even if cursor row was claimed)."
         fields:
           - { name: cursor_entry_id, type: "option<uuid>" }
           - { name: limit, type: u16 }
@@ -480,7 +481,7 @@ types:
         name: LootVotePrompt
         fields:
           - { name: drop_id, type: uuid }
-          - { name: base_item_id, type: u16 }
+          - { name: base_item_id, type: u32 }
           - { name: quality_tier, type: u8 }
           - { name: timeout_seconds, type: u8 }
       - id: 8

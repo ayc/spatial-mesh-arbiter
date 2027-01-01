@@ -24,13 +24,13 @@ Client ability intents arrive in the ARPG range (`>= 0x0100`) defined in [`inten
 
 ### 1.1 Validation & Execution Sequence
 
-1. **Edge validation (`validate_game_intent`):** Reject unknown `intent_id`, unsupported `game_schema_version != 3` (`ADR-0004` §2.4), malformed payload lengths, or `InternalPreparedHit` from client connections before forwarding to the Arbiter.
+1. **Edge validation (`validate_game_intent`):** Reject unknown `intent_id`, unsupported `game_schema_version != 4` (`ADR-0004` §2.4), malformed payload lengths, or `InternalPreparedHit` from client connections before forwarding to the Arbiter.
 2. **Lookup & epoch pin:** Inside `resolve_game_action`, resolve `SpellData` from the active `data_epoch` bundle. Reject unknown `ability_id` with an explicit `ActionFailed` (`NET-01`).
 3. **Lifecycle & CC gates:** Reject if `actor_ext.is_dead == true` or an active `ActiveStatusEffect` of kind `Stun` (or blocking `CrowdControl`) prevents casting.
 4. **Cooldown check:** Read `actor_ext.cooldowns[ability_id]` (absolute expiration tick). Reject if `current_tick < expires_at`. Effective cooldown scales `SpellData.cooldown_ticks` by effective `cooldown_reduction` (capped at `50%` per [`attributes-and-stats.md`](./attributes-and-stats.md) §2.4).
 5. **Resource check & spend:** Verify `actor_ext.resource >= spell.resource_cost`. Deduct `resource_cost` and record `cooldowns[ability_id] = current_tick + effective_cooldown_ticks`.
 6. **Range / geometry check:** For `Targeted` and `GroundTargeted`, verify distance via `fx_hypot_floor` is within `spell.max_range` (plus engine prediction tolerance where configured). If `spell.geometry` exceeds local Arbiter range bounds, escalate via [`global-events.md`](./global-events.md) instead of resolving locally.
-7. **Cast/channel windup (`ActiveCastState`):** If `cast_time_ticks > 0`, store `actor_ext.active_cast = Some(ActiveCastState { ability_id, target_pos, target_id, remaining_ticks, interruptible })` (with `remaining_ticks` scaled by effective `attack_speed`) and resolve completion inside `tick_entity` (interruptible by `ABILITY_CANCEL_CAST` `"0x0116"` or incoming impact exceeding `poise` per [`attributes-and-stats.md`](./attributes-and-stats.md) §1.2).
+7. **Cast/channel windup (`ActiveCastState`):** If `cast_time_ticks > 0`, store `actor_ext.active_cast = Some(ActiveCastState { ability_id, data_epoch, target_pos, target_id, remaining_ticks, interruptible })` (pinning `data_epoch` across handoffs and scaling `remaining_ticks` by effective `attack_speed`) and resolve completion inside `tick_entity` (interruptible by `ABILITY_CANCEL_CAST` `"0x0116"` or incoming impact exceeding `poise` per [`attributes-and-stats.md`](./attributes-and-stats.md) §1.2).
 8. **Phase 1 Pre-Roll:** Build `CombatContext` with `data_epoch = current_data_epoch`, `damage_origin = DirectCast`, `proc_depth = 0`, and effective offensive snapshot ([`combat-pipeline.md`](./combat-pipeline.md) §1).
 
 ---
