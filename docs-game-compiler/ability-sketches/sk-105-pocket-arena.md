@@ -136,5 +136,4 @@ Compiler validates:
   are outside the intended duel profile and are not part of this reference mechanic.
 - The arena shares the host Arbiter's ordinary simulation environment, including any active KiDi on
   that host. This sketch does not introduce a separate instance-local dilation regime.
-- This sketch no longer requires new `docs-core` work. `fork_instance` plus pre-instance remote
-  admission and stored parent-world return positions already cover the mechanic canonically.
+- Under [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §2.2 #3 and §4, pocket arenas lower to stateless `instance_id: u32` isolation with ordinary handoff (secondary R-Tree, atomic multi-entity admission rollback, and Split pinning from historical `docs-core/` at `engine_docs@e122820` are permanently deleted).

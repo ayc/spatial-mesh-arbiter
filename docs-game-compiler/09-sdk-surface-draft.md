@@ -12,8 +12,8 @@ used.
    authoring.
 2. Cover nearly complete MMO RPG, RTS, and MOBA gameplay/business domains
    without exposing engine internals.
-3. Keep strict alignment with `docs-core/` determinism, boundedness, and
-   durability rules.
+3. Keep strict alignment with [`spec/`](../spec/) determinism, boundedness, and
+   durability rules (`ADR-0001`, `ADR-0005`, `ADR-0008`; replacing retired `docs-core/`, historical git ref `engine_docs@e122820`).
 
 ## 2. SDK Packaging Model
 

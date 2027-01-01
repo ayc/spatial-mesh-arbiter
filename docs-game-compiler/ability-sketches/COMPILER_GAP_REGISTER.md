@@ -151,7 +151,7 @@ There are no remaining `Open` entries in the current register.
 - `Status:` Resolved
 - `Primary sketches:` `SK-54`, `SK-60`, `SK-69`, `SK-72`, `SK-98`, `SK-105`
 - `What was missing:` The compiler initially only had static bunker/portal metadata plus local instance forking. The remaining missing pieces were devour-style off-world carried occupants and cross-Arbiter member admission into a single-host `P-56` arena.
-- `Canonical destination:` `docs-core/01-4-dynamic-topology-contract.md`, `02-schema-and-validation.md`, `03-1-compiler-ir-specification.md`, `04-game-image-format.md`
+- `Canonical destination:` [`spec/decisions/0008-compiler-seam-and-primitive-contract.md`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (`ADR-0008` §2.2 #3, §3–§4; replaces historical `docs-core/01-4-dynamic-topology-contract.md` at `engine_docs@e122820`), `02-schema-and-validation.md`, `03-1-compiler-ir-specification.md`, `04-game-image-format.md`
 - `Resolution type:` Extended `P-58` with `occupant_storage_mode = off_world_stored` and extended `P-56` with controller-coordinated remote admission before instance start, while keeping live containers and live instances single-owner / single-host after creation.
 
 ### CG-13 — Post-terminal respawn-route override
@@ -159,7 +159,7 @@ There are no remaining `Open` entries in the current register.
 - `Status:` Resolved
 - `Primary sketches:` `SK-89`
 - `What was missing:` Canonical compiler docs already covered corpse-targeted revive, corpse consumption, corpse-derived loadout projection, downed/rally flows, and pre-terminal ghost phases with respawn-delay credit, but they still lacked one bounded post-terminal route override that remained revocable after `PlayerDied`.
-- `Canonical destination:` `docs-core/04-1-game-adapter-contract.md`, `docs/2-contracts-and-interfaces/internal-mesh-types/01-core-primitives.md`, `docs/2-contracts-and-interfaces/internal-mesh-types/04-hard-state-events.md`, `docs/1-architecture/04-meta-services.md`, `02-schema-and-validation.md`, `03-1-compiler-ir-specification.md`
+- `Canonical destination:` [`spec/decisions/0008-compiler-seam-and-primitive-contract.md`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §2.3, [`spec/templates/arpg/meta/character-and-progression.md`](../../spec/templates/arpg/meta/character-and-progression.md) §2.3 (replaces historical `docs-core/04-1-game-adapter-contract.md` and `docs/` paths at `engine_docs@e122820`), `02-schema-and-validation.md`, `03-1-compiler-ir-specification.md`
 - `Resolution type:` Added `spawn_actor.respawn_anchor`, `PlayerDied.respawn_override`, `HardEvent::RespawnOverrideRevoked`, and `MetaCommand::SpawnEntity.respawn_context`, yielding one narrow revocable rebirth-anchor contract: Meta stores both base and override respawn schedules, anchor destruction revokes the override, and the target Arbiter validates/consumes the anchor atomically on respawn commit.
 
 ### CG-18 — Field-targeted combo and live-zone transformation context
@@ -218,7 +218,7 @@ There are no remaining `Open` entries in the current register.
   wall detonation, and entity-as-projectile flight overlays, but it still lacked one bounded way
   for a single projectile actor to accumulate multiple collided targets as carried runtime state and
   transport them forward until wall impact or expiry.
-- `Canonical destination:` `docs-core/01-1-spatial-primitive-catalog.md`,
+- `Canonical destination:` [`spec/decisions/0008-compiler-seam-and-primitive-contract.md`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) §2.3, §3 (carried-target rosters stay game-layer; replaces historical `docs-core/01-1-spatial-primitive-catalog.md` and `docs/` paths at `engine_docs@e122820`),
   `docs/1-architecture/01-core-concepts-and-mesh.md`,
   `docs/2-contracts-and-interfaces/internal-mesh-types/01-core-primitives.md`,
   `docs/2-contracts-and-interfaces/internal-mesh-types/03-mesh-arbiter-state.md`,

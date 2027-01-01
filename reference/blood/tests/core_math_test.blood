@@ -1,0 +1,203 @@
+namespace sma.tests.core_math
+
+// Golden vector test suite embedding EVERY case from:
+//   - conformance/vectors/fixed_q32_32.json
+//   - conformance/vectors/dilation_curve.json
+//
+// All expected raw i64 / i32 values are copied verbatim from those generated vectors.
+// Note: Test names are distinct from function names per Blood scoping rules.
+
+priv fn fx(raw: i64) -> sma.core.fixed_math.SimFixed {
+    sma.core.fixed_math.SimFixed { raw }
+}
+
+priv fn dilation_cfg_with_exp(exp: u8) -> sma.core.dilation.DilationConfig {
+    sma.core.dilation.DilationConfig {
+        safe_entity_threshold: 300,
+        critical_entity_threshold: 1000,
+        minimum_dilation_factor: fx(858993459),
+        curve_exponent: exp,
+        cross_boundary_blend_width_meters: fx(17179869184),
+    }
+}
+
+test "fixed_q32_32 decimal_parse vectors" {
+    assert sma.core.fixed_math.fx_parse_decimal("0").raw == 0
+    assert sma.core.fixed_math.fx_parse_decimal("1").raw == 4294967296
+    assert sma.core.fixed_math.fx_parse_decimal("-1").raw == -4294967296
+    assert sma.core.fixed_math.fx_parse_decimal("0.2").raw == 858993459
+    assert sma.core.fixed_math.fx_parse_decimal("0.05").raw == 214748365
+    assert sma.core.fixed_math.fx_parse_decimal("-0.05").raw == -214748365
+    assert sma.core.fixed_math.fx_parse_decimal("1.5").raw == 6442450944
+    assert sma.core.fixed_math.fx_parse_decimal("-1.5").raw == -6442450944
+    assert sma.core.fixed_math.fx_parse_decimal("4.0").raw == 17179869184
+    assert sma.core.fixed_math.fx_parse_decimal("0.3").raw == 1288490189
+    assert sma.core.fixed_math.fx_parse_decimal("-123.456").raw == -530239482495
+}
+
+test "fixed_q32_32 to_i32_floor vectors" {
+    assert sma.core.fixed_math.fx_to_i32_floor(fx(0)) == 0
+    assert sma.core.fixed_math.fx_to_i32_floor(fx(6442450944)) == 1
+    assert sma.core.fixed_math.fx_to_i32_floor(fx(-6442450944)) == -2
+    assert sma.core.fixed_math.fx_to_i32_floor(fx(-1)) == -1
+    assert sma.core.fixed_math.fx_to_i32_floor(fx(180388626432)) == 42
+    assert sma.core.fixed_math.fx_to_i32_floor(fx(std.i64.MAX)) == 2147483647
+    assert sma.core.fixed_math.fx_to_i32_floor(fx(std.i64.MIN)) == std.i32.MIN
+}
+
+test "fixed_q32_32 add_sat vectors" {
+    assert sma.core.fixed_math.fx_add_sat(fx(4294967296), fx(4294967296)).raw == 8589934592
+    assert sma.core.fixed_math.fx_add_sat(fx(std.i64.MAX), fx(1)).raw == std.i64.MAX
+    assert sma.core.fixed_math.fx_add_sat(fx(std.i64.MIN), fx(-1)).raw == std.i64.MIN
+    assert sma.core.fixed_math.fx_add_sat(fx(-6442450944), fx(1073741824)).raw == -5368709120
+}
+
+test "fixed_q32_32 sub_sat vectors" {
+    assert sma.core.fixed_math.fx_sub_sat(fx(4294967296), fx(8589934592)).raw == -4294967296
+    assert sma.core.fixed_math.fx_sub_sat(fx(std.i64.MIN), fx(1)).raw == std.i64.MIN
+    assert sma.core.fixed_math.fx_sub_sat(fx(std.i64.MAX), fx(-1)).raw == std.i64.MAX
+}
+
+test "fixed_q32_32 mul_floor_sat vectors" {
+    assert sma.core.fixed_math.fx_mul_floor_sat(fx(6442450944), fx(8589934592)).raw == 12884901888
+    assert sma.core.fixed_math.fx_mul_floor_sat(fx(-1), fx(2147483648)).raw == -1
+    assert sma.core.fixed_math.fx_mul_floor_sat(fx(-6442450944), fx(2147483648)).raw == -3221225472
+    assert sma.core.fixed_math.fx_mul_floor_sat(fx(429496729600000), fx(429496729600000)).raw == std.i64.MAX
+    assert sma.core.fixed_math.fx_mul_floor_sat(fx(-429496729600000), fx(429496729600000)).raw == std.i64.MIN
+}
+
+test "fixed_q32_32 div_trunc_sat vectors" {
+    assert sma.core.fixed_math.fx_div_trunc_sat(fx(12884901888), fx(8589934592)).raw == 6442450944
+    assert sma.core.fixed_math.fx_div_trunc_sat(fx(-12884901888), fx(8589934592)).raw == -6442450944
+    assert sma.core.fixed_math.fx_div_trunc_sat(fx(-1), fx(8589934592)).raw == 0
+    assert sma.core.fixed_math.fx_div_trunc_sat(fx(4294967296), fx(0)).raw == std.i64.MAX
+    assert sma.core.fixed_math.fx_div_trunc_sat(fx(-4294967296), fx(0)).raw == std.i64.MIN
+    assert sma.core.fixed_math.fx_div_trunc_sat(fx(0), fx(0)).raw == 0
+    assert sma.core.fixed_math.fx_div_trunc_sat(fx(std.i64.MIN), fx(-4294967296)).raw == std.i64.MAX
+}
+
+test "fixed_q32_32 sqrt_floor vectors" {
+    assert sma.core.fixed_math.fx_sqrt_floor(fx(-4294967296)).raw == 0
+    assert sma.core.fixed_math.fx_sqrt_floor(fx(0)).raw == 0
+    assert sma.core.fixed_math.fx_sqrt_floor(fx(4294967296)).raw == 4294967296
+    assert sma.core.fixed_math.fx_sqrt_floor(fx(8589934592)).raw == 6074000999
+    assert sma.core.fixed_math.fx_sqrt_floor(fx(17179869184)).raw == 8589934592
+    assert sma.core.fixed_math.fx_sqrt_floor(fx(1073741824)).raw == 2147483648
+    assert sma.core.fixed_math.fx_sqrt_floor(fx(std.i64.MAX)).raw == 199032864766430
+}
+
+test "fixed_q32_32 hypot_floor vectors" {
+    assert sma.core.fixed_math.fx_hypot_floor(fx(12884901888), fx(17179869184)).raw == 21474836480
+    assert sma.core.fixed_math.fx_hypot_floor(fx(-12884901888), fx(17179869184)).raw == 21474836480
+    assert sma.core.fixed_math.fx_hypot_floor(fx(4294967296), fx(4294967296)).raw == 6074000999
+    assert sma.core.fixed_math.fx_hypot_floor(fx(std.i64.MAX), fx(std.i64.MAX)).raw == std.i64.MAX
+}
+
+test "fixed_q32_32 helpers from_i32 clamp pow_u8" {
+    let one = sma.core.fixed_math.fx_from_i32(1)
+    let two = sma.core.fixed_math.fx_from_i32(2)
+    let half = fx(2147483648)
+    assert one.raw == 4294967296
+    assert two.raw == 8589934592
+    assert sma.core.fixed_math.fx_clamp(fx(-5), fx(0), one).raw == 0
+    assert sma.core.fixed_math.fx_clamp(fx(5), fx(0), one).raw == 5
+    assert sma.core.fixed_math.fx_clamp(two, fx(0), one).raw == 4294967296
+    assert sma.core.fixed_math.fx_pow_u8(half, 0).raw == 4294967296
+    assert sma.core.fixed_math.fx_pow_u8(half, 1).raw == 2147483648
+    assert sma.core.fixed_math.fx_pow_u8(half, 2).raw == 1073741824
+    assert sma.core.fixed_math.fx_pow_u8(half, 3).raw == 536870912
+}
+
+test "dilation_curve exponent 1 vectors" {
+    let cfg = dilation_cfg_with_exp(1)
+    assert sma.core.dilation.recalculate_dilation(0, cfg).raw == 4294967296
+    assert sma.core.dilation.recalculate_dilation(299, cfg).raw == 4294967296
+    assert sma.core.dilation.recalculate_dilation(300, cfg).raw == 4294967296
+    assert sma.core.dilation.recalculate_dilation(301, cfg).raw == 4290058763
+    assert sma.core.dilation.recalculate_dilation(400, cfg).raw == 3804113892
+    assert sma.core.dilation.recalculate_dilation(650, cfg).raw == 2576980378
+    assert sma.core.dilation.recalculate_dilation(850, cfg).raw == 1595273568
+    assert sma.core.dilation.recalculate_dilation(999, cfg).raw == 863901994
+    assert sma.core.dilation.recalculate_dilation(1000, cfg).raw == 858993459
+    assert sma.core.dilation.recalculate_dilation(4000, cfg).raw == 858993459
+}
+
+test "dilation_curve exponent 2 vectors" {
+    let cfg = sma.core.dilation.default_dilation_config()
+    assert sma.core.dilation.recalculate_dilation(0, cfg).raw == 4294967296
+    assert sma.core.dilation.recalculate_dilation(299, cfg).raw == 4294967296
+    assert sma.core.dilation.recalculate_dilation(300, cfg).raw == 4294967296
+    assert sma.core.dilation.recalculate_dilation(301, cfg).raw == 4294960284
+    assert sma.core.dilation.recalculate_dilation(400, cfg).raw == 4224845382
+    assert sma.core.dilation.recalculate_dilation(650, cfg).raw == 3435973837
+    assert sma.core.dilation.recalculate_dilation(850, cfg).raw == 2173779367
+    assert sma.core.dilation.recalculate_dilation(999, cfg).raw == 868803516
+    assert sma.core.dilation.recalculate_dilation(1000, cfg).raw == 858993459
+    assert sma.core.dilation.recalculate_dilation(4000, cfg).raw == 858993459
+}
+
+test "dilation_curve exponent 3 vectors" {
+    let cfg = dilation_cfg_with_exp(3)
+    assert sma.core.dilation.recalculate_dilation(0, cfg).raw == 4294967296
+    assert sma.core.dilation.recalculate_dilation(299, cfg).raw == 4294967296
+    assert sma.core.dilation.recalculate_dilation(300, cfg).raw == 4294967296
+    assert sma.core.dilation.recalculate_dilation(301, cfg).raw == 4294967287
+    assert sma.core.dilation.recalculate_dilation(400, cfg).raw == 4284949880
+    assert sma.core.dilation.recalculate_dilation(650, cfg).raw == 3865470567
+    assert sma.core.dilation.recalculate_dilation(850, cfg).raw == 2628319638
+    assert sma.core.dilation.recalculate_dilation(999, cfg).raw == 873698037
+    assert sma.core.dilation.recalculate_dilation(1000, cfg).raw == 858993459
+    assert sma.core.dilation.recalculate_dilation(4000, cfg).raw == 858993459
+}
+
+test "dilation_curve cross_boundary_blend vectors" {
+    let src = fx(4294967296)
+    let dst = fx(858993459)
+    let width = fx(17179869184)
+
+    let b0 = sma.core.dilation.compute_blend_dilation(fx(-12884901888), src, dst, width)
+    assert b0.alpha.raw == 0
+    assert b0.effective.raw == 4294967296
+
+    let b1 = sma.core.dilation.compute_blend_dilation(fx(-8589934592), src, dst, width)
+    assert b1.alpha.raw == 0
+    assert b1.effective.raw == 4294967296
+
+    let b2 = sma.core.dilation.compute_blend_dilation(fx(-4294967296), src, dst, width)
+    assert b2.alpha.raw == 1073741824
+    assert b2.effective.raw == 3435973836
+
+    let b3 = sma.core.dilation.compute_blend_dilation(fx(0), src, dst, width)
+    assert b3.alpha.raw == 2147483648
+    assert b3.effective.raw == 2576980377
+
+    let b4 = sma.core.dilation.compute_blend_dilation(fx(4294967296), src, dst, width)
+    assert b4.alpha.raw == 3221225472
+    assert b4.effective.raw == 1717986918
+
+    let b5 = sma.core.dilation.compute_blend_dilation(fx(8589934592), src, dst, width)
+    assert b5.alpha.raw == 4294967296
+    assert b5.effective.raw == 858993459
+
+    let b6 = sma.core.dilation.compute_blend_dilation(fx(12884901888), src, dst, width)
+    assert b6.alpha.raw == 4294967296
+    assert b6.effective.raw == 858993459
+}
+
+test "int128 edge cases" {
+    let prod_max = sma.core.int128.u128_mul_u64(18446744073709551615, 18446744073709551615)
+    assert prod_max.hi == 18446744073709551614
+    assert prod_max.lo == 1
+
+    let div_max = sma.core.int128.u128_div_u64(prod_max, 18446744073709551615)
+    assert div_max.hi == 0
+    assert div_max.lo == 18446744073709551615
+
+    let max128 = sma.core.int128.U128 { hi: 18446744073709551615, lo: 18446744073709551615 }
+    assert sma.core.int128.u128_isqrt(max128) == 18446744073709551615
+
+    let s = sma.core.int128.i128_mul_i64(std.i64.MIN, 4294967296)
+    assert sma.core.int128.i128_shr32_floor_sat(s) == std.i64.MIN
+
+    assert sma.core.int128.i128_div_trunc_sat_i64(std.i64.MIN, -4294967296) == std.i64.MAX
+}

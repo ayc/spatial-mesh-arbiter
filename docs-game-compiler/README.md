@@ -1,7 +1,7 @@
 # Game Compiler Framework
 
 This directory defines a designer-facing game definition model and compiler contract
-that targets the engine contracts in `docs-core/`.
+that targets the canonical engine contracts in [`spec/`](../spec/) and [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (replacing retired `docs-core/`, preserved historically at `engine_docs@e122820`).
 
 ## Purpose
 
@@ -11,11 +11,11 @@ that targets the engine contracts in `docs-core/`.
 
 ## Precedence
 
-1. `docs-core/` is authoritative for engine/runtime contracts.
+1. `spec/` (+ [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md)) is authoritative for engine/runtime contracts (superseding retired `docs-core/` at `engine_docs@e122820`).
 2. `docs-game-compiler/` is authoritative for game-definition/compiler contracts.
-3. `docs/` is an implementation/reference layer (ARPG template today).
+3. `spec/templates/` is the implementation/reference layer (ARPG template today; replacing retired `docs/`).
 
-If this directory conflicts with `docs-core/`, `docs-core/` wins.
+If this directory conflicts with `spec/` or `ADR-0008`, `spec/` / `ADR-0008` wins.
 
 ## Document Index
 

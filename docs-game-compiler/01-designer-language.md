@@ -8,7 +8,7 @@ Keywords **MUST**, **MUST NOT**, **SHOULD**, and **MAY** are normative.
 ## 1. Scope
 
 This language is a declarative authoring surface for game semantics that
-compile into runtime artifacts compatible with `docs-core/`.
+compile into runtime artifacts compatible with [`spec/`](../spec/) and [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (replacing retired `docs-core/`, historical git ref `engine_docs@e122820`).
 
 It is not a general-purpose programming language.
 
@@ -74,7 +74,7 @@ Composite types:
 
 Numeric rules:
 
-1. Authoritative numeric behavior MUST compile to `docs-core/01-spatial-runtime-kernel.md` numeric semantics.
+1. Authoritative numeric behavior MUST compile to `q32_32` fixed-point semantics in [`spec/decisions/0001-deterministic-fixed-point-math.md`](../spec/decisions/0001-deterministic-fixed-point-math.md) (`ADR-0001`; superseding historical `docs-core/01-spatial-runtime-kernel.md` at `engine_docs@e122820`).
 2. Floating-point authoring literals MAY be accepted, but compiler MUST normalize to canonical fixed/int representation before emission.
 
 ## 6. Grammar (EBNF)
@@ -155,7 +155,7 @@ Lua-subset, YAML, or JSON so long as canonicalized IR behavior is equivalent.
 ### 7.4 `outcome`
 
 1. Every non-continuous intent rule MUST define explicit terminal outcome behavior.
-2. Terminal outcome semantics MUST align with `docs-core/02-spatial-messaging-plane.md`.
+2. Terminal outcome semantics MUST align with `ActionOutcome` / `RejectReason` in [`spec/engine/game-plugin/interface.md`](../spec/engine/game-plugin/interface.md) and [`spec/schemas/engine/client_wire.yaml`](../spec/schemas/engine/client_wire.yaml) (superseding historical `docs-core/02-spatial-messaging-plane.md` at `engine_docs@e122820`).
 
 ## 8. Forbidden Constructs (Compile Errors)
 

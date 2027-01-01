@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "profile": "boids-benchmark",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "parameters": {
+    "separation_radius": 8589934592,
+    "alignment_radius": 34359738368,
+    "cohesion_radius": 51539607552,
+    "separation_weight": 6442450944,
+    "alignment_weight": 4294967296,
+    "cohesion_weight": 3435973837,
+    "max_speed": 25769803776
+  },
+  "steering_cases": [
+    {
+      "name": "mixed_flock_local_and_ghost",
+      "self_boid": {
+        "entity_id": 100,
+        "group_tag": 1,
+        "pos_x": 0,
+        "pos_y": 0,
+        "vel_x": 8589934592,
+        "vel_y": 0
+      },
+      "neighbors": [
+        {
+          "entity_id": 102,
+          "group_tag": 1,
+          "pos_x": 21474836480,
+          "pos_y": 12884901888,
+          "vel_x": 17179869184,
+          "vel_y": 8589934592,
+          "is_ghost": true
+        },
+        {
+          "entity_id": 101,
+          "group_tag": 2,
+          "pos_x": 4294967296,
+          "pos_y": 0,
+          "vel_x": -21474836480,
+          "vel_y": 21474836480,
+          "is_ghost": false
+        }
+      ],
+      "expected_desired_velocity": {
+        "x": 22030113298,
+        "y": 13369999795
+      }
+    },
+    {
+      "name": "coincident_tiebreak_and_max_speed_clamp",
+      "self_boid": {
+        "entity_id": 200,
+        "group_tag": 3,
+        "pos_x": 42949672960,
+        "pos_y": 42949672960,
+        "vel_x": 21474836480,
+        "vel_y": 17179869184
+      },
+      "neighbors": [
+        {
+          "entity_id": 150,
+          "group_tag": 3,
+          "pos_x": 42949672960,
+          "pos_y": 42949672960,
+          "vel_x": 25769803776,
+          "vel_y": 17179869184,
+          "is_ghost": false
+        }
+      ],
+      "expected_desired_velocity": {
+        "x": 22738062150,
+        "y": 12126966480
+      }
+    }
+  ],
+  "cross_seam_relay_22b": {
+    "projectile_velocity": {
+      "x": 51539607552,
+      "y": 38654705664
+    },
+    "unit_direction": {
+      "x": 3435973836,
+      "y": 2576980377
+    },
+    "force": 25,
+    "expected_payload_bytes": 22,
+    "expected_payload_hex": "0100cccccccc00000000999999990000000019000000",
+    "expected_knockback_impulse": {
+      "x": 85899345900,
+      "y": 64424509425
+    }
+  }
+}

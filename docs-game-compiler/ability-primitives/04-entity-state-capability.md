@@ -10,7 +10,7 @@
 
 **Sketches:** SK-24 (Stun — all flags false), SK-25 (Root — CAN_MOVE false), SK-26 (Silence — CAN_CAST false), SK-27 (Sleep — all flags false, broken on damage), SK-50 (Blind — CAN_ATTACK miss chance), SK-51 (Unstoppable — immunity to flag changes), SK-102 (Disarm — CAN_ATTACK false), SK-110 (Mute — PASSIVES_ACTIVE false), SK-121 (Downed State — reduced capabilities)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -24,7 +24,7 @@
 
 **Sketches:** SK-44 (Burrow), SK-86 (Decoy — real entity becomes untargetable), SK-100 (Ally Untargetable)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -52,7 +52,7 @@
 
 **Sketches:** SK-40 (Mind Control), SK-67 (Entity Clone), SK-81 (Remote Control Summon)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** P-34 (Persistent Linkage) — the control link between controller and controlled entity. P-26 (Capability Bitmask) — the original controller's entity may be locked during the swap.
 
@@ -66,7 +66,7 @@
 
 **Sketches:** SK-68 (Multi-Entity Control), SK-77 (Two-Player Entity)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** P-29 (Control Authority Swap) — shares the input routing infrastructure.
 
@@ -94,7 +94,7 @@
 
 **Sketches:** SK-06 (Summon Swarm), SK-32 (Minefield), SK-67 (Entity Clone), SK-81 (Remote Control Summon), SK-86 (Decoy)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -108,7 +108,7 @@
 
 **Sketches:** SK-58 (Cocoon), SK-91 (Team-Agnostic Stasis)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -122,7 +122,7 @@
 
 **Sketches:** SK-04 (Tether), SK-66 (Symbiote), SK-111 (Soulbind), SK-34 (Persistent binding between charge pin entities)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 

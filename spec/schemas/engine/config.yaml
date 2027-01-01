@@ -1,0 +1,48 @@
+schema_version: 1
+namespace: engine.config
+imports:
+  - ./primitives.yaml
+types:
+  DilationConfig:
+    kind: record
+    doc: "Live-tunable Kinematic Dilation (KiDi) parameters per ADR-0001 and ADR-0003."
+    fields:
+      - { name: safe_entity_threshold, type: u32, default: 300 }
+      - { name: critical_entity_threshold, type: u32, default: 1000 }
+      - { name: minimum_dilation_factor, type: q32_32, default: "0.2" }
+      - { name: curve_exponent, type: u8, default: 2, doc: "Allowed v1 values: 1, 2, or 3." }
+      - { name: cross_boundary_blend_width_meters, type: q32_32, default: "4.0" }
+
+  BootConfig:
+    kind: record
+    doc: "Immutable startup guardrails bounding Arbiter memory and ingress fairness (all legacy defaults restored verbatim from engine_docs)."
+    fields:
+      - { name: proposal_bucket_capacity, type: u16, default: 24 }
+      - { name: proposal_bucket_refill_per_tick, type: u16, default: 2 }
+      - { name: movement_action_token_cost, type: u16, default: 1 }
+      - { name: discrete_action_token_cost, type: u16, default: 3 }
+      - { name: max_event_age_ticks, type: u64, default: 60 }
+      - { name: idempotency_bucket_capacity, type: u32, default: 8192 }
+      - { name: external_inbox_capacity, type: u32, default: 5000 }
+      - { name: internal_inbox_capacity, type: u32, default: 2000 }
+      - { name: controller_inbox_capacity, type: u32, default: 256 }
+      - { name: stale_proposals_capacity, type: u32, default: 1000 }
+
+  LiveConfig:
+    kind: record
+    doc: "Hot-reloadable Spatial Arbiter tuning knobs (legacy defaults restored per engine_docs)."
+    fields:
+      - { name: combat_radius, type: q32_32, default: "45.0", doc: "Full 60Hz interest radius (meters); MUST be strictly > max_spell_range." }
+      - { name: visible_radius, type: q32_32, default: "120.0", doc: "Outer cull radius (meters)." }
+      - { name: max_spell_range, type: q32_32, default: "40.0", doc: "Structural constraint for R-Tree min_cell_size (meters)." }
+      - { name: keyframe_interval_ticks, type: u64, default: 10, doc: "Outer-ring and Ghost keyframe emission interval (ticks)." }
+      - { name: ghost_anomaly_margin, type: q32_32, default: "0.75", doc: "Base displacement tolerance margin (meters)." }
+      - { name: ghost_high_speed_threshold, type: q32_32, default: "15.0", doc: "Speed (meters/sec) above which source Arbiter tags GhostMovementClass::HighSpeed (T3-02)." }
+      - { name: ghost_teleport_distance, type: q32_32, default: "25.0", doc: "Single-tick displacement (meters) above which source Arbiter tags GhostMovementClass::Teleport (T3-02)." }
+      - { name: ghost_degraded_ttl_ticks, type: u64, default: 30, doc: "Freeze duration (ticks) after Ghost anomaly rejection." }
+      - { name: ghost_render_ttl_ticks, type: u64, default: 120, doc: "Hard expiry (ticks) for stale Ghosts without fresh updates." }
+      - { name: separation_radius, type: q32_32, default: "1.5", doc: "Personal space radius (meters) for soft separation." }
+      - { name: max_push_per_tick, type: q32_32, default: "0.3", doc: "Max soft-separation push per tick before dilation (meters)." }
+      - { name: knockback_retention, type: q32_32, default: "0.85", doc: "Per-tick Q32.32 knockback velocity retention factor r in (0, 1)." }
+      - { name: logout_fuse_ticks, type: u32, default: 3600, doc: "Wilderness and Edge-crash logout fuse duration in fixed 60Hz ticks (60s = 3600 ticks; configurable lower for sandbox conformance)." }
+      - { name: dilation, type: DilationConfig }

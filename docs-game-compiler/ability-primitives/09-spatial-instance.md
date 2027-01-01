@@ -10,7 +10,7 @@
 
 **Sketches:** SK-105 (Pocket Arena)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -24,7 +24,7 @@
 
 **Sketches:** SK-30 (Trail of Fire — path traced by movement), SK-90 (Orbital Sweep — circular path geometry)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** P-09 (Shape Overlap Query) — the generated geometry participates in overlap queries.
 
@@ -38,7 +38,7 @@
 
 **Sketches:** SK-60 (Bunker — entities inside the structure), SK-98 (Mobile Transport — entities riding a vehicle)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** P-06 (Attached Kinematics) — contained entities follow the parent's transform. P-26 (Capability Bitmask) — contained entities have movement suppressed.
 
@@ -52,7 +52,7 @@
 
 **Sketches:** SK-69 (Portal Pair), SK-72 (Nydus Network — multi-exit network)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** P-01 (Instant Translation) — the actual teleport uses the same position-update path.
 

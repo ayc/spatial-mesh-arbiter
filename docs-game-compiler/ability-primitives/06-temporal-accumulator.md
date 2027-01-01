@@ -52,7 +52,7 @@
 
 **Sketches:** SK-08 (Aura — pulse every N ticks), SK-29 (Blizzard — damage pulse), SK-30 (Trail of Fire — damage tick), SK-38 (Contagion — spread pulse)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -66,7 +66,7 @@
 
 **Sketches:** SK-41 (Detonation Arrow — delayed explosion), SK-71 (Sticky Bomb), SK-84 (Temporal Trap)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -80,7 +80,7 @@
 
 **Sketches:** SK-05 (Global Strike), SK-95 (Mass Effect Detonation)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 

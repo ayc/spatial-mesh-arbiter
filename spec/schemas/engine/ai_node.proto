@@ -1,0 +1,201 @@
+syntax = "proto3";
+
+package spatial_mesh.engine.ai.v1;
+
+// Game-blind AI Commander gRPC contract (ADR-0003, DET-01, BOUND-01).
+// All spatial coordinates use raw Q32.32 fixed-point integers (1.0 == 4294967296).
+// Game-specific state and action payloads travel as opaque byte slices.
+
+service AiCommanderService {
+  // Handshake and commander entity claim against the AI Node Runtime.
+  rpc BindCommander(BindCommanderRequest) returns (BindCommanderResponse);
+
+  // Voluntary release of commander control back to passive/orchestrator management.
+  rpc UnbindCommander(UnbindCommanderRequest) returns (UnbindCommanderResponse);
+
+  // Bidirectional hot-path stream for tactical world snapshots and AI commands.
+  rpc StreamTacticalState(stream TacticalCommandMessage) returns (stream TacticalStateMessage);
+
+  // Explicit liveness and epoch synchronization check.
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+}
+
+// Deterministic Q32.32 2D vector (raw signed 64-bit fixed-point bits).
+message Vec2Fixed {
+  int64 x_raw = 1;
+  int64 y_raw = 2;
+}
+
+// Axis-aligned bounding rectangle: min inclusive, max exclusive.
+message RectFixed {
+  Vec2Fixed min = 1;
+  Vec2Fixed max = 2;
+}
+
+// Game-blind authoritative entity state visible to an AI Commander.
+message EngineEntityState {
+  uint64 entity_id = 1;
+  Vec2Fixed position = 2;
+  Vec2Fixed velocity = 3;
+  int64 facing_raw = 4;
+  bool is_active = 5;
+  uint32 tier = 6;
+  bytes game_state = 7;
+}
+
+message BindCommanderRequest {
+  string engine_id = 1;
+  uint32 api_version = 2;
+  uint64 commander_entity_id = 3;
+  bytes game_bind_payload = 4;
+}
+
+message BindCommanderResponse {
+  bool success = 1;
+  string assigned_engine_id = 2;
+  uint32 api_version = 3;
+  uint32 heartbeat_interval_ms = 4;
+  uint32 arbiter_id = 5;
+  uint32 data_epoch = 6;
+  RectFixed cell_bounds = 7;
+  EngineEntityState bootstrap_state = 8;
+  string failure_reason = 9;
+}
+
+message UnbindCommanderRequest {
+  string assigned_engine_id = 1;
+  uint64 commander_entity_id = 2;
+  string reason = 3;
+}
+
+message UnbindCommanderResponse {
+  bool success = 1;
+  uint32 released_count = 2;
+  string failure_reason = 3;
+}
+
+message HeartbeatRequest {
+  string assigned_engine_id = 1;
+  uint64 commander_entity_id = 2;
+  uint64 engine_tick = 3;
+}
+
+message HeartbeatResponse {
+  bool healthy = 1;
+  uint64 server_tick = 2;
+  uint32 data_epoch = 3;
+  uint32 connected_arbiters = 4;
+}
+
+// Upstream message (AI Engine -> AI Node Runtime).
+message TacticalCommandMessage {
+  uint64 commander_entity_id = 1;
+  oneof payload {
+    EngineActionSubmission action = 2;
+    EngineMovementCommand movement = 3;
+    SubordinateDirective directive = 4;
+    StreamCheckpoint ack = 5;
+  }
+}
+
+// Game-blind discrete intent submission; intent_id maps to game template registry (>= 0x0100).
+message EngineActionSubmission {
+  uint64 actor_entity_id = 1;
+  uint64 action_id = 2;
+  uint32 intent_id = 3;
+  Vec2Fixed target_position = 4;
+  uint64 target_entity_id = 5;
+  bytes game_payload = 6;
+}
+
+// Continuous directional movement intent for an AI-controlled entity.
+message EngineMovementCommand {
+  uint64 actor_entity_id = 1;
+  Vec2Fixed move_dir = 2;
+  uint64 client_tick = 3;
+  uint32 client_seq = 4;
+}
+
+enum DirectiveKind {
+  DIRECTIVE_KIND_UNSPECIFIED = 0;
+  DIRECTIVE_KIND_MOVE_TO = 1;
+  DIRECTIVE_KIND_ENGAGE_TARGET = 2;
+  DIRECTIVE_KIND_HOLD_POSITION = 3;
+  DIRECTIVE_KIND_RETREAT = 4;
+  DIRECTIVE_KIND_CLEAR_OVERRIDE = 5;
+}
+
+// Commander-pattern behavioral override for bound subordinate entities.
+message SubordinateDirective {
+  uint64 command_id = 1;
+  repeated uint64 target_entity_ids = 2;
+  DirectiveKind kind = 3;
+  Vec2Fixed destination = 4;
+  uint64 target_entity_id = 5;
+  bytes game_payload = 6;
+}
+
+message StreamCheckpoint {
+  uint64 last_server_tick = 1;
+}
+
+// Downstream message (AI Node Runtime -> AI Engine).
+message TacticalStateMessage {
+  oneof payload {
+    TacticalWorldSnapshot snapshot = 1;
+    EngineActionOutcome action_outcome = 2;
+    DirectiveOutcome directive_outcome = 3;
+    CommanderSessionEvent session_event = 4;
+    TopologyChangeNotice topology_notice = 5;
+  }
+}
+
+message TacticalWorldSnapshot {
+  uint64 server_tick = 1;
+  uint32 data_epoch = 2;
+  uint32 topology_epoch = 3;
+  int64 dilation_factor_raw = 4;
+  RectFixed cell_bounds = 5;
+  bool is_bootstrap = 6;
+  repeated EngineEntityState entities = 7;
+  repeated uint64 despawned_entity_ids = 8;
+}
+
+message EngineActionOutcome {
+  uint64 actor_entity_id = 1;
+  uint64 action_id = 2;
+  bool accepted = 3;
+  uint32 reject_reason_code = 4;
+  string detail = 5;
+}
+
+message DirectiveOutcome {
+  uint64 commander_entity_id = 1;
+  uint64 command_id = 2;
+  bool success = 3;
+  string failure_reason = 4;
+}
+
+enum SessionEventKind {
+  SESSION_EVENT_KIND_UNSPECIFIED = 0;
+  SESSION_EVENT_KIND_BOUND = 1;
+  SESSION_EVENT_KIND_UNBOUND = 2;
+  SESSION_EVENT_KIND_ORPHANED = 3;
+  SESSION_EVENT_KIND_DESPAWNED = 4;
+  SESSION_EVENT_KIND_HANDOFF_STARTED = 5;
+  SESSION_EVENT_KIND_HANDOFF_COMPLETED = 6;
+}
+
+message CommanderSessionEvent {
+  uint64 entity_id = 1;
+  SessionEventKind kind = 2;
+  uint32 new_arbiter_id = 3;
+  string detail = 4;
+}
+
+message TopologyChangeNotice {
+  uint32 topology_epoch = 1;
+  uint32 data_epoch = 2;
+  uint32 arbiter_id = 3;
+  RectFixed cell_bounds = 4;
+}

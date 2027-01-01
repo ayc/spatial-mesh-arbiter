@@ -1,0 +1,254 @@
+schema_version: 1
+namespace: engine.client_wire
+imports:
+  - ./primitives.yaml
+
+types:
+  EngineIntentId:
+    kind: const_group
+    type: u16
+    doc: "Reserved engine intent IDs in 0x0000-0x00FF; game templates own >= 0x0100 (ADR-0003)."
+    values:
+      - { name: MOVEMENT, value: 1, doc: "0x0001 - continuous movement intent" }
+      - { name: LOGOUT, value: 2, doc: "0x0002 - engine session logout request" }
+      - { name: PING, value: 16, doc: "0x0010 - application keepalive ping" }
+      - { name: PONG, value: 17, doc: "0x0011 - application keepalive pong" }
+      - { name: TELEMETRY, value: 18, doc: "0x0012 - non-authoritative device telemetry" }
+      - { name: GAME_INTENT_MIN, value: 256, doc: "0x0100 - minimum intent ID reserved for game templates" }
+
+  ClientLane:
+    kind: enum
+    tag_type: u8
+    doc: "Client-to-Edge multiplexed WebSocket lane selector."
+    variants:
+      - { id: 0, name: Control }
+      - { id: 1, name: Action }
+      - { id: 2, name: Meta }
+
+  ClientMovementInput:
+    kind: record
+    doc: "Zero-trust Client-to-Edge movement intent (Stage 1 of ADR-0003 §5)."
+    fields:
+      - { name: client_seq, type: u32 }
+      - { name: move_dir_x, type: q32_32 }
+      - { name: move_dir_y, type: q32_32 }
+      - { name: aim_x, type: q32_32 }
+      - { name: aim_y, type: q32_32 }
+      - { name: flags, type: u32 }
+
+  EngineMovementProposal:
+    kind: record
+    doc: "Edge-predicted movement proposal forwarded to Arbiter (Stage 2 of ADR-0003 §5; position in meters, velocity in meters/sec, facing in radians)."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: client_seq, type: u32 }
+      - { name: client_tick, type: u64 }
+      - { name: position, type: Vec2F }
+      - { name: velocity, type: Vec2F }
+      - { name: facing, type: q32_32 }
+      - { name: aim_x, type: q32_32 }
+      - { name: aim_y, type: q32_32 }
+      - { name: flags, type: u32 }
+
+  AuthRequest:
+    kind: record
+    doc: "Initial authentication or session-resume request from client."
+    fields:
+      - { name: account_token, type: string, max_len: 1024 }
+      - { name: client_build, type: string, max_len: 64 }
+      - { name: protocol_version, type: u16 }
+      - { name: resume_session_id, type: "option<uuid>" }
+
+  AuthStatus:
+    kind: enum
+    tag_type: u8
+    doc: "Outcome of client authentication or session resume."
+    variants:
+      - { id: 0, name: Ok }
+      - { id: 1, name: InvalidToken }
+      - { id: 2, name: SessionConflict }
+      - { id: 3, name: RateLimited }
+      - { id: 4, name: UnsupportedProtocol }
+      - { id: 5, name: ServerFull }
+
+  AuthResult:
+    kind: record
+    doc: "Edge-to-Client session bootstrap and token-rotation response (tokens empty and expires_in_secs=0 on failure)."
+    fields:
+      - { name: status, type: AuthStatus }
+      - { name: session_id, type: "option<uuid>" }
+      - { name: entity_id, type: "option<EntityId>" }
+      - { name: data_epoch, type: u32 }
+      - { name: server_tick, type: u64 }
+      - { name: heartbeat_interval_ms, type: u32 }
+      - { name: new_access_token, type: string, max_len: 1024, doc: "UTF-8 compact JWS (RFC 7515) access token minted on auth/refresh; empty on failure." }
+      - { name: new_refresh_token, type: string, max_len: 1024, doc: "Single-use rotating opaque UTF-8 refresh token issued on auth/refresh; empty on failure." }
+      - { name: expires_in_secs, type: u32, doc: "Lifetime of new_access_token in seconds; 0 on failure." }
+
+  DeviceTelemetryEnvelope:
+    kind: record
+    doc: "Best-effort non-authoritative client device and network telemetry."
+    fields:
+      - { name: client_seq, type: u32 }
+      - { name: rtt_ms, type: u32 }
+      - { name: jitter_ms, type: u32 }
+      - { name: fps, type: u16 }
+      - { name: packet_loss_permille, type: u16 }
+      - { name: platform_tag, type: string, max_len: 32 }
+
+  ClientControlPayload:
+    kind: enum
+    tag_type: u8
+    doc: "Control-lane payloads sent from Client to Edge."
+    variants:
+      - id: 0
+        name: ClientHello
+        fields:
+          - { name: auth, type: AuthRequest }
+      - id: 1
+        name: AuthRefresh
+        fields:
+          - { name: refresh_token, type: string, max_len: 1024 }
+      - id: 2
+        name: Ping
+        fields:
+          - { name: client_time_us, type: u64 }
+          - { name: seq, type: u32 }
+      - id: 3
+        name: Telemetry
+        fields:
+          - { name: report, type: DeviceTelemetryEnvelope }
+      - id: 4
+        name: RequestLogout
+        fields:
+          - { name: client_seq, type: u32 }
+
+  ClientEnvelope:
+    kind: record
+    doc: "Canonical Client-to-Edge envelope carrying control, action, or meta bytes (total WS frame <= 65536 bytes)."
+    fields:
+      - { name: wire_version, type: u16 }
+      - { name: lane, type: ClientLane }
+      - { name: client_seq, type: u32 }
+      - { name: client_tick, type: u64 }
+      - { name: intent_id, type: u16 }
+      - { name: event_id, type: uuid }
+      - { name: payload, type: bytes, max_len: 65000 }
+
+  RejectReason:
+    kind: enum
+    tag_type: u16
+    doc: "Deterministic Edge rejection reason codes."
+    variants:
+      - { id: 0, name: MalformedFrame }
+      - { id: 1, name: UnsupportedVersion }
+      - { id: 2, name: UnknownIntent }
+      - { id: 3, name: RateLimited }
+      - { id: 4, name: DataEpochMismatch }
+      - { id: 5, name: QueueFull }
+      - { id: 6, name: LedgerSaturated }
+      - { id: 7, name: EntityNotFound }
+      - { id: 8, name: Unauthenticated }
+      - { id: 9, name: PayloadTooLarge }
+      - { name: TopologyMismatch, id: 10 }
+      - { name: GameRuleRejected, id: 11 }
+      - { name: TopologyChanged, id: 12 }
+      - { name: ClockSkewExceeded, id: 13 }
+      - { name: EpochRetentionFull, id: 14 }
+      - { name: Expired, id: 15 }
+      - { name: GameRejected, id: 16 }
+
+  EdgeAck:
+    kind: record
+    doc: "Immediate ingress acceptance acknowledgment from Edge to Client."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: client_seq, type: u32 }
+      - { name: server_tick, type: u64 }
+
+  EdgeReject:
+    kind: record
+    doc: "Explicit fail-closed rejection notice from Edge to Client."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: client_seq, type: u32 }
+      - { name: reason, type: RejectReason }
+      - { name: game_reason_code, type: "option<u16>", doc: "Optional game-plugin ActionRejection.reason_code in 0x0100..=0xFFFF when reason is GameRejected / GameRuleRejected." }
+      - { name: detail, type: string, max_len: 128 }
+
+  EntityDeltaSnapshot:
+    kind: record
+    doc: "Per-entity quantized state delta delivered to clients in WorldSnapshot (includes last_acked_client_seq for rollback; up to 4096 B for self-view full game_ext)."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: last_acked_client_seq, type: u32 }
+      - { name: position, type: NetVec2 }
+      - { name: velocity, type: NetVec2 }
+      - { name: facing_quantized, type: i32 }
+      - { name: is_active, type: bool }
+      - { name: instance_id, type: u32, default: 0, doc: "Spatial isolation instance ID (0 = main world) mirrored from EntityCore.instance_id (ADR-0008)." }
+      - { name: game_ext_delta, type: bytes, max_len: 4096 }
+
+  P2pVisualHint:
+    kind: record
+    doc: "Optimistic non-authoritative visual hint relayed via Edge P2P fast path."
+    fields:
+      - { name: source_edge_id, type: u32 }
+      - { name: entity_id, type: EntityId }
+      - { name: hint_seq, type: u32 }
+      - { name: server_tick, type: u64 }
+      - { name: intent_id, type: u16 }
+      - { name: position, type: NetVec2 }
+      - { name: direction, type: NetVec2 }
+      - { name: visual_payload, type: bytes, max_len: 512 }
+
+  EdgeEnvelope:
+    kind: enum
+    tag_type: u8
+    doc: "Canonical Edge-to-Client tagged union envelope."
+    variants:
+      - id: 0
+        name: AuthResponse
+        fields:
+          - { name: result, type: AuthResult }
+      - id: 1
+        name: AuthRefreshRequired
+        fields:
+          - { name: expires_in_ms, type: u32 }
+      - id: 2
+        name: Pong
+        fields:
+          - { name: client_time_us, type: u64 }
+          - { name: server_time_us, type: u64 }
+          - { name: server_tick, type: u64 }
+          - { name: seq, type: u32 }
+      - id: 3
+        name: Ack
+        fields:
+          - { name: ack, type: EdgeAck }
+      - id: 4
+        name: Reject
+        fields:
+          - { name: reject, type: EdgeReject }
+      - id: 5
+        name: WorldSnapshot
+        doc: "Byte-budgeted snapshot frame: Edge MUST chunk large observer sets into multiple WorldSnapshot frames for the same server_tick so every WebSocket frame stays <= MAX_CLIENT_WS_FRAME_BYTES (65536 B), placing the owned self-entity first."
+        fields:
+          - { name: server_tick, type: u64 }
+          - { name: data_epoch, type: u32 }
+          - { name: dilation_factor, type: q32_32 }
+          - { name: entities, type: "vec<EntityDeltaSnapshot>", max_len: 512 }
+          - { name: despawned, type: "vec<EntityId>", max_len: 256 }
+      - id: 6
+        name: MetaResponse
+        fields:
+          - { name: correlation_id, type: uuid }
+          - { name: payload, type: bytes, max_len: 65000 }
+      - id: 7
+        name: VisualHint
+        fields:
+          - { name: hint, type: P2pVisualHint }
+      - id: 8
+        name: LogoutComplete
+        fields:
+          - { name: reason, type: u8 }

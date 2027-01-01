@@ -10,7 +10,7 @@
 
 **Sketches:** SK-01 (Toss), SK-02 (Poison Shot), SK-05 (Global Strike), SK-09 (Chain Lightning), SK-15 (Purify), SK-16 (Holy Ground), SK-20 (Battle Cry), SK-29 (Blizzard), SK-48 (Death Coil), SK-108 (Mana Burn bonus damage), SK-109 (Movement Damage)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -52,7 +52,7 @@
 
 **Sketches:** SK-17 (Sacrifice Shield), SK-47 (Shield Burst), SK-70 (Energy Shield)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -66,7 +66,7 @@
 
 **Sketches:** SK-113 (Hit-Count Shield)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -80,7 +80,7 @@
 
 **Sketches:** SK-60 (Bunker — damage redirected to the bunker structure), SK-17 (Sacrifice Shield — ally damage redirected to shield caster)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** P-34 (Persistent Linkage) — the redirection binding between A and B must survive handoffs.
 
@@ -108,7 +108,7 @@
 
 **Sketches:** SK-112 (Deferred Resolution / False Promise)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -122,7 +122,7 @@
 
 **Sketches:** SK-73 (Death Immunity), SK-93 (Death Prevention), SK-121 (Downed State — HP floored at transition)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -136,7 +136,7 @@
 
 **Sketches:** SK-114 (Piercing Execute)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -150,7 +150,7 @@
 
 **Sketches:** SK-121 (Downed State)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** P-23 (Floor Clamping) — the transition intercepts the death check. P-31 (Identity/Loadout Swap) — the phase transition typically swaps abilities.
 

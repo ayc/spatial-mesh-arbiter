@@ -1181,7 +1181,7 @@ Implementations MAY emit secondary diagnostics, but the primary code for a given
 
 ### 11.3 Activation Protocol
 
-Activation follows `docs-core/04-0-game-adapter-interface.md` §3.5 and `docs-core/04-3-version-line-transition-contract.md`:
+Activation follows [`spec/protocols/data-epoch-rollout.md`](../spec/protocols/data-epoch-rollout.md) and [`spec/ops/deployment-and-orchestration.md`](../spec/ops/deployment-and-orchestration.md) §5 (superseding retired `docs-core/04-0-game-adapter-interface.md` §3.5 and `docs-core/04-3-version-line-transition-contract.md` at `engine_docs@e122820`):
 
 1. Image is loaded and verified (§11.1).
 2. Lookup indexes are memory-mapped or deserialized into runtime lookup structures.
@@ -1214,6 +1214,6 @@ The "no raw strings" constraint is critical for determinism — string compariso
 | `03-compiler-pipeline.md` | Phase 6 (Emission) produces this artifact format. |
 | `03-1-compiler-ir-specification.md` | §3 Ability IR Table serializes `AbilityIRBlock` entries from the IR spec. |
 | `02-schema-and-validation.md` | Defines the source schemas that compile into sections 3-7. |
-| `docs-core/04-0-game-adapter-interface.md` | §3.5: Engine distributes and activates game content via data-epoch mechanisms. |
-| `docs-core/04-3-version-line-transition-contract.md` | Defines rollout/rollback behavior for version line transitions. |
-| `docs-core/03-durability-bridge.md` | Data epoch distribution for content updates. |
+| [`spec/protocols/data-epoch-rollout.md`](../spec/protocols/data-epoch-rollout.md) | Engine distributes and activates game content via `data_epoch` (replaces retired `docs-core/04-0-game-adapter-interface.md` and `docs-core/03-durability-bridge.md`, `engine_docs@e122820`). |
+| [`spec/ops/deployment-and-orchestration.md`](../spec/ops/deployment-and-orchestration.md) §5 | Rollout/rollback behavior for version-line binary transitions (replaces retired `docs-core/04-3-version-line-transition-contract.md`, `engine_docs@e122820`). |
+| [`spec/decisions/0008-compiler-seam-and-primitive-contract.md`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) | Authoritative compiler seam & deleted legacy clauses (`ADR-0008`). |

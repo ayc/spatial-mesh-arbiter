@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "profile": "arbiter",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "capacity": 6,
+  "refill_per_tick": 2,
+  "movement_action_token_cost": 1,
+  "discrete_action_token_cost": 3,
+  "initial_tick": 1,
+  "steps": [
+    {
+      "tick": 1,
+      "cost": 3,
+      "expected_accepted": true,
+      "expected_remaining_tokens": 3
+    },
+    {
+      "tick": 1,
+      "cost": 3,
+      "expected_accepted": true,
+      "expected_remaining_tokens": 0
+    },
+    {
+      "tick": 1,
+      "cost": 1,
+      "expected_accepted": false,
+      "expected_remaining_tokens": 0
+    },
+    {
+      "tick": 2,
+      "cost": 1,
+      "expected_accepted": true,
+      "expected_remaining_tokens": 1
+    },
+    {
+      "tick": 2,
+      "cost": 3,
+      "expected_accepted": false,
+      "expected_remaining_tokens": 1
+    },
+    {
+      "tick": 3,
+      "cost": 3,
+      "expected_accepted": true,
+      "expected_remaining_tokens": 0
+    },
+    {
+      "tick": 10,
+      "cost": 1,
+      "expected_accepted": true,
+      "expected_remaining_tokens": 5
+    }
+  ]
+}

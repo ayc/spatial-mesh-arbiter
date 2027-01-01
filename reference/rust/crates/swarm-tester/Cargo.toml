@@ -1,0 +1,13 @@
+[package]
+name = "swarm-tester"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mesh-core = { path = "../mesh-core" }
+mesh-wire = { path = "../mesh-wire" }
+mesh-arbiter = { path = "../mesh-arbiter" }
+mesh-controller = { path = "../mesh-controller" }
+mesh-edge = { path = "../mesh-edge" }
+mesh-boids = { path = "../mesh-boids" }
+uuid.workspace = true

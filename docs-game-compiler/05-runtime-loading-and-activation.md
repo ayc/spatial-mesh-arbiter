@@ -3,7 +3,7 @@
 Keywords **MUST**, **MUST NOT**, **SHOULD**, and **MAY** are normative.
 
 **Status:** DRAFT
-**Purpose:** Define the end-to-end pipeline for loading a compiled game image into an Arbiter and activating it for authoritative use. This document consolidates content from `04-game-image-format.md` §11, the T3-07 asset loading draft, and the `PrepareDataEpoch` protocol in `docs-core/`.
+**Purpose:** Define the end-to-end pipeline for loading a compiled game image into an Arbiter and activating it for authoritative use. This document consolidates content from `04-game-image-format.md` §11, the historical T3-07 asset loading draft, and the `PrepareDataEpoch` protocol in [`spec/protocols/data-epoch-rollout.md`](../spec/protocols/data-epoch-rollout.md) (superseding retired `docs-core/`, historical git ref `engine_docs@e122820`).
 
 ---
 
@@ -13,9 +13,9 @@ The Mesh Controller issues `PrepareDataEpoch` to an Arbiter over TCP in three si
 
 | Situation | Trigger | Source |
 |-----------|---------|--------|
-| Arbiter boot | Controller primes the Arbiter with the current content version as part of the readiness handshake | `docs-core/01-spatial-runtime-kernel.md` §4, `docs/1-architecture/03-mesh-controller.md` §4.1 |
-| Version-line transition | Blue/green deployment rolls out new game rules | `docs-core/04-3-version-line-transition-contract.md` |
-| Live hot-patch | Balance changes pushed to a running cluster without restart | `docs/1-architecture/03-mesh-controller.md` §11.3 |
+| Arbiter boot | Controller primes the Arbiter with the current content version as part of the readiness handshake | [`spec/engine/mesh-controller/data-epoch.md`](../spec/engine/mesh-controller/data-epoch.md), [`spec/engine/mesh-controller/warm-pool.md`](../spec/engine/mesh-controller/warm-pool.md) |
+| Version-line transition | Blue/green deployment rolls out new game rules | [`spec/ops/deployment-and-orchestration.md`](../spec/ops/deployment-and-orchestration.md) §5, [`ADR-0008`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) |
+| Live hot-patch | Balance changes pushed to a running cluster without restart | [`spec/protocols/data-epoch-rollout.md`](../spec/protocols/data-epoch-rollout.md) |
 
 ```
 PrepareDataEpoch {
@@ -173,8 +173,8 @@ The Arbiter does NOT pause, drain, or skip ticks during a hot-patch. The swap is
 | Document | Relationship |
 |----------|-------------|
 | `04-game-image-format.md` | Defines the binary format, verification sequence (§11.1), failure codes (§11.2), and activation protocol (§11.3). |
-| `docs-core/01-spatial-runtime-kernel.md` | §4: Topology epochs and Arbiter readiness. §5: No blocking I/O on tick thread. |
-| `docs-core/04-0-game-adapter-interface.md` | §6: Data contract and epoch activation. |
-| `docs-core/04-3-version-line-transition-contract.md` | Rollout/rollback behavior for version-line transitions. |
-| `docs/1-architecture/03-mesh-controller.md` | §4.1: Warm Pool readiness handshake. §11: Game Content Distribution. |
-| `docs/6-spec-drafts/tier-3-subsystems/07-asset-loading.md` | Original draft specifying download, retry, and thread handoff. |
+| [`spec/engine/mesh-controller/data-epoch.md`](../spec/engine/mesh-controller/data-epoch.md) | Topology epochs, Arbiter readiness & no blocking I/O on tick thread (replaces retired `docs-core/01-spatial-runtime-kernel.md`, `engine_docs@e122820`). |
+| [`spec/protocols/data-epoch-rollout.md`](../spec/protocols/data-epoch-rollout.md) | Data contract and epoch activation (replaces retired `docs-core/04-0-game-adapter-interface.md`, `engine_docs@e122820`). |
+| [`spec/ops/deployment-and-orchestration.md`](../spec/ops/deployment-and-orchestration.md) §5 | Rollout/rollback behavior for version-line binary transitions (replaces retired `docs-core/04-3-version-line-transition-contract.md`, `engine_docs@e122820`). |
+| [`spec/engine/mesh-controller/warm-pool.md`](../spec/engine/mesh-controller/warm-pool.md) | Warm Pool readiness handshake (replaces historical `docs/1-architecture/03-mesh-controller.md` §4.1). |
+| `docs/6-spec-drafts/tier-3-subsystems/07-asset-loading.md` | Historical draft (`engine_docs@e122820`) specifying download, retry, and thread handoff. |

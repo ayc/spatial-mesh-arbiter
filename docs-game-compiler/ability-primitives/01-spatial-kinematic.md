@@ -10,7 +10,7 @@
 
 **Sketches:** SK-35 (Blink Strike), SK-36 (Shadow Step), SK-69 (Portal Pair), SK-72 (Nydus Network)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -24,7 +24,7 @@
 
 **Sketches:** SK-01 (Toss), SK-31 (Vortex), SK-43 (Drag), SK-56 (Knockback Projectile)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -38,7 +38,7 @@
 
 **Sketches:** SK-78 (Fear), SK-101 (Charm), SK-55 (Growing Projectile — homing variant)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -52,7 +52,7 @@
 
 **Sketches:** SK-04 (Tether), SK-88 (Positional Leash)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** P-34 (Persistent Linkage) — the anchor relationship must survive handoffs.
 
@@ -66,7 +66,7 @@
 
 **Sketches:** SK-37 (Time Rewind)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -80,7 +80,7 @@
 
 **Sketches:** SK-08 (Aura), SK-66 (Symbiote), SK-71 (Sticky Bomb), SK-99 (Target-Tracking Zone)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** P-34 (Persistent Linkage) — the parent-child relationship is a binding.
 
@@ -94,7 +94,7 @@
 
 **Sketches:** SK-34 (Charge), SK-39 (Spectral Dash), SK-74 (Hit-Confirmed Dash)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** P-09 (Shape Overlap Query) — the sweep checks overlap each tick.
 
@@ -108,7 +108,7 @@
 
 **Sketches:** SK-03 (Terrain Wall), SK-76 (Build Zone)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 

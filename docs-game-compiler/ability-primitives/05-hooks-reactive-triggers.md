@@ -10,7 +10,7 @@
 
 **Sketches:** SK-02 (Poison Shot — on-hit DoT), SK-09 (Chain Lightning — on-hit chain), SK-10 (Crit Explosion — on-hit AoE), SK-52 (Combo Strike — on-hit advance combo), SK-83 (Next-Cast Empowerment — on-hit bonus), SK-108 (Mana Burn — on-hit mana destruction)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -24,7 +24,7 @@
 
 **Sketches:** SK-22 (Damage Reflection), SK-23 (Thorns Aura), SK-46 (Adaptation — ramp resistance), SK-87 (Conditional Counter), SK-123 (Concentration check on damage)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -66,7 +66,7 @@
 
 **Sketches:** SK-11 (On-Kill Cascade), SK-96 (Death Ghost), SK-115 (Corpse Economy — spawn corpse on death), SK-121 (Downed State — intercept death transition)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 
@@ -80,7 +80,7 @@
 
 **Sketches:** SK-07 (Ability Steal), SK-12 (Spell Echo — duplicate the cast), SK-122 (Counterspell — cancel the cast)
 
-**Engine layer:** `docs-core/`
+**Engine layer:** `spec/` + [`ADR-0008`](../../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (mapped per §3; replaces retired `docs-core/`)
 
 **Dependencies:** None.
 

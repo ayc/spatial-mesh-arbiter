@@ -1,0 +1,671 @@
+{
+  "schema_version": 1,
+  "profile": "arbiter",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "horizon": 60,
+  "max_future_skew_ticks": 15,
+  "bucket_capacity": 3,
+  "event_dedupe_capacity": 8192,
+  "event_dedupe_ttl_ticks": 3600,
+  "steps": [
+    {
+      "op": "try_record",
+      "current_tick": 100,
+      "impact_tick": 100,
+      "impact_id": "00000000-0000-4000-8000-000000000001",
+      "target_id": 10,
+      "expected": "Inserted"
+    },
+    {
+      "op": "try_record",
+      "current_tick": 100,
+      "impact_tick": 100,
+      "impact_id": "00000000-0000-4000-8000-000000000001",
+      "target_id": 10,
+      "expected": "Duplicate"
+    },
+    {
+      "op": "try_record",
+      "current_tick": 100,
+      "impact_tick": 100,
+      "impact_id": "00000000-0000-4000-8000-000000000002",
+      "target_id": 10,
+      "expected": "Inserted"
+    },
+    {
+      "op": "try_record",
+      "current_tick": 100,
+      "impact_tick": 100,
+      "impact_id": "00000000-0000-4000-8000-000000000003",
+      "target_id": 10,
+      "expected": "Inserted"
+    },
+    {
+      "op": "try_record",
+      "current_tick": 100,
+      "impact_tick": 100,
+      "impact_id": "00000000-0000-4000-8000-000000000001",
+      "target_id": 10,
+      "expected": "Duplicate"
+    },
+    {
+      "op": "try_record",
+      "current_tick": 100,
+      "impact_tick": 100,
+      "impact_id": "00000000-0000-4000-8000-000000000004",
+      "target_id": 10,
+      "expected": "Overflow"
+    },
+    {
+      "op": "try_record",
+      "current_tick": 100,
+      "impact_tick": 40,
+      "impact_id": "00000000-0000-4000-8000-000000000005",
+      "target_id": 10,
+      "expected": "Expired"
+    },
+    {
+      "op": "try_record",
+      "current_tick": 100,
+      "impact_tick": 102,
+      "impact_id": "00000000-0000-4000-8000-000000000007",
+      "target_id": 10,
+      "expected": "DeferUntilTick"
+    },
+    {
+      "op": "try_record",
+      "current_tick": 100,
+      "impact_tick": 120,
+      "impact_id": "00000000-0000-4000-8000-000000000008",
+      "target_id": 10,
+      "expected": "Expired"
+    },
+    {
+      "op": "on_tick_start",
+      "current_tick": 160
+    },
+    {
+      "op": "try_record",
+      "current_tick": 160,
+      "impact_tick": 160,
+      "impact_id": "00000000-0000-4000-8000-000000000006",
+      "target_id": 10,
+      "expected": "Inserted"
+    }
+  ],
+  "merge_overflow_scenario_H_plus_T": {
+    "winner_initial_tick": 161,
+    "bucket_capacity": 3,
+    "winner_keys": [
+      [
+        "00000000-0000-4000-8000-000000000011",
+        1
+      ],
+      [
+        "00000000-0000-4000-8000-000000000012",
+        2
+      ]
+    ],
+    "loser_keys": [
+      [
+        "00000000-0000-4000-8000-000000000013",
+        3
+      ],
+      [
+        "00000000-0000-4000-8000-000000000014",
+        4
+      ]
+    ],
+    "expected_merge_result": {
+      "imported": 1,
+      "duplicates": 0,
+      "overflows": 1,
+      "saturated": true,
+      "deferred": false
+    },
+    "replay_dropped_key_at_tick_162_expected": "Overflow"
+  },
+  "merge_preserves_source_saturation_latch": {
+    "current_tick": 170,
+    "bucket_tick": 170,
+    "bucket_capacity": 3,
+    "entries": [],
+    "source_saturated": true,
+    "unseen_key": [
+      "00000000-0000-4000-8000-000000000070",
+      12
+    ],
+    "expected_merge_result": {
+      "imported": 0,
+      "duplicates": 0,
+      "overflows": 0,
+      "saturated": true,
+      "deferred": false
+    },
+    "unseen_key_expected": "Overflow"
+  },
+  "future_tick_merge_deferral": {
+    "import_at_tick": 100,
+    "bucket_tick": 103,
+    "bucket_capacity": 3,
+    "key": [
+      "00000000-0000-4000-8000-000000000099",
+      77
+    ],
+    "expected_import_result": {
+      "imported": 1,
+      "duplicates": 0,
+      "overflows": 0,
+      "saturated": false,
+      "deferred": true
+    },
+    "replay_after_on_tick_start_103_expected": "Duplicate"
+  },
+  "entity_handoff_saturation_latch_expiry": {
+    "bucket_capacity": 3,
+    "current_tick": 200,
+    "repeat_crossing_tick": 230,
+    "entity_id": 55,
+    "unrelated_entity_id": 56,
+    "initial_keys": [
+      [
+        "00000000-0000-4000-8000-0000000000aa",
+        55,
+        199
+      ]
+    ],
+    "source_latch_expiry": 260,
+    "repeat_source_latch_expiry": 260,
+    "known_key": [
+      "00000000-0000-4000-8000-0000000000aa",
+      55
+    ],
+    "unknown_key": [
+      "00000000-0000-4000-8000-0000000000bb",
+      55
+    ],
+    "unrelated_key": [
+      "00000000-0000-4000-8000-0000000000bc",
+      56
+    ],
+    "expected_import_report": {
+      "status": "Accepted",
+      "entity_id": 55,
+      "saturation_latch_expires_at_tick": 260,
+      "had_overflow": false,
+      "max_overflow_impact_tick": null,
+      "global_latch": false
+    },
+    "repeat_crossing_report": {
+      "status": "Accepted",
+      "entity_id": 55,
+      "saturation_latch_expires_at_tick": 260,
+      "had_overflow": false,
+      "max_overflow_impact_tick": null,
+      "global_latch": false
+    },
+    "known_key_expected": "Duplicate",
+    "unknown_key_expected": "Overflow",
+    "unrelated_entity_expected": "Inserted"
+  },
+  "single_entity_overflow_isolation_cases": [
+    {
+      "horizon": 60,
+      "bucket_capacity": 1,
+      "current_tick": 100,
+      "entity_id": 55,
+      "impact_tick": 50,
+      "keys": [
+        [
+          "00000000-0000-4000-8000-000000000201",
+          55,
+          50
+        ],
+        [
+          "00000000-0000-4000-8000-000000000202",
+          55,
+          50
+        ]
+      ],
+      "expected": {
+        "status": "Accepted",
+        "entity_id": 55,
+        "saturation_latch_expires_at_tick": 110,
+        "had_overflow": true,
+        "max_overflow_impact_tick": 50,
+        "global_latch": false
+      }
+    },
+    {
+      "horizon": 60,
+      "bucket_capacity": 1,
+      "current_tick": 100,
+      "entity_id": 55,
+      "impact_tick": 100,
+      "keys": [
+        [
+          "00000000-0000-4000-8000-000000000201",
+          55,
+          100
+        ],
+        [
+          "00000000-0000-4000-8000-000000000202",
+          55,
+          100
+        ]
+      ],
+      "expected": {
+        "status": "Accepted",
+        "entity_id": 55,
+        "saturation_latch_expires_at_tick": 160,
+        "had_overflow": true,
+        "max_overflow_impact_tick": 100,
+        "global_latch": false
+      }
+    },
+    {
+      "horizon": 60,
+      "bucket_capacity": 1,
+      "current_tick": 100,
+      "entity_id": 55,
+      "impact_tick": 101,
+      "keys": [
+        [
+          "00000000-0000-4000-8000-000000000201",
+          55,
+          101
+        ],
+        [
+          "00000000-0000-4000-8000-000000000202",
+          55,
+          101
+        ]
+      ],
+      "expected": {
+        "status": "Accepted",
+        "entity_id": 55,
+        "saturation_latch_expires_at_tick": 161,
+        "had_overflow": true,
+        "max_overflow_impact_tick": 101,
+        "global_latch": false
+      }
+    }
+  ],
+  "event_dedupe_ring_replay": {
+    "capacity": 8192,
+    "ttl_ticks": 3600,
+    "steps": [
+      {
+        "current_tick": 100,
+        "issued_tick": 100,
+        "event_id": "99999999-0000-4000-8000-000000000001",
+        "entity_id": 10,
+        "expected": "Inserted"
+      },
+      {
+        "current_tick": 101,
+        "issued_tick": 100,
+        "event_id": "99999999-0000-4000-8000-000000000001",
+        "entity_id": 10,
+        "expected": "Duplicate"
+      },
+      {
+        "current_tick": 105,
+        "issued_tick": 100,
+        "event_id": "99999999-0000-4000-8000-000000000001",
+        "entity_id": 10,
+        "expected": "Duplicate"
+      },
+      {
+        "current_tick": 3699,
+        "issued_tick": 100,
+        "event_id": "99999999-0000-4000-8000-000000000001",
+        "entity_id": 10,
+        "expected": "Duplicate"
+      },
+      {
+        "current_tick": 3700,
+        "issued_tick": 100,
+        "event_id": "99999999-0000-4000-8000-000000000001",
+        "entity_id": 10,
+        "expected": "Expired"
+      }
+    ]
+  },
+  "event_dedupe_ring_capacity_and_ttl": {
+    "capacity": 2,
+    "ttl_ticks": 3600,
+    "steps": [
+      {
+        "current_tick": 100,
+        "issued_tick": 100,
+        "event_id": "99999999-0000-4000-8000-000000000011",
+        "entity_id": 10,
+        "expected": "Inserted"
+      },
+      {
+        "current_tick": 101,
+        "issued_tick": 101,
+        "event_id": "99999999-0000-4000-8000-000000000012",
+        "entity_id": 10,
+        "expected": "Inserted"
+      },
+      {
+        "current_tick": 105,
+        "issued_tick": 105,
+        "event_id": "99999999-0000-4000-8000-000000000013",
+        "entity_id": 10,
+        "expected": "QueueFull"
+      },
+      {
+        "current_tick": 105,
+        "issued_tick": 100,
+        "event_id": "99999999-0000-4000-8000-000000000011",
+        "entity_id": 10,
+        "expected": "Duplicate"
+      },
+      {
+        "current_tick": 3700,
+        "issued_tick": 3700,
+        "event_id": "99999999-0000-4000-8000-000000000013",
+        "entity_id": 10,
+        "expected": "Inserted"
+      }
+    ]
+  },
+  "deterministic_id_derivation": {
+    "derived_spawn_event_id": "b42b883a-4b94-54d5-b2b0-55ee1c6b9331",
+    "derived_impact_id": "9fca334b-f39c-5b57-a946-f1332b90d828",
+    "derived_callback_event_id_entity_10": "293c8dd7-9aee-51ea-89e8-51229305516b",
+    "derived_callback_event_id_entity_11": "92b29ebe-6969-56c8-8a57-5680ad1991ee"
+  },
+  "future_saturated_entity_handoff_isolation": {
+    "bucket_capacity": 3,
+    "import_at_tick": 100,
+    "entity_id": 77,
+    "unrelated_entity_id": 88,
+    "future_impact_tick": 101,
+    "keys": [
+      [
+        "00000000-0000-4000-8000-0000000000cc",
+        77,
+        101
+      ]
+    ],
+    "source_latch_expiry": 161,
+    "expected_import_report": {
+      "status": "Accepted",
+      "entity_id": 77,
+      "saturation_latch_expires_at_tick": 161,
+      "had_overflow": false,
+      "max_overflow_impact_tick": null,
+      "global_latch": false
+    },
+    "retained_key_at_101_expected": "Duplicate",
+    "omitted_key_at_101_expected": "Overflow",
+    "unrelated_entity_at_101_expected": "Inserted",
+    "after_expiry_at_161_expected": "Inserted"
+  },
+  "bounded_deferred_bucket_cap": {
+    "import_at_tick": 100,
+    "bucket_tick": 104,
+    "entries": [
+      [
+        "00000000-0000-4000-8000-000000000100",
+        90
+      ],
+      [
+        "00000000-0000-4000-8000-000000000101",
+        91
+      ],
+      [
+        "00000000-0000-4000-8000-000000000102",
+        92
+      ],
+      [
+        "00000000-0000-4000-8000-000000000103",
+        93
+      ],
+      [
+        "00000000-0000-4000-8000-000000000104",
+        94
+      ]
+    ],
+    "submitted_keys": 5,
+    "bucket_capacity": 3,
+    "expected_merge_result": {
+      "imported": 3,
+      "duplicates": 0,
+      "overflows": 2,
+      "saturated": true,
+      "deferred": true
+    },
+    "expected_stored_deferred_keys": 3
+  },
+  "event_dedupe_ring_handoff_transfer": {
+    "exported_entries": [
+      {
+        "event_id": "99999999-0000-4000-8000-000000000077",
+        "entity_id": 55,
+        "recorded_tick": 100,
+        "issued_tick": 100,
+        "outcome_code": 0
+      }
+    ],
+    "import_at_tick": 120,
+    "expected_import_report": {
+      "imported": 1,
+      "duplicates": 0,
+      "expired": 0,
+      "queue_full": 0
+    },
+    "post_handoff_replay_at_125": "Duplicate",
+    "post_ttl_replay_at_3700": "Expired"
+  },
+  "outcome_code_u16_separation": {
+    "engine_rate_limited_discriminant": 3,
+    "engine_rate_limited_outcome_code": 4,
+    "game_conflict_reason_code": 3,
+    "game_conflict_outcome_code": 259,
+    "lookup_accepted": 0,
+    "lookup_engine_reject": 4,
+    "lookup_game_reject": 259
+  },
+  "cross_tick_action_proposal_dedupe": {
+    "event_id": "12345678-0000-4000-8000-0000000000aa",
+    "entity_id": 55,
+    "recorded_tick": 100,
+    "retry_tick": 101,
+    "recorded_outcome_code": 259,
+    "insert_result": "Inserted",
+    "lookup_at_101": 259,
+    "retry_try_record_at_101": "Duplicate",
+    "lookup_at_159": 259,
+    "lookup_at_160_after_rotation": null
+  },
+  "future_skew_deferred_retry_dedupe": {
+    "event_id": "12345678-0000-4000-8000-0000000000ab",
+    "entity_id": 55,
+    "import_at_tick": 100,
+    "future_impact_tick": 102,
+    "retry_tick": 101,
+    "recorded_outcome_code": 259,
+    "lookup_at_101": 259,
+    "retry_try_record_at_101": "Duplicate"
+  },
+  "cross_tick_merge_overflow_latch": {
+    "bucket_capacity": 2,
+    "merge_tick": 100,
+    "retry_tick": 101,
+    "expiry_tick": 160,
+    "merge_report": {
+      "imported": 1,
+      "duplicates": 0,
+      "overflows": 1,
+      "saturated": true,
+      "deferred": false
+    },
+    "dropped_key_retry_at_101": "Overflow",
+    "known_key_retry_at_101": "Duplicate",
+    "unseen_key_after_expiry_at_160": "Inserted"
+  },
+  "merge_overflow_handoff_projects_latch": {
+    "bucket_capacity": 2,
+    "merge_tick": 100,
+    "handoff_tick": 104,
+    "retry_tick": 105,
+    "expiry_tick": 160,
+    "entity_id": 3,
+    "unrelated_entity_id": 99,
+    "projected_latch_expiry": 160,
+    "receiver_import_report": {
+      "status": "Accepted",
+      "entity_id": 3,
+      "saturation_latch_expires_at_tick": 160,
+      "had_overflow": false,
+      "max_overflow_impact_tick": null,
+      "global_latch": false
+    },
+    "receiver_retry_entity_3_at_105": "Overflow",
+    "receiver_unrelated_entity_99_at_105": "Inserted",
+    "receiver_retry_entity_3_after_expiry_160": "Inserted"
+  },
+  "export_entity_snapshot_65_keys_cap_and_live_sat_isolation": {
+    "default_max_keys": 64,
+    "submitted_keys_for_entity_701": 65,
+    "exported_key_count": 64,
+    "omission_latch_expiry": 160,
+    "live_saturated_bucket_unrelated_entity_99_latch": null
+  },
+  "dlq_poison_event_id_derivation": {
+    "namespace": "d1a00001-5ea1-4000-8000-000000000001",
+    "source_topic": "sma.stack.1.hard_state",
+    "source_partition": 3,
+    "source_offset": 42,
+    "expected_event_id": "a0d9c808-bd55-5059-b781-7101e3570479"
+  },
+  "clock_jump_prunes_deferred_index": {
+    "bucket_capacity": 1,
+    "initial_tick": 100,
+    "resume_tick": 180,
+    "cleared_ring_buckets": 60,
+    "deferred_buckets_after_jump": 0,
+    "active_key_index_after_jump": 0,
+    "active_key_index_after_full_75_fill": 75,
+    "max_allowed_index_entries": 75
+  },
+  "handoff_future_skew_rejection": {
+    "current_tick": 100,
+    "max_future_skew_ticks": 15,
+    "rejected_impact_tick": 116,
+    "expected_report": {
+      "status": "ClockSkewExceeded",
+      "entity_id": 99,
+      "saturation_latch_expires_at_tick": null,
+      "had_overflow": false,
+      "max_overflow_impact_tick": null,
+      "global_latch": false
+    }
+  },
+  "event_dedupe_entry_issued_tick_ttl_proof": {
+    "entry": {
+      "event_id": "99999999-0000-4000-8000-000000000901",
+      "entity_id": 77,
+      "recorded_tick": 100,
+      "issued_tick": 115,
+      "outcome_code": 0
+    },
+    "wire_bytes": 42,
+    "wire_hex": "999999990000400080000000000009014d00000000000000640000000000000073000000000000000000",
+    "import_at_tick": 120,
+    "expected_import_report": {
+      "imported": 1,
+      "duplicates": 0,
+      "expired": 0,
+      "queue_full": 0,
+      "global_ring_latched": false
+    },
+    "replay_at_3700_expected": "Duplicate",
+    "replay_at_3715_expected": "Expired"
+  },
+  "merge_overflow_handoff_preserves_ring_latch": {
+    "merge_report_on_a": {
+      "imported": 0,
+      "duplicates": 0,
+      "expired": 0,
+      "queue_full": 1,
+      "ring_saturation_latch_expires_at_tick": 3700
+    },
+    "exported_entries_601": [
+      {
+        "event_id": "99999999-0000-4000-8000-000000004001",
+        "entity_id": 601,
+        "recorded_tick": 100,
+        "issued_tick": 100,
+        "outcome_code": 0
+      }
+    ],
+    "projected_entity_latch_601": 3700,
+    "arbiter_b_import_601": {
+      "imported": 1,
+      "duplicates": 0,
+      "expired": 0,
+      "queue_full": 0,
+      "global_ring_latched": false,
+      "entity_event_dedupe_latch_expires_at_tick": 3700
+    },
+    "arbiter_b_601_new_cmd": "QueueFull",
+    "arbiter_b_unrelated_999_new_cmd": "Inserted",
+    "arbiter_c_snapshot_import": {
+      "imported": 1,
+      "duplicates": 0,
+      "expired": 0,
+      "queue_full": 0,
+      "entity_event_dedupe_latches": {
+        "601": 3700
+      }
+    }
+  },
+  "event_dedupe_per_entity_latch_isolation": {
+    "entity_501_exported_count": 64,
+    "entity_501_latch_expiry": 3700,
+    "entity_502_latch_expiry_on_a": null,
+    "arbiter_b_import_501": {
+      "imported": 64,
+      "duplicates": 0,
+      "expired": 0,
+      "queue_full": 0,
+      "global_ring_latched": false,
+      "entity_event_dedupe_latch_expires_at_tick": 3700
+    },
+    "arbiter_b_import_502": {
+      "imported": 1,
+      "duplicates": 0,
+      "expired": 0,
+      "queue_full": 0,
+      "global_ring_latched": false
+    },
+    "arbiter_b_501_new_cmd": "QueueFull",
+    "arbiter_b_502_new_cmd": "Inserted",
+    "entity_502_latch_expiry_b_to_c": null,
+    "arbiter_c_import_502": {
+      "imported": 2,
+      "duplicates": 0,
+      "expired": 0,
+      "queue_full": 0,
+      "global_ring_latched": false
+    },
+    "arbiter_c_502_new_cmd": "Inserted"
+  },
+  "zone_hit_id_unified_vectors": {
+    "domain_tag": "SMA-ZONE-HIT-V1",
+    "non_logical_zone_id": 9223372041149743113,
+    "logical_event_id": "12121212-3434-4567-89ab-cdef01234567",
+    "pulse_index": 3,
+    "victim_id": 42,
+    "non_logical_impact_id": "2ef7e685-546f-5807-8d71-dd9ed21d521a",
+    "logical_ord0_arb1_zone7_impact_id": "ed69cac1-8fd7-58fb-8d5f-c83ea3ed9b15",
+    "logical_ord0_arb2_zone99_impact_id": "ed69cac1-8fd7-58fb-8d5f-c83ea3ed9b15",
+    "logical_ord1_arb1_zone7_impact_id": "742422cb-1730-5dd9-bb42-89b63ed308ac"
+  }
+}

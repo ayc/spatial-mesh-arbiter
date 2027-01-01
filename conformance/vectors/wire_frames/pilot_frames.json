@@ -1,0 +1,228 @@
+{
+  "schema_version": 1,
+  "profile": "wire",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "wire_protocol_version": 12,
+  "valid_records": [
+    {
+      "type": "Vec2F",
+      "value": {
+        "x": 53687091200,
+        "y": -13958643712
+      },
+      "hex": "000000800c000000000000c0fcffffff"
+    },
+    {
+      "type": "DilationConfig",
+      "value": {
+        "safe_entity_threshold": 300,
+        "critical_entity_threshold": 1000,
+        "minimum_dilation_factor": 858993459,
+        "curve_exponent": 2,
+        "cross_boundary_blend_width_meters": 17179869184
+      },
+      "hex": "2c010000e80300003333333300000000020000000004000000"
+    },
+    {
+      "type": "CollisionGeometry",
+      "value": {
+        "variant": "Cone",
+        "radius": 64424509440,
+        "angle_degrees": 257698037760,
+        "direction": {
+          "x": 4294967296,
+          "y": 0
+        }
+      },
+      "hex": "01000000000f000000000000003c00000000000000010000000000000000000000"
+    },
+    {
+      "type": "GhostUpdate",
+      "value": {
+        "entity_id": 30064771114,
+        "source_arbiter_id": 11,
+        "source_tick": 1200,
+        "position": {
+          "x": 431644213248,
+          "y": -215822106624
+        },
+        "velocity": {
+          "x": 25769803776,
+          "y": -12884901888
+        },
+        "facing": 0,
+        "radius": 2147483648,
+        "is_active": true,
+        "movement_class": "HighSpeed",
+        "group_tag": 7,
+        "instance_id": 0,
+        "is_keyframe": true,
+        "game_ext_summary": "0100abcd"
+      },
+      "hex": "2a000000070000000b000000b0040000000000000000008064000000000000c0cdffffff000000000600000000000000fdffffff000000000000000000000080000000000101070000000000000001040000000100abcd"
+    }
+  ],
+  "authenticated_rudp_ghost_update": {
+    "hmac_key_hex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    "wire_version": 12,
+    "channel": 0,
+    "auth_epoch": 3,
+    "sender_kind": 0,
+    "sender_id": 11,
+    "dest_kind": 0,
+    "dest_id": 22,
+    "seq": 99,
+    "ack_seq": 95,
+    "ack_bits": 15,
+    "envelope_msg_type": 10,
+    "payload_value": {
+      "entity_id": 30064771114,
+      "source_arbiter_id": 11,
+      "source_tick": 1200,
+      "position": {
+        "x": 431644213248,
+        "y": -215822106624
+      },
+      "velocity": {
+        "x": 25769803776,
+        "y": -12884901888
+      },
+      "facing": 0,
+      "radius": 2147483648,
+      "is_active": true,
+      "movement_class": "HighSpeed",
+      "group_tag": 7,
+      "instance_id": 0,
+      "is_keyframe": true,
+      "game_ext_summary": "0100abcd"
+    },
+    "envelope_hex": "0c000a00570000002a000000070000000b000000b0040000000000000000008064000000000000c0cdffffff000000000600000000000000fdffffff000000000000000000000080000000000101070000000000000001040000000100abcd",
+    "expected_hmac_tag_hex": "dd6ddb7a83523e6bdd5384d8e115eec6adf36dfde3547967461bc37eee6782aa",
+    "full_datagram_hex": "0c000003000000000b000000001600000063000000000000005f000000000000000f000000dd6ddb7a83523e6bdd5384d8e115eec6adf36dfde3547967461bc37eee6782aa0c000a00570000002a000000070000000b000000b0040000000000000000008064000000000000c0cdffffff000000000600000000000000fdffffff000000000000000000000080000000000101070000000000000001040000000100abcd"
+  },
+  "authenticated_rudp_ack_only": {
+    "hmac_key_hex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    "wire_version": 12,
+    "channel": 1,
+    "auth_epoch": 3,
+    "sender_kind": 0,
+    "sender_id": 11,
+    "dest_kind": 0,
+    "dest_id": 22,
+    "seq": 0,
+    "ack_seq": 44,
+    "ack_bits": 21,
+    "envelope_msg_type": 0,
+    "envelope_hex": "0c00000000000000",
+    "expected_hmac_tag_hex": "7f47f083c7f63b21a8443524afc84bbab81a1de1bdb5eaf32cd6027230f81928",
+    "full_datagram_hex": "0c000103000000000b000000001600000000000000000000002c00000000000000150000007f47f083c7f63b21a8443524afc84bbab81a1de1bdb5eaf32cd6027230f819280c00000000000000"
+  },
+  "malformed_records": [
+    {
+      "name": "ghost_invalid_bool_byte",
+      "type": "GhostUpdate",
+      "hex": "2a000000070000000b000000b0040000000000000000008064000000000000c0cdffffff000000000600000000000000fdffffff000000000000000000000080000000000101070000000000000002040000000100abcd",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "ghost_unknown_enum_discriminant",
+      "type": "GhostUpdate",
+      "hex": "2a000000070000000b000000b0040000000000000000008064000000000000c0cdffffff000000000600000000000000fdffffff000000000000000000000080000000000109070000000000000001040000000100abcd",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "vec2f_truncated",
+      "type": "Vec2F",
+      "hex": "000000800c000000000000c0fcffff",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "vec2f_trailing_byte",
+      "type": "Vec2F",
+      "hex": "000000800c000000000000c0fcffffff00",
+      "expected_error": "MalformedFrame"
+    }
+  ],
+  "malformed_rudp_datagrams": [
+    {
+      "name": "rudp_bad_hmac_bit_flip",
+      "hex": "0c000003000000000b000000001600000063000000000000005f000000000000000f000000dc6ddb7a83523e6bdd5384d8e115eec6adf36dfde3547967461bc37eee6782aa0c000a00570000002a000000070000000b000000b0040000000000000000008064000000000000c0cdffffff000000000600000000000000fdffffff000000000000000000000080000000000101070000000000000001040000000100abcd",
+      "expected_error": "BadHmac"
+    },
+    {
+      "name": "rudp_wrong_destination_replay",
+      "hex": "0c000003000000000b000000006300000069000000000000005f0000000000000000000000d20a08e650445a6d3fecf8df2974492d254205fa8f762378e4a14212767375980c000a00570000002a000000070000000b000000b0040000000000000000008064000000000000c0cdffffff000000000600000000000000fdffffff000000000000000000000080000000000101070000000000000001040000000100abcd",
+      "expected_error": "WrongDestination"
+    },
+    {
+      "name": "rudp_wrong_dest_kind_replay",
+      "hex": "0c000003000000000b00000001160000006b000000000000005f0000000000000000000000b15d0e11c3df36100c8c4377939b1734733dd6bfc73a4f3ee2f7e6e74c4d4ce30c000a00570000002a000000070000000b000000b0040000000000000000008064000000000000c0cdffffff000000000600000000000000fdffffff000000000000000000000080000000000101070000000000000001040000000100abcd",
+      "expected_error": "WrongDestination"
+    },
+    {
+      "name": "rudp_edge_control_on_unreliable_channel",
+      "hex": "0c000003000000000b00000000160000006a00000000000000000000000000000000000000ea6c16cb269053df4d44cfffa408eb6b77daf681f13a6e55967677de668404350c0009001d000000010a000000000000008888888899994aaa8bbbcccccccccccc03000000",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "rudp_initiate_logout_on_unreliable_channel",
+      "hex": "0c0000030000000105000000001600000001000000000000000000000000000000000000000fd0de0ba91a83c722dd73088dae8ae56e3b36214ab15126579a31248c7312240c0003002e00000010000000000040008000000000000001090000000000000001000000050000000000000001000000010000000101",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "rudp_opaque_relay_on_unreliable_channel",
+      "hex": "0c0000030000000005000000001600000001000000000000000000000000000000000000003cdcc47ae3d220c1d06a3ee624e64719718aad218e741fb5144218f1099f37d70c0014002d000000050500000016000000100000000000400080000000000000010900000000000000050000000000000000000000",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "rudp_action_ack_on_unreliable_channel",
+      "hex": "0c00000300000000050000000016000000020000000000000000000000000000000000000065a01bb0ffa97c1ff1acf5eace67a28807c1ee96cb1237fa198a5f58eb8ae08c0c00040021000000020900000000000000100000000000400080000000000000010500000000000000",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "rudp_non_ack_only_seq_zero",
+      "hex": "0c000003000000000b00000000160000000000000000000000000000000000000000000000708d276d380d46d431bf87bfd51206e4992f8221b4cd955af6d9740f6fe859ac0c000a00570000002a000000070000000b000000b0040000000000000000008064000000000000c0cdffffff000000000600000000000000fdffffff000000000000000000000080000000000101070000000000000001040000000100abcd",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "rudp_replay_duplicate_seq",
+      "hex": "0c000003000000000b000000001600000063000000000000005f000000000000000f000000dd6ddb7a83523e6bdd5384d8e115eec6adf36dfde3547967461bc37eee6782aa0c000a00570000002a000000070000000b000000b0040000000000000000008064000000000000c0cdffffff000000000600000000000000fdffffff000000000000000000000080000000000101070000000000000001040000000100abcd",
+      "expected_error": "ReplaySeq"
+    },
+    {
+      "name": "rudp_unknown_wire_message_type",
+      "hex": "0c000103000000000b00000000160000000d000000000000002c00000000000000000000005c5ef69ab534d358893b79aff48ed0cfeb50a986683b11cac7152759877dbdea0c000f2700000000",
+      "expected_error": "UnknownMessageType"
+    },
+    {
+      "name": "rudp_expired_auth_epoch",
+      "hex": "0c000001000000000b000000001600000064000000000000005f0000000000000000000000e85b5154309873060db648152c157d8b758305b4c4fcedd5d7c62810a6322a820c000a00570000002a000000070000000b000000b0040000000000000000008064000000000000c0cdffffff000000000600000000000000fdffffff000000000000000000000080000000000101070000000000000001040000000100abcd",
+      "expected_error": "UnknownAuthEpoch"
+    },
+    {
+      "name": "rudp_ack_only_wrong_channel",
+      "hex": "0c000003000000000b000000001600000065000000000000002c0000000000000000000000daee17bd65996907dc42079381bb0fe18f5d5c1d64f54e75a8cb8f3c5bf38af80c00000000000000",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "rudp_ack_only_nonzero_seq",
+      "hex": "0c000103000000000b00000000160000000c000000000000002c0000000000000000000000360e1a2414de449f235e67f3a57cd100226c9868d5c73d2a7f87ea5f1357e6880c00000000000000",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "rudp_ack_only_nonempty_payload",
+      "hex": "0c000103000000000b000000001600000000000000000000002c00000000000000000000008fe3eeabc9e40080b37e8c567599582839c18796e2c1825197bf523d4000d9000c0000000100000001",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "rudp_spawn_entity_forbidden_on_rudp",
+      "hex": "0c0001030000000405000000001600000003000000000000000000000000000000000000003ed3c4e863698261bb7d9e5aabe8f9d4c2dbb6eabbc40fe1c105d657e0488ecc0c0014000100000006",
+      "expected_error": "MalformedFrame"
+    },
+    {
+      "name": "rudp_game_meta_command_forbidden_on_rudp",
+      "hex": "0c000103000000040500000000160000000400000000000000000000000000000000000000b5c8575407caffc2e2c3782c843d34a0a5efe73bf75e956cd6786e4c51cb05170c0014000100000008",
+      "expected_error": "MalformedFrame"
+    }
+  ]
+}
