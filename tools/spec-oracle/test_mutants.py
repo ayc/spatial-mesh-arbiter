@@ -2273,7 +2273,7 @@ def test_spec_check_catches_injected_violations() -> None:
         )
         cb_errs: list[str] = []
         spec_check.validate_plugin_interface_callbacks(cb_errs, root=croot)
-        assert any("has 13 entries" in e for e in cb_errs), cb_errs
+        assert any("has 15 entries" in e for e in cb_errs), cb_errs
         assert any("stale 11-callback reference" in e for e in cb_errs), cb_errs
 
     with tempfile.TemporaryDirectory() as td:

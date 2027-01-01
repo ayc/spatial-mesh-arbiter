@@ -2681,7 +2681,7 @@ def validate_plugin_interface_callbacks(
             for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
                 if stale_cb_re.search(line):
                     errors.append(
-                        f"{rel_md}:{lineno}: stale 11-callback reference found (canonical plugin seam has 14 callbacks)."
+                        f"{rel_md}:{lineno}: stale 11-callback reference found (canonical plugin seam has {len(CANONICAL_PLUGIN_CALLBACKS)} callbacks)."
                     )
 
 

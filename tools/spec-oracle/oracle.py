@@ -71,6 +71,7 @@ EVENT_DEDUPE_CAPACITY = 8192
 EVENT_DEDUPE_TTL_TICKS = 3600
 MAX_RETAINED_DATA_EPOCHS = 4
 MAX_ATTACHED_ZONES_PER_HOST = 8
+MAX_DYNAMIC_OBSTACLES_PER_ARBITER = 64
 FRAME_BUDGET_US = 16666
 SYNC_HEARTBEAT_INTERVAL_TICKS = 6  # 10 Hz canonical cadence (metronome.md §3)
 DLQ_POISON_NS = "d1a00001-5ea1-4000-8000-000000000001"
@@ -1769,10 +1770,10 @@ def _validate_rudp_inner_channel(msg_type: int, channel: int, payload: bytes) ->
         else:
             raise WireDecodeError("MalformedFrame", f"unknown DownstreamPayload discriminant {var_tag}")
     elif msg_type == 10:  # GHOST_UPDATE
-        # Offset of GhostUpdate.is_keyframe: 8+4+8+16+16+8+8+1+1+4 = 74
-        if len(payload) < 75 or payload[74] not in (0, 1):
+        # Offset of GhostUpdate.is_keyframe: 8+4+8+16+16+8+8+1+1+4+4 = 78
+        if len(payload) < 79 or payload[78] not in (0, 1):
             raise WireDecodeError("MalformedFrame", "GhostUpdate missing or invalid is_keyframe byte")
-        is_keyframe = payload[74] == 1
+        is_keyframe = payload[78] == 1
         if not is_keyframe and channel != 0:
             raise WireDecodeError("MalformedFrame", "routine GhostUpdate delta requires channel 0")
     elif msg_type == 20:  # MESH_INTERNAL_EVENT
@@ -1780,13 +1781,13 @@ def _validate_rudp_inner_channel(msg_type: int, channel: int, payload: bytes) ->
             raise WireDecodeError("MalformedFrame", "MeshInternalEvent empty")
         var_tag = payload[0]
         if var_tag == 0:  # GhostUpdate
-            if len(payload) < 76 or payload[75] not in (0, 1):
+            if len(payload) < 80 or payload[79] not in (0, 1):
                 raise WireDecodeError("MalformedFrame", "MeshInternalEvent::GhostUpdate missing or invalid is_keyframe")
-            if payload[75] == 0 and channel != 0:
+            if payload[79] == 0 and channel != 0:
                 raise WireDecodeError("MalformedFrame", "routine MeshInternalEvent::GhostUpdate delta requires channel 0")
         elif var_tag in (6, 8):  # SpawnEntity (6), GameMetaCommand (8) are mTLS-TCP-only (ADR-0002 / ADR-0006)
             raise WireDecodeError("MalformedFrame", f"MeshInternalEvent variant {var_tag} is mTLS-TCP-only and forbidden on RUDP")
-        elif var_tag in (1, 2, 3, 4, 5, 7):
+        elif var_tag in (1, 2, 3, 4, 5, 7, 9):
             if channel != 1:
                 raise WireDecodeError("MalformedFrame", f"MeshInternalEvent variant {var_tag} requires channel 1")
         else:
@@ -5853,11 +5854,12 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "is_active": True,
         "movement_class": "HighSpeed",
         "group_tag": 7,
+        "instance_id": 0,
         "is_keyframe": True,
         "game_ext_summary": "0100abcd",
     }
     ghost_payload = codec.encode_type("GhostUpdate", ghost_val)
-    assert len(ghost_payload) == 83
+    assert len(ghost_payload) == 87
     assert codec.decode_strict("GhostUpdate", ghost_payload) == ghost_val
     ghost_envelope = wrap_envelope(wire_version=WIRE_VERSION, msg_type=ghost_msg_type, payload=ghost_payload)
     test_key = bytes.fromhex("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
@@ -6028,7 +6030,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         {
             "name": "ghost_invalid_bool_byte",
             "type": "GhostUpdate",
-            "hex": (ghost_payload[:74] + b"\x02" + ghost_payload[75:]).hex(),
+            "hex": (ghost_payload[:78] + b"\x02" + ghost_payload[79:]).hex(),
             "expected_error": "MalformedFrame",
         },
         {
@@ -6501,6 +6503,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "handoff_seq": 2,
         "logout_fuse_ticks": None,
         "pinned_data_epoch": 2,
+        "instance_id": 0,
     }
     sample_core_2 = dict(
         sample_core,
@@ -6541,6 +6544,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "handoff_seq": 1,
         "impact_sequence": 0,
         "data_epoch": 2,
+        "instance_id": 0,
         "game_payload": "0200cafe",
     }
     sample_zone_actor = {
@@ -6559,6 +6563,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "local_clipped_only": False,
         "logical_event_id": None,
         "logical_zone_ordinal": 0,
+        "instance_id": 0,
         "game_payload": "0200beef",
     }
     sample_proj_snap_prepare = {
@@ -6667,6 +6672,32 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "flags": 1,
         },
     }
+    sample_spawn_entity = {
+        "entity_id": 30,
+        "archetype_id": 7,
+        "pos": {"x": fx_from_i32(5), "y": fx_from_i32(6)},
+        "vel": {"x": 0, "y": 0},
+        "radius": fx_parse_decimal("0.5"),
+        "npc_tier": None,
+        "move_speed": fx_from_i32(6),
+        "weight": ONE,
+        "group_tag": 0,
+        "instance_id": 0,
+        "ext_payload": "0200cafe",
+    }
+    sample_spawn_obstacle = {
+        "obstacle_id": 0,
+        "bounds": {"min": {"x": fx_from_i32(10), "y": fx_from_i32(10)}, "max": {"x": fx_from_i32(12), "y": fx_from_i32(14)}},
+        "instance_id": 0,
+        "ttl_ticks": 300,
+    }
+    sample_dynamic_obstacle = {
+        "obstacle_id": (1 << 63) | (1 << 32) | 11,
+        "bounds": {"min": {"x": fx_from_i32(10), "y": fx_from_i32(10)}, "max": {"x": fx_from_i32(12), "y": fx_from_i32(14)}},
+        "instance_id": 0,
+        "ttl_ticks": 300,
+        "data_epoch": 2,
+    }
     outcome_val = {
         "rejection": None,
         "entity_mutations": [
@@ -6679,16 +6710,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "hard_events": [],
         "downstream_notifications": [],
         "global_event_requests": [],
-        "spawn_entities": [
-            {
-                "entity_id": 30,
-                "archetype_id": 7,
-                "pos": {"x": fx_from_i32(5), "y": fx_from_i32(6)},
-                "vel": {"x": 0, "y": 0},
-                "radius": fx_parse_decimal("0.5"),
-                "ext_payload": "0200cafe",
-            }
-        ],
+        "spawn_entities": [sample_spawn_entity],
         "despawn_entities": [31],
         "meta_requests": [
             {
@@ -6697,6 +6719,9 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
                 "payload": "0200beef",
             }
         ],
+        "despawn_projectiles": [(1 << 63) | (1 << 32) | 5],
+        "spawn_obstacles": [sample_spawn_obstacle],
+        "remove_obstacles": [sample_dynamic_obstacle["obstacle_id"]],
     }
     outcome_rejected_val = {
         "rejection": {"reason_code": 0x010B, "detail": "pulse_on_cooldown"},
@@ -6710,6 +6735,9 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "spawn_entities": [],
         "despawn_entities": [],
         "meta_requests": [],
+        "despawn_projectiles": [],
+        "spawn_obstacles": [],
+        "remove_obstacles": [],
     }
     # Cover ALL 8 DownstreamPayload variants!
     all_downstream_payloads = [
@@ -6790,6 +6818,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
                     "velocity": {"x": 600, "y": 0},
                     "facing_quantized": 0,
                     "is_active": True,
+                    "instance_id": 0,
                     "game_ext_delta": "010002",
                 }
             ],
@@ -6823,6 +6852,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "collision": {"variant": "Circle", "radius": fx_from_i32(80)},
         "lead_time_ticks": 15,
         "data_epoch": 2,
+        "instance_id": 0,
         "payload": "0100cafe",
     }
     sample_arbiter_hb = {
@@ -6845,7 +6875,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         {"variant": "UpdateNeighbors", "topology_epoch": 5, "cutover_tick": 610, "neighbors": [sample_neighbor]},
         {"variant": "BeginSplit", "split_id": "10000000-0000-4000-8000-000000000001", "topology_epoch": 5, "child_arbiter_id": 2, "child_tcp_endpoint": "10.0.0.2:7001", "parent_bounds": sample_left_bounds, "child_bounds": sample_right_bounds},
         {"variant": "BeginMerge", "merge_id": "10000000-0000-4000-8000-000000000002", "topology_epoch": 6, "absorbing_arbiter_id": 1, "absorbing_tcp_endpoint": "10.0.0.1:7001", "merged_bounds": sample_bounds},
-        {"variant": "ExecuteGlobalEvent", "event": {"event_id": "10000000-0000-4000-8000-000000000003", "caster_id": 10, "execute_at_tick": 620, "center": {"x": 0, "y": 0}, "collision": {"variant": "Circle", "radius": fx_from_i32(80)}, "data_epoch": 2, "payload": "0100cafe"}},
+        {"variant": "ExecuteGlobalEvent", "event": {"event_id": "10000000-0000-4000-8000-000000000003", "caster_id": 10, "execute_at_tick": 620, "center": {"x": 0, "y": 0}, "collision": {"variant": "Circle", "radius": fx_from_i32(80)}, "data_epoch": 2, "instance_id": 0, "payload": "0100cafe"}},
         {"variant": "PrepareDataEpoch", "manifest": {"new_epoch": 3, "asset_uri": "https://cdn.example.invalid/epochs/v3.bin", "sha256": "aa" * 32}},
         {"variant": "UpdateLiveConfig", "config": sample_live_config},
         {"variant": "RotateAuthKey", "auth_epoch": 4, "key": "bb" * 32},
@@ -6914,6 +6944,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "ring_saturation_latch_expires_at_tick": None,
         "entity_event_dedupe_latches": [sample_sat_latch],
         "completed_handoffs": [sample_completed_handoff_entry],
+        "dynamic_obstacles": [sample_dynamic_obstacle],
     }
     split_wal_val = {
         "split_id": "10000000-0000-4000-8000-000000000001",
@@ -6936,6 +6967,8 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "ring_saturation_latch_expires_at_tick": None,
         "entity_event_dedupe_latches": [sample_sat_latch],
         "completed_handoffs": [sample_completed_handoff_entry],
+        "obstacle_updates": [sample_dynamic_obstacle],
+        "removed_obstacles": [],
     }
     merge_snapshot_val = {
         "merge_id": "10000000-0000-4000-8000-000000000002",
@@ -6955,6 +6988,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "ring_saturation_latch_expires_at_tick": None,
         "entity_event_dedupe_latches": [],
         "completed_handoffs": [sample_completed_handoff_entry],
+        "dynamic_obstacles": [sample_dynamic_obstacle],
     }
     merge_wal_val = {
         "merge_id": "10000000-0000-4000-8000-000000000002",
@@ -6977,6 +7011,8 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "ring_saturation_latch_expires_at_tick": None,
         "entity_event_dedupe_latches": [],
         "completed_handoffs": [],
+        "obstacle_updates": [],
+        "removed_obstacles": [sample_dynamic_obstacle["obstacle_id"]],
     }
     opaque_relay_val = {
         "source_arbiter_id": 1,
@@ -7059,7 +7095,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         merge_chunk_val,
         merge_wal_chunk_val,
     ]
-    # Cover ALL 9 MeshInternalEvent variants!
+    # Cover ALL 10 MeshInternalEvent variants!
     all_mesh_internal_events = [
         {"variant": "GhostUpdate", "update": ghost_val},
         {"variant": "ProjectileHandoff", "msg": all_proj_handoff_msgs[2]},
@@ -7070,6 +7106,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         {"variant": "SpawnEntity", "event_id": "77777777-8888-4999-8aaa-bbbbbbbbbb01", "issued_tick": 600, "snapshot": sample_soft_snapshot, "spawn_metadata": "0400beef"},
         {"variant": "RequestGhostKeyframe", "entity_id": 10, "requester_arbiter_id": 2},
         {"variant": "GameMetaCommand", "event_id": "77777777-8888-4999-8aaa-bbbbbbbbbb02", "issued_tick": 600, "entity_id": 10, "data_epoch": 2, "command_type": 0, "payload": "0200beef"},
+        {"variant": "DynamicObstacleDelta", "source_arbiter_id": 1, "source_tick": 608, "upserts": [sample_dynamic_obstacle], "removals": []},
     ]
     session_map_val = {
         "session_id": "88888888-9999-4aaa-8bbb-cccccccccccc",
@@ -7160,6 +7197,9 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         encode_roundtrip("NpcDecision", {"entity_id": 20, "desired_velocity": {"x": fx_from_i32(4), "y": 0}, "facing": 0, "updated_game_ext": "010001000000", "action_intent_id": 256, "action_payload": "0100"}),
         encode_roundtrip("AiDirective", ai_directive_val),
         encode_roundtrip("DeadLetterRecord", dlq_val),
+        encode_roundtrip("SpawnEntityDirective", sample_spawn_entity),
+        encode_roundtrip("DynamicObstacle", sample_dynamic_obstacle),
+        encode_roundtrip("SpawnObstacleDirective", sample_spawn_obstacle),
     ]
 
     # Executable WorldSnapshot 65,536-byte WS frame batching proof (edge-node/proxy-actor.md + client_wire.yaml)
@@ -7172,6 +7212,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "velocity": {"x": 600, "y": 0},
             "facing_quantized": 0,
             "is_active": True,
+            "instance_id": 0,
             "game_ext_delta": max_delta_hex,
         }
         for i in range(16)
@@ -7212,6 +7253,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "velocity": {"x": 0, "y": 0},
             "facing_quantized": 0,
             "is_active": True,
+            "instance_id": 0,
             "game_ext_delta": "0200",
         }
         for i in range(513)
@@ -7232,7 +7274,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         + codec.encode_type("EntityRecord", {"core": sample_core_2, "game_ext": "0100ccdd"})
         + codec.encode_type("EntityId", 10)
         + codec.encode_type("EntityRecord", {"core": sample_core, "game_ext": "0100aabb"})
-        + struct.pack("<IIIIIIIII", 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        + struct.pack("<IIIIIIIIIIII", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     )
     duplicate_key_outcome_bytes = (
         b"\x00"  # rejection = None
@@ -7241,7 +7283,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         + codec.encode_type("EntityRecord", {"core": sample_core, "game_ext": "0100aabb"})
         + codec.encode_type("EntityId", 10)
         + codec.encode_type("EntityRecord", {"core": sample_core, "game_ext": "0100ccdd"})
-        + struct.pack("<IIIIIIIII", 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        + struct.pack("<IIIIIIIIIIII", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     )
     invalid_utf8_failed = (
         struct.pack("<B", 3)
