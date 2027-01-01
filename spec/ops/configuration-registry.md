@@ -8,7 +8,7 @@ All deterministic engine tuning knobs and memory guardrails are centralized in s
 
 ## 1. Live Configuration (`LiveConfig` & `DilationConfig`)
 
-`LiveConfig` (including nested `DilationConfig`) is hot-patchable at runtime across running Arbiters via the **Data Epoch** pipeline ([`data-epoch.md`](../engine/mesh-controller/data-epoch.md), [`data-epoch-rollout.md`](../protocols/data-epoch-rollout.md)) and swapped atomically at the Step 1 tick boundary.
+`LiveConfig` (including nested `DilationConfig`) is hot-patchable at runtime across running Arbiters via the **Data Epoch** pipeline ([`data-epoch.md`](../engine/mesh-controller/data-epoch.md), [`data-epoch-rollout.md`](../protocols/data-epoch-rollout.md)) and swapped atomically at the Step 0 tick boundary.
 
 ### 1.1 Interest Management, Ghosts & Separation (`LiveConfig`)
 

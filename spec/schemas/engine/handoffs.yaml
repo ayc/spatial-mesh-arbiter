@@ -46,10 +46,23 @@ types:
       - { name: target_arbiter_id, type: u32 }
       - { name: handoff_tick, type: u64 }
 
+  HandoffRejectReason:
+    kind: enum
+    tag_type: u8
+    doc: "Canonical rejection/abort reason for entity and projectile handoff messages. Receiver rejections use Ack { accepted: false, reject_reason }; Abort is sender-to-receiver."
+    variants:
+      - { id: 0, name: None }
+      - { id: 1, name: ClockSkewExceeded }
+      - { id: 2, name: EpochRetentionFull }
+      - { id: 3, name: ShadowExpired }
+      - { id: 4, name: UnknownHandoff }
+      - { id: 5, name: TopologyMismatch }
+      - { id: 6, name: AbortedByProbe }
+
   ProjectileHandoffMessage:
     kind: enum
     tag_type: u8
-    doc: "Three-phase boundary handoff protocol messages for ProjectileActor ownership with fencing and final-state commit."
+    doc: "Four-step boundary handoff protocol messages for ProjectileActor ownership with fencing, final-state commit, and CommitAck."
     variants:
       - id: 0
         name: Prepare
@@ -68,6 +81,7 @@ types:
           - { name: handoff_seq, type: u64 }
           - { name: commit_tick, type: u64 }
           - { name: accepted, type: bool }
+          - { name: reject_reason, type: HandoffRejectReason }
       - id: 2
         name: Commit
         fields:
@@ -80,10 +94,10 @@ types:
         fields:
           - { name: handoff_id, type: uuid }
           - { name: handoff_seq, type: u64 }
-          - { name: reason, type: u8 }
+          - { name: reason, type: HandoffRejectReason }
       - id: 4
         name: CommitAck
-        doc: "Receiver confirmation after evaluating Commit; accepted=false signals expired shadow or unknown handoff, prompting clean sender rollback without crash declaration."
+        doc: "Receiver confirmation after evaluating Commit; accepted=false signals expired shadow, abort tombstone, or unknown handoff, prompting clean sender rollback without crash declaration."
         fields:
           - { name: handoff_id, type: uuid }
           - { name: handoff_seq, type: u64 }
@@ -116,7 +130,8 @@ types:
       - { name: handoff_tick, type: u64 }
       - { name: data_epoch, type: u32 }
       - { name: recent_ledger_keys, type: "vec<EntityLedgerKey>", max_len: 64 }
-      - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 64, doc: "Entity-scoped EventDedupeRing entries surviving handoff." }
+      - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 64, doc: "Up to 64 newest entity-scoped EventDedupeRing entries surviving handoff." }
+      - { name: event_dedupe_latch_expires_at_tick, type: "option<u64>", doc: "Fail-closed EventDedupeRing latch expiry max_omitted_expiry_tick if the entity carried > 64 active entries or originated from a saturated ring; None otherwise." }
       - { name: saturation_latch_expires_at_tick, type: "option<u64>", doc: "Exact expiry tick max(existing_latch, max_omitted_impact_tick + MAX_EVENT_AGE_TICKS) if the entity exceeded 64 recent keys or originated from a saturated bucket; None otherwise." }
 
   EntityHandoffMessage:
@@ -141,6 +156,7 @@ types:
           - { name: handoff_seq, type: u64 }
           - { name: commit_tick, type: u64 }
           - { name: accepted, type: bool }
+          - { name: reject_reason, type: HandoffRejectReason }
       - id: 2
         name: Commit
         fields:
@@ -153,10 +169,10 @@ types:
         fields:
           - { name: handoff_id, type: uuid }
           - { name: handoff_seq, type: u64 }
-          - { name: reason, type: u8 }
+          - { name: reason, type: HandoffRejectReason }
       - id: 4
         name: CommitAck
-        doc: "Receiver confirmation after evaluating Commit; accepted=false signals expired shadow or unknown handoff, prompting clean sender rollback without crash declaration."
+        doc: "Receiver confirmation after evaluating Commit; accepted=false signals expired shadow, abort tombstone, or unknown handoff, prompting clean sender rollback without crash declaration."
         fields:
           - { name: handoff_id, type: uuid }
           - { name: handoff_seq, type: u64 }
@@ -189,8 +205,8 @@ types:
       - { name: pending_global_events, type: "vec<GlobalEventEnvelope>", max_len: 64 }
       - { name: ledger_buckets, type: "vec<LedgerBucketSnapshot>", max_len: 80, doc: "Covers up to 60 active ring buckets plus up to 15 deferred future buckets (<= 75 total)." }
       - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 4096 }
-      - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 1024 }
-      - { name: completed_handoffs, type: "vec<CompletedHandoffEntry>", max_len: 512 }
+      - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 8192 }
+      - { name: completed_handoffs, type: "vec<CompletedHandoffEntry>", max_len: 4096 }
 
   SplitWalDelta:
     kind: record
@@ -213,6 +229,7 @@ types:
       - { name: saturated_ledger_ticks, type: "vec<u64>", max_len: 64 }
       - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 1024 }
       - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 256 }
+      - { name: completed_handoffs, type: "vec<CompletedHandoffEntry>", max_len: 256 }
 
   SplitHandoffMessage:
     kind: enum
@@ -269,8 +286,8 @@ types:
       - { name: pending_global_events, type: "vec<GlobalEventEnvelope>", max_len: 64 }
       - { name: ledger_buckets, type: "vec<LedgerBucketSnapshot>", max_len: 80, doc: "Covers up to 60 active ring buckets plus up to 15 deferred future buckets (<= 75 total)." }
       - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 4096 }
-      - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 1024 }
-      - { name: completed_handoffs, type: "vec<CompletedHandoffEntry>", max_len: 512 }
+      - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 8192 }
+      - { name: completed_handoffs, type: "vec<CompletedHandoffEntry>", max_len: 4096 }
 
   MergeWalDelta:
     kind: record
@@ -293,6 +310,7 @@ types:
       - { name: saturated_ledger_ticks, type: "vec<u64>", max_len: 64 }
       - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 1024 }
       - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 256 }
+      - { name: completed_handoffs, type: "vec<CompletedHandoffEntry>", max_len: 256 }
 
   MergeHandoffMessage:
     kind: enum

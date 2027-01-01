@@ -96,7 +96,11 @@ Edge validates every incoming `ClientEnvelope` in strict order:
 | `PayloadTooLarge` | `9` | Frame exceeds `MAX_CLIENT_WS_FRAME_BYTES`. |
 | `TopologyMismatch` | `10` | Proposal targeted an expired split/merge `topology_epoch` after forwarding drain expiry. |
 | `GameRuleRejected` | `11` | Game plugin rejected valid wire intent on gameplay rules (`ActionOutcome.rejection`). |
-| `TopologyChanged` | `12` | Pending split, merge, or handoff shadow aborted or node `SelfFenced`; retry against restored owner. |
+| `TopologyChanged` | `12` | Pending split, merge, or handoff shadow aborted or node `LeaseFenced`; retryable redirect against restored owner (`NET-01`). |
+| `ClockSkewExceeded` | `13` | Handoff or merge ledger entry exceeded `MAX_FUTURE_SKEW_TICKS` (`15`). |
+| `EpochRetentionFull` | `14` | All `MAX_RETAINED_DATA_EPOCHS` (`4`) slots remain actively pinned. |
+| `Expired` | `15` | Command or relay exceeded its bounded TTL replay horizon. |
+| `GameRejected` | `16` | Game plugin rejected intent; inspect optional `game_reason_code` (`0x0100..=0xFFFF`). |
 
 ---
 

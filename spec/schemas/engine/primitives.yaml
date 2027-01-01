@@ -70,14 +70,27 @@ types:
       - { id: 0, name: Unreliable }
       - { id: 1, name: ReliableUnordered }
 
+  NodeKind:
+    kind: enum
+    tag_type: u8
+    doc: "Authenticated node role discriminator preventing cross-role RUDP sender_id/dest_id collisions (ADR-0006)."
+    variants:
+      - { id: 0, name: Arbiter }
+      - { id: 1, name: Edge }
+      - { id: 2, name: Controller }
+      - { id: 3, name: AiNode }
+      - { id: 4, name: Meta }
+
   MeshAuthHeader:
     kind: record
-    doc: "Canonical 67-byte intra-mesh RUDP authentication header per ADR-0006."
+    doc: "Canonical 69-byte intra-mesh RUDP authentication header per ADR-0006."
     fields:
       - { name: wire_version, type: u16 }
       - { name: channel, type: RudpChannel }
       - { name: auth_epoch, type: u32 }
+      - { name: sender_kind, type: NodeKind, doc: "Authenticated sender node role isolating replay namespaces across NodeKinds." }
       - { name: sender_id, type: u32 }
+      - { name: dest_kind, type: NodeKind, doc: "Destination node role verified against local_node_kind to prevent cross-role replay." }
       - { name: dest_id, type: u32, doc: "Destination node ID verified against local_node_id to prevent cross-node replay." }
       - { name: seq, type: u64 }
       - { name: ack_seq, type: u64 }
@@ -170,6 +183,13 @@ types:
       - { name: RUDP_RELIABLE_WINDOW, value: 32, doc: "Strict sequence-span sliding window matching 32-bit ack_bits." }
       - { name: COMMIT_ACK_RETRY_TICKS, value: 180, doc: "3s RUDP Commit retry window before HandoffStatusQuery." }
       - { name: RUDP_SENDER_QUEUE_MAX, value: 1024, doc: "Bounded reliable sender backlog before QueueFull backpressure." }
+
+  RudpTimeoutLimits:
+    kind: const_group
+    type: u64
+    doc: "Canonical intra-mesh RUDP retransmission timeout matching COMMIT_ACK_RETRY_TICKS (ADR-0006)."
+    values:
+      - { name: RUDP_RETRANSMIT_TIMEOUT_TICKS, value: 180, doc: "3s RUDP reliable retransmission link liveness timeout (enforced on pre-Commit remaining-lease check)." }
 
   ProtocolLimits:
     kind: const_group

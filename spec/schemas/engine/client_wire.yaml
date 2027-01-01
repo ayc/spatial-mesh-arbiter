@@ -150,9 +150,13 @@ types:
       - { id: 7, name: EntityNotFound }
       - { id: 8, name: Unauthenticated }
       - { id: 9, name: PayloadTooLarge }
-      - { id: 10, name: TopologyMismatch }
-      - { id: 11, name: GameRuleRejected }
-      - { id: 12, name: TopologyChanged }
+      - { name: TopologyMismatch, id: 10 }
+      - { name: GameRuleRejected, id: 11 }
+      - { name: TopologyChanged, id: 12 }
+      - { name: ClockSkewExceeded, id: 13 }
+      - { name: EpochRetentionFull, id: 14 }
+      - { name: Expired, id: 15 }
+      - { name: GameRejected, id: 16 }
 
   EdgeAck:
     kind: record
@@ -169,6 +173,7 @@ types:
       - { name: event_id, type: uuid }
       - { name: client_seq, type: u32 }
       - { name: reason, type: RejectReason }
+      - { name: game_reason_code, type: "option<u16>", doc: "Optional game-plugin ActionRejection.reason_code in 0x0100..=0xFFFF when reason is GameRejected / GameRuleRejected." }
       - { name: detail, type: string, max_len: 128 }
 
   EntityDeltaSnapshot:

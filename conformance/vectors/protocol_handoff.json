@@ -219,5 +219,47 @@
         "session_reconnect_required": false
       }
     }
+  ],
+  "probe_commit_race_cases": [
+    {
+      "name": "probe_before_same_tick_delayed_commit_fences_shadow",
+      "input": {
+        "handoff_id": "55555555-6666-4777-8888-999999999901",
+        "handoff_seq": 3,
+        "commit_tick": 100,
+        "probe_arrival_tick": 281,
+        "delayed_commit_arrival_tick": 281,
+        "atomic_abort_tombstone": true
+      },
+      "expected": {
+        "prepare_expiry_tick": 520,
+        "probe_reply_committed": false,
+        "tombstone_written": true,
+        "delayed_commit_ack_accepted": false,
+        "sender_owns": true,
+        "receiver_owns": false,
+        "dual_ownership": false
+      }
+    },
+    {
+      "name": "probe_before_later_delayed_commit_within_shadow_ttl",
+      "input": {
+        "handoff_id": "55555555-6666-4777-8888-999999999902",
+        "handoff_seq": 4,
+        "commit_tick": 100,
+        "probe_arrival_tick": 281,
+        "delayed_commit_arrival_tick": 400,
+        "atomic_abort_tombstone": true
+      },
+      "expected": {
+        "prepare_expiry_tick": 520,
+        "probe_reply_committed": false,
+        "tombstone_written": true,
+        "delayed_commit_ack_accepted": false,
+        "sender_owns": true,
+        "receiver_owns": false,
+        "dual_ownership": false
+      }
+    }
   ]
 }

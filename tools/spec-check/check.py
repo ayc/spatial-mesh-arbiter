@@ -747,7 +747,17 @@ PROSE_CONST_PAREN_RE = re.compile(r"`([A-Z][A-Z0-9_]{2,})`\s*\(\s*`(\d+)`\s*\)")
 def validate_split_fence_and_snapshot_caps(
     index: SchemaIndex, errors: list[str], root: pathlib.Path = REPO_ROOT
 ) -> None:
-    """Enforce SplitSnapshot/MergeSnapshot ledger_buckets max_len >= 80 and exact cutover_tick - 1 fence in split.md & merge.md."""
+    """Enforce SplitSnapshot/MergeSnapshot ledger_buckets (>= 80), event_dedupe_entries (>= EVENT_DEDUPE_CAPACITY), completed_handoffs (>= COMPLETED_HANDOFF_CACHE_MAX_ENTRIES), and exact cutover_tick - 1 fence."""
+    def _const_val(group: str, name: str, fallback: int) -> int:
+        tdef = index.types.get(group)
+        if isinstance(tdef, dict) and tdef.get("kind") == "const_group":
+            for entry in tdef.get("values") or []:
+                if entry.get("name") == name and _is_strict_int(entry.get("value")):
+                    return entry["value"]
+        return fallback
+
+    dedupe_cap = _const_val("ProtocolLimits", "EVENT_DEDUPE_CAPACITY", 8192)
+    handoff_cache_cap = _const_val("HandoffCacheLimits", "COMPLETED_HANDOFF_CACHE_MAX_ENTRIES", 4096)
     for snap_type in ("SplitSnapshot", "MergeSnapshot"):
         if snap_type in index.record_fields:
             fdef = index.record_fields[snap_type].get("ledger_buckets")
@@ -756,6 +766,18 @@ def validate_split_fence_and_snapshot_caps(
                 errors.append(
                     f"handoffs.yaml: {snap_type}.ledger_buckets.max_len ({cap!r}) MUST be >= 80 "
                     f"(60 live + 15 deferred future-skew buckets)."
+                )
+            ed_def = index.record_fields[snap_type].get("event_dedupe_entries")
+            ed_cap = ed_def.get("max_len") if ed_def else None
+            if not _is_strict_int(ed_cap) or ed_cap < dedupe_cap:
+                errors.append(
+                    f"handoffs.yaml: {snap_type}.event_dedupe_entries.max_len ({ed_cap!r}) MUST be >= EVENT_DEDUPE_CAPACITY ({dedupe_cap})."
+                )
+            ch_def = index.record_fields[snap_type].get("completed_handoffs")
+            ch_cap = ch_def.get("max_len") if ch_def else None
+            if not _is_strict_int(ch_cap) or ch_cap < handoff_cache_cap:
+                errors.append(
+                    f"handoffs.yaml: {snap_type}.completed_handoffs.max_len ({ch_cap!r}) MUST be >= COMPLETED_HANDOFF_CACHE_MAX_ENTRIES ({handoff_cache_cap})."
                 )
     for proto_name in ("split.md", "merge.md"):
         pmd = root / "spec" / "protocols" / proto_name
@@ -844,6 +866,9 @@ def validate_critical_constants_cross_check(
             "COMMIT_ACK_RETRY_TICKS": 180,
             "RUDP_SENDER_QUEUE_MAX": 1024,
         },
+        "RudpTimeoutLimits": {
+            "RUDP_RETRANSMIT_TIMEOUT_TICKS": 180,
+        },
         "ProtocolLimits": {
             "MAX_RETAINED_DATA_EPOCHS": 4,
             "MAX_ATTACHED_ZONES_PER_HOST": 8,
@@ -865,6 +890,8 @@ def validate_critical_constants_cross_check(
     ld = all_proto_vals.get("ARBITER_LEASE_DURATION_MS")
     rl = all_proto_vals.get("CONTROLLER_REASSIGN_LEASE_MS")
     ng = all_proto_vals.get("CONTROLLER_NEW_LEADER_GRACE_MS")
+    pttl = all_proto_vals.get("PREPARE_SHADOW_TTL_TICKS")
+    cretry = all_proto_vals.get("COMMIT_ACK_RETRY_TICKS")
     if _is_strict_int(ld) and _is_strict_int(rl) and not (ld < rl):
         errors.append(
             f"Lease fence violation: ARBITER_LEASE_DURATION_MS ({ld}) MUST be strictly < CONTROLLER_REASSIGN_LEASE_MS ({rl})."
@@ -873,6 +900,23 @@ def validate_critical_constants_cross_check(
         errors.append(
             f"Lease grace violation: CONTROLLER_NEW_LEADER_GRACE_MS ({ng}) MUST be >= CONTROLLER_REASSIGN_LEASE_MS ({rl})."
         )
+    if _is_strict_int(pttl) and _is_strict_int(cretry) and not (pttl >= cretry + 180):
+        errors.append(
+            f"Shadow TTL violation: PREPARE_SHADOW_TTL_TICKS ({pttl}) MUST be >= COMMIT_ACK_RETRY_TICKS + 180 ({cretry + 180})."
+        )
+
+    # Enforce MeshAuthHeader contains sender_kind, dest_kind, sender_id, dest_id and is exactly 69 bytes.
+    if "MeshAuthHeader" in index.types:
+        mh_fields = set(index.record_fields.get("MeshAuthHeader", {}).keys())
+        for req_f in ("sender_kind", "dest_kind", "sender_id", "dest_id"):
+            if req_f not in mh_fields:
+                errors.append(f"primitives.yaml: MeshAuthHeader missing required field '{req_f}'.")
+        try:
+            mh_bytes = compute_max_wire_bytes("MeshAuthHeader", index)
+            if mh_bytes != 69:
+                errors.append(f"primitives.yaml: MeshAuthHeader wire size {mh_bytes}B != canonical 69B.")
+        except ValueError as exc:
+            errors.append(f"primitives.yaml: MeshAuthHeader wire size check failed: {exc}")
 
     # Cross-check oracle.py constant assignments
     oracle_py = root / "tools" / "spec-oracle" / "oracle.py"
@@ -893,6 +937,7 @@ def validate_critical_constants_cross_check(
             "MAX_FUTURE_SKEW_TICKS",
             "RUDP_RELIABLE_WINDOW",
             "RUDP_SENDER_QUEUE_MAX",
+            "RUDP_RETRANSMIT_TIMEOUT_TICKS",
             "MAX_RETAINED_DATA_EPOCHS",
             "MAX_ATTACHED_ZONES_PER_HOST",
         ):
@@ -1298,8 +1343,8 @@ def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
             )
 
     def check_udp_mtu(type_name: str, variant_name: str | None = None) -> None:
-        # 67B MeshAuthHeader + 8B ADR-0004 envelope header = 75B overhead; IPv4 UDP max = 65507B
-        UDP_MAX_PAYLOAD = 65507 - 75
+        # 69B MeshAuthHeader + 8B ADR-0004 envelope header = 77B overhead; IPv4 UDP max = 65507B
+        UDP_MAX_PAYLOAD = 65507 - 77
         if type_name not in index.types:
             return
         if variant_name is None:
@@ -1316,7 +1361,7 @@ def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
             label = f"{type_name}::{variant_name}"
         if size > UDP_MAX_PAYLOAD:
             errors.append(
-                f"MEM-01 UDP MTU overflow: worst-case '{label}' = {size}B (+71B RUDP/env = {size + 71}B > 65507B)."
+                f"MEM-01 UDP MTU overflow: worst-case '{label}' = {size}B (+77B RUDP/env = {size + 77}B > 65507B)."
             )
 
     # Entity extension caps (storage + downstream + client self-view)

@@ -39,7 +39,7 @@ When [`split-merge.md`](split-merge.md) requests a child Arbiter for `BeginSplit
 1. Pop one `arbiter_id` from the `Ready` pool in deterministic FIFO order (or lowest `arbiter_id` for reproducible tests).
 2. Transition its registry state from `Ready` to `Allocated`.
 3. Deliver current `auth_epoch` key material (`RotateAuthKey` if needed), `LiveConfig` (`UpdateLiveConfig`), and initial `DataEpochManifest` (`PrepareDataEpoch` if behind `current_data_epoch`).
-4. For splits, issue `ControllerCommand::BeginSplit` to the parent naming `child_arbiter_id` and `child_tcp_endpoint` ([`../../protocols/split.md`](../../protocols/split.md)). For empty-region assignment or crash replacement, send `ControllerCommand::AssignJurisdiction { topology_epoch, start_tick, bounds, neighbors }` directly so the fresh Arbiter bootstraps its initial `current_tick = start_tick` before starting metronome pacing ([`../spatial-arbiter/metronome.md`](../spatial-arbiter/metronome.md) §4.0).
+4. For splits, issue `ControllerCommand::BeginSplit` to the parent naming `child_arbiter_id` and `child_tcp_endpoint` ([`../../protocols/split.md`](../../protocols/split.md)). For empty-region assignment or crash replacement, send `ControllerCommand::AssignJurisdiction { cell_id, topology_epoch, ownership_epoch, start_tick, bounds, neighbors }` directly so the fresh Arbiter bootstraps its initial `current_tick = start_tick` and `last_acked_sent_monotonic_ms = current_host_monotonic_ms` before starting metronome pacing ([`../spatial-arbiter/metronome.md`](../spatial-arbiter/metronome.md) §4.0).
 5. **Latency target:** Allocation completes purely via in-memory Controller state transition and local TCP commands (**sub-second**, zero scheduler cold-start delay).
 
 ---

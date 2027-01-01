@@ -23,10 +23,12 @@ types:
       - { name: EDGE_CONTROL_MESSAGE, value: 9, doc: "EdgeControlMessage (Edge -> Arbiter RUDP channel 1 mandatory: ClaimSessionRoute / ReleaseSessionRoute)" }
       - { name: GHOST_UPDATE, value: 10, doc: "GhostUpdate (Arbiter -> Arbiter RUDP: Unreliable for routine deltas; ReliableUnordered for requested keyframe repair responses)" }
       - { name: PLUGIN_META_REQUEST, value: 15, doc: "PluginMetaRequest (Arbiter -> Meta TCP / Event Bus)" }
+      - { name: SPAWN_ENTITY_RESULT, value: 16, doc: "SpawnEntityResult (Arbiter -> Meta TCP / Event Bus deterministic spawn confirmation/failure)" }
       - { name: MESH_INTERNAL_EVENT, value: 20, doc: "MeshInternalEvent (Arbiter <-> Arbiter RUDP)" }
       - { name: HARD_EVENT_RECORD, value: 30, doc: "HardEventRecord (Arbiter -> Event Bus)" }
       - { name: ARBITER_CRASHED_EVENT, value: 31, doc: "ArbiterCrashedEvent (Controller -> Event Bus)" }
       - { name: DEAD_LETTER_RECORD, value: 32, doc: "DeadLetterRecord (Consumer -> Event Bus DLQ)" }
+      - { name: OWNERSHIP_EPOCH_FENCE, value: 33, doc: "OwnershipEpochFence (Controller -> Event Bus controller.mesh.events)" }
       - { name: CREEP_DIRECTIVE, value: 40, doc: "CreepDirective (AI Node -> Arbiter)" }
       - { name: COMMANDER_BINDING, value: 41, doc: "CommanderBinding (Meta -> Arbiter)" }
       - { name: P2P_VISUAL_HINT, value: 42, doc: "P2pVisualHint (Edge <-> Edge datacenter UDP fast path)" }
@@ -180,14 +182,14 @@ types:
           - { name: final_wal_seq, type: u32 }
       - id: 13
         name: RequestReadmission
-        doc: "Explicit re-admission request emitted by a SelfFenced Arbiter upon reconnecting to the Mesh Controller."
+        doc: "Explicit re-admission request emitted by a LeaseFenced Arbiter upon reconnecting to the Mesh Controller."
         fields:
           - { name: arbiter_id, type: u32 }
           - { name: ownership_epoch, type: u32 }
           - { name: last_tick, type: u64 }
       - id: 14
         name: HandoffCommittedReply
-        doc: "Receiver reply to CheckHandoffCommitted sourced from live ownership or the bounded CompletedHandoffEntry cache."
+        doc: "Receiver reply to CheckHandoffCommitted sourced from live ownership or completed_handoffs (accepted=false writes an atomic abort tombstone and purges any uncommitted shadow)."
         fields:
           - { name: handoff_id, type: uuid }
           - { name: committed, type: bool }
@@ -214,9 +216,10 @@ types:
 
   ArbiterHeartbeat:
     kind: record
-    doc: "Periodic liveness, host-monotonic send timestamp, ownership epoch, retained data epochs, and load report sent from an Arbiter to the Mesh Controller."
+    doc: "Periodic liveness, suspend-aware host-monotonic send timestamp, cell_id, ownership epoch, retained data epochs, and load report sent from an Arbiter to the Mesh Controller."
     fields:
       - { name: arbiter_id, type: u32 }
+      - { name: cell_id, type: u32 }
       - { name: topology_epoch, type: u32 }
       - { name: ownership_epoch, type: u32 }
       - { name: sent_monotonic_ms, type: u64 }
@@ -253,6 +256,7 @@ types:
       - id: 0
         name: AssignJurisdiction
         fields:
+          - { name: cell_id, type: u32 }
           - { name: topology_epoch, type: u32 }
           - { name: ownership_epoch, type: u32, doc: "Monotonic cell ownership fencing token carried onto emitted HardEventRecords." }
           - { name: start_tick, type: u64, doc: "Authoritative Controller tick used to bootstrap a fresh or crash-replacement Arbiter's local clock prior to metronome pacing." }
@@ -321,6 +325,7 @@ types:
         name: FinalizeSplit
         fields:
           - { name: split_id, type: uuid }
+          - { name: cell_id, type: u32 }
           - { name: topology_epoch, type: u32 }
           - { name: resume_tick, type: u64, doc: "Authoritative Controller tick used to bootstrap child clock via max(cutover_tick, resume_tick)." }
           - { name: ownership_epoch, type: u32 }
@@ -334,6 +339,7 @@ types:
         name: FinalizeMerge
         fields:
           - { name: merge_id, type: uuid }
+          - { name: cell_id, type: u32 }
           - { name: topology_epoch, type: u32 }
           - { name: resume_tick, type: u64 }
           - { name: ownership_epoch, type: u32 }
@@ -382,8 +388,9 @@ types:
           - { name: controller_tick, type: u64 }
       - id: 21
         name: ReadmitArbiter
-        doc: "Re-admission grant for a SelfFenced Arbiter whose cell was NOT reassigned; increments ownership_epoch."
+        doc: "Re-admission grant for a LeaseFenced Arbiter whose cell was NOT reassigned; increments ownership_epoch and un-fences the sticky LeaseFenced latch."
         fields:
+          - { name: cell_id, type: u32 }
           - { name: ownership_epoch, type: u32 }
           - { name: topology_epoch, type: u32 }
           - { name: resume_tick, type: u64 }
@@ -391,7 +398,7 @@ types:
           - { name: neighbors, type: "vec<NeighborRegion>", max_len: 64 }
       - id: 22
         name: CheckHandoffCommitted
-        doc: "Controller TCP probe querying a live handoff receiver whether handoff_id committed (answered via HandoffCommittedReply)."
+        doc: "Controller TCP probe processed in Step 2 (before Step 4 mesh messages). Replies committed=true if already committed; otherwise atomically purges any uncommitted shadow, records an abort tombstone (accepted=false) in completed_handoffs, and replies committed=false."
         fields:
           - { name: handoff_id, type: uuid }
           - { name: handoff_seq, type: u64 }
@@ -432,6 +439,7 @@ types:
           - { name: event_id, type: uuid }
           - { name: issued_tick, type: u64, doc: "Origin tick for EventDedupeRing bounded replay horizon enforcement." }
           - { name: snapshot, type: SoftStateSnapshot }
+          - { name: spawn_metadata, type: "option<bytes>", max_len: 256, doc: "Optional opaque game-template metadata forwarded to on_entity_spawned." }
       - id: 7
         name: RequestGhostKeyframe
         doc: "Reliable correction request sent by a receiver after marking a Ghost Degraded."
@@ -490,6 +498,7 @@ types:
           - { name: observer_entity_id, type: EntityId }
           - { name: event_id, type: uuid }
           - { name: reason_code, type: u16 }
+          - { name: game_reason_code, type: "option<u16>", doc: "Optional game-plugin ActionRejection.reason_code in 0x0100..=0xFFFF preserving full plugin rejection codes cleanly." }
           - { name: detail, type: string, max_len: 128 }
       - id: 4
         name: GameNotification
@@ -502,7 +511,7 @@ types:
           - { name: entity_count, type: u32 }
       - id: 6
         name: TopologyUpdate
-        doc: "Authoritative cell bounds, neighbors, dilation, and optional redirect target for Edge routing. Per-entity updates (target_entity_id=Some) fence by (handoff_seq, topology_epoch, source_arbiter_id); cell-wide updates (None, handoff_seq=0) scope to source_arbiter_id and fence by topology_epoch."
+        doc: "Authoritative cell bounds, neighbors, dilation, and optional redirect target for Edge routing. Per-entity updates (target_entity_id=Some) fence by (handoff_seq DESC, topology_epoch DESC, new_arbiter_id DESC) where new_arbiter_id is redirect_arbiter_id if Some else source_arbiter_id; cell-wide updates (None, handoff_seq=0) scope to source_arbiter_id and fence by topology_epoch."
         fields:
           - { name: source_arbiter_id, type: u32 }
           - { name: target_entity_id, type: "option<EntityId>", doc: "Some(entity_id) for single-entity handoff redirect; None for cell-wide topology broadcast." }
@@ -579,12 +588,32 @@ types:
       - { name: entity_id, type: EntityId }
       - { name: directive, type: AiDirective }
 
+  SpawnEntityResult:
+    kind: record
+    doc: "Deterministic Arbiter-to-Meta response confirming acceptance or rejection of MeshInternalEvent::SpawnEntity over WireMessageType::SPAWN_ENTITY_RESULT (16)."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: entity_id, type: EntityId }
+      - { name: accepted, type: bool }
+      - { name: reject_reason, type: u8 }
+
+  OwnershipEpochFence:
+    kind: record
+    doc: "Control event emitted by the Mesh Controller to controller.mesh.events after revoking the previous owner's broker producer epoch/credentials. Defines per-(cell_id, epoch) max_valid_tick cutoffs preserving valid lagged backlog while rejecting zombie post-cutoff writes."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: cell_id, type: u32 }
+      - { name: fenced_epoch, type: u32 }
+      - { name: new_epoch, type: u32 }
+      - { name: max_valid_tick, type: u64 }
+
   ArbiterCrashedEvent:
     kind: record
     doc: "Event Bus notification emitted when the Mesh Controller declares an Arbiter dead."
     fields:
       - { name: event_id, type: uuid }
       - { name: crashed_arbiter_id, type: u32 }
+      - { name: cell_id, type: u32 }
       - { name: lost_bounds, type: Rect }
       - { name: last_known_tick, type: u64 }
       - { name: detected_unix_us, type: u64 }
@@ -592,7 +621,7 @@ types:
 
   DeadLetterRecord:
     kind: record
-    doc: "Durable dead-letter envelope retaining failed Event Bus coordinates (ADR-0002) and original raw record (original_payload cap 40960 B > max HardEventRecord 16682 B and max ArbiterCrashedEvent 32840 B; full DeadLetterRecord max 41464 B)."
+    doc: "Durable dead-letter envelope retaining failed Event Bus coordinates (ADR-0002) and original raw record (original_payload cap 40960 B > max HardEventRecord 16686 B and max ArbiterCrashedEvent 32844 B; full DeadLetterRecord max 41464 B)."
     fields:
       - { name: event_id, type: uuid }
       - { name: source_topic, type: string, max_len: 128 }

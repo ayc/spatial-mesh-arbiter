@@ -3,7 +3,7 @@
 - **Status:** Normative (Phase 2)
 - **Authority:** [`ADR-0002`](../../decisions/0002-event-bus-redpanda.md), [`ADR-0004`](../../decisions/0004-canonical-binary-wire-encoding.md)
 - **Invariants:** `NO-IO-01`, `MEM-01`, `MEM-02`, `DET-03`, `BOUND-01`, `BOUND-02`
-- **Referenced Schemas:** [`HardEventRecord`](../../schemas/engine/entity_core.yaml), [`DeadLetterRecord`](../../schemas/engine/envelopes.yaml), [`ArbiterCrashedEvent`](../../schemas/engine/envelopes.yaml)
+- **Referenced Schemas:** [`HardEventRecord`](../../schemas/engine/entity_core.yaml), [`DeadLetterRecord`](../../schemas/engine/envelopes.yaml), [`ArbiterCrashedEvent`](../../schemas/engine/envelopes.yaml), [`OwnershipEpochFence`](../../schemas/engine/envelopes.yaml)
 
 ---
 
@@ -37,7 +37,7 @@ Meta Platform services consume `hard_state.arbiter.{arbiter_id}` and `controller
 
 1. **Commit-After-Persist:** A consumer MUST NOT commit its Kafka/Redpanda offset before the corresponding durable Postgres transaction commits.
 2. **Shared SQL Idempotency Table (`T2-05` Resolution):** Every consumer service executes `INSERT INTO transactions.idempotency_keys (event_id, consumer_group, processed_at) VALUES ($1, $2, now()) ON CONFLICT (event_id, consumer_group) DO NOTHING` atomically inside its durable Postgres transaction; if zero rows insert, treat as an at-least-once replay and commit offset without re-applying.
-3. **Game Plugin Dispatch & `ownership_epoch` Fence (`BOUND-01`):** Consumers MUST reject any `HardEventRecord` whose `ownership_epoch < current_cell_ownership_epoch` before persisting durable writes (blocking stale-owner writes unconditionally). Engine-owned lifecycle events (such as `ArbiterCrashedEvent`) are handled by Meta Platform (`crash-recovery.md`). Game-owned `HardEventRecord` payloads (`event_type`, `payload: bytes`) are dispatched opaquely to `handle_hard_event(event_type, payload)` (`../game-plugin/interface.md`).
+3. **Game Plugin Dispatch & `OwnershipEpochFence` Cutoff (`BOUND-01`):** Consumers MUST NOT blindly reject `record.ownership_epoch < current_cell_ownership_epoch` (which would drop valid lagged pre-crash or pre-split backlog). Instead, consumers maintain per-`(cell_id, epoch)` `max_valid_tick` cutoffs populated from `OwnershipEpochFence { event_id, cell_id, fenced_epoch, new_epoch, max_valid_tick }` emitted by the Mesh Controller to `controller.mesh.events` **after** revoking the previous owner's broker producer epoch/credentials (`cutover_tick - 1` for clean split/merge/readmission; `last_observed_heartbeat_tick + (ARBITER_LEASE_DURATION_MS * 60 / 1000)` / broker fence offset for crash reassignment). Historical records from `e < current_epoch` with `record.tick <= max_valid_tick[cell_id][e]` are **ACCEPTED**; post-cutoff zombie writes with `record.tick > max_valid_tick[cell_id][e]` are **REJECTED/fenced** before persisting durable writes. Engine-owned lifecycle events (such as `ArbiterCrashedEvent` and `OwnershipEpochFence`) are handled by Meta Platform (`crash-recovery.md`). Game-owned `HardEventRecord` payloads (`event_type`, `payload: bytes`) are dispatched opaquely to `handle_hard_event(event_type, payload)` (`../game-plugin/interface.md`).
 
 ---
 

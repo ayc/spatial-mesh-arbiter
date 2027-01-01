@@ -92,12 +92,14 @@ types:
       - { name: impact_sequence, type: u32, doc: "Monotonic per-zone pulse hit counter for deterministic SHA-256 impact_id derivation." }
       - { name: data_epoch, type: u32 }
       - { name: local_clipped_only, type: bool, default: false, doc: "When true, evaluates ONLY locally owned active entities (skipping Ghosts) and replicates to intersecting child cells on split." }
+      - { name: logical_event_id, type: "option<uuid>", doc: "Default None; set to Some(GlobalEventEnvelope.event_id) for replicated wide local_clipped_only zones so Merge deduplicates distinct per-Arbiter zone_ids and derives identical impact IDs." }
       - { name: game_payload, type: bytes, max_len: 2048 }
 
   OpaqueRelay:
     kind: record
     doc: "Directed cross-arbiter opaque game payload deduplicated by (event_id, target_id) in bucket impact_tick % 60."
     fields:
+      - { name: source_arbiter_id, type: u32, doc: "Engine-populated authenticated sender Arbiter ID verified from MeshAuthHeader." }
       - { name: target_arbiter_id, type: u32 }
       - { name: event_id, type: uuid }
       - { name: target_id, type: EntityId, doc: "Authoritative target entity on target_arbiter_id; second half of ledger dedupe key." }
@@ -113,7 +115,8 @@ types:
       - { name: partition_key, type: string, max_len: 128 }
       - { name: event_type, type: u16 }
       - { name: tick, type: u64 }
-      - { name: ownership_epoch, type: u32, doc: "Monotonic cell ownership fencing token; Meta/Redpanda consumers reject any record with ownership_epoch < current_cell_ownership_epoch." }
+      - { name: cell_id, type: u32, doc: "Logical cell identifier paired with ownership_epoch for per-(cell_id, epoch) OwnershipEpochFence cutoff checks." }
+      - { name: ownership_epoch, type: u32, doc: "Monotonic cell ownership fencing token; consumers accept historical backlog with tick <= max_valid_tick[cell_id][ownership_epoch] and reject zombie writes with tick > max_valid_tick." }
       - { name: payload, type: bytes, max_len: 16384 }
 
   GlobalEventRequest:
@@ -149,8 +152,17 @@ types:
 
   ActionRejection:
     kind: record
-    doc: "Explicit deterministic gameplay rejection emitted by a game plugin and mapped by the engine to DownstreamPayload::ActionFailed (NET-01)."
+    doc: "Explicit deterministic gameplay rejection emitted by a game plugin and mapped by the engine to DownstreamPayload::ActionFailed (NET-01). Game-plugin reason_code values MUST lie in 0x0100..=0xFFFF (disjoint from engine RejectReason codes)."
     fields:
+      - { name: reason_code, type: u16 }
+      - { name: detail, type: string, max_len: 128 }
+
+  ProposalRejection:
+    kind: record
+    doc: "Per-proposal deterministic rejection emitted by callbacks (e.g., tick_entity resolving deferred contention) while still applying winning entity_mutations and despawn_entities."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: target_entity, type: EntityId }
       - { name: reason_code, type: u16 }
       - { name: detail, type: string, max_len: 128 }
 
@@ -178,6 +190,7 @@ types:
     doc: "Pure deterministic output returned by game-plugin callbacks on the 60Hz tick."
     fields:
       - { name: rejection, type: "option<ActionRejection>", doc: "When Some, engine emits DownstreamPayload::ActionFailed and applies zero entity mutations." }
+      - { name: proposal_rejections, type: "vec<ProposalRejection>", max_len: 64, doc: "Per-proposal rejections emitted alongside winning entity_mutations and despawn_entities (e.g., deferred contention losers)." }
       - { name: entity_mutations, type: "ordered_map<EntityId, EntityRecord>", max_len: 256 }
       - { name: spawn_projectiles, type: "vec<ProjectileActor>", max_len: 64 }
       - { name: spawn_zones, type: "vec<ZoneActor>", max_len: 16 }

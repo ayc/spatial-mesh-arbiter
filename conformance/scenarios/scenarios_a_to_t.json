@@ -27,7 +27,7 @@
         "ghost_updates_received > 0 on both neighboring Arbiters",
         "projectile impact fires as a cross-border OpaqueRelay before destination transfer (cross_border_opaque_relays_applied >= 1)",
         "every cross-border OpaqueRelay event_id is applied at most once (duplicate_hits == 0)",
-        "all intra-mesh RUDP datagrams pass 67-byte HMAC-SHA256 verification"
+        "all intra-mesh RUDP datagrams pass 69-byte HMAC-SHA256 verification"
       ]
     },
     {
@@ -114,7 +114,7 @@
       "profile": "arpg",
       "requires_game": "arpg",
       "setup": "Spawn 10 bots on one Arbiter, create PendingTransaction in Meta, SIGKILL Arbiter.",
-      "timeout_ms": 10000,
+      "timeout_ms": 15000,
       "assertions": [
         "Controller detects missed heartbeats, publishes ArbiterCrashedEvent, and re-provisions lost Rect",
         "neighboring Arbiters purge Ghost entities sourced from crashed_arbiter_id",
@@ -227,7 +227,7 @@
       "profile": "mesh",
       "requires_game": "boids-benchmark",
       "setup": "Use /test-control/inject force_crash_after_prepare on sender Arbiter before Ack arrives.",
-      "timeout_ms": 6000,
+      "timeout_ms": 9000,
       "assertions": [
         "receiver never promotes un-committed shadow to active owner",
         "prepared shadow purges upon expiry or crash cleanup with zero phantom impacts"

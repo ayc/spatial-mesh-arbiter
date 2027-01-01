@@ -73,14 +73,14 @@ Live balance, `LiveConfig`, and static obstacle updates roll out with zero downt
 
 - **Shared (long-lived across deploys):**
   - **Postgres:** Durable Meta DB (backward-compatible schema migrations run prior to booting green).
-  - **Redpanda:** Event Bus topics shared across stacks; consumer group IDs are version-namespaced (e.g., `meta-worker-v2`) so blue and green consumers do not compete for offsets.
+  - **Redpanda:** Event Bus topics shared across stacks; blue and green Meta workers MUST share the **same stable logical `consumer_group`** across deploys so `transactions.idempotency_keys (event_id, consumer_group)` deduplicates replays seamlessly rather than re-applying events under version-suffixed group names.
   - **Redis:** Ephemeral session registry (6s heartbeat TTL; drained sessions expire naturally).
 - **Per-version (ephemeral per stack):** Mesh Controller, Arbiter Warm Pool, Edge Nodes, AI Nodes, and Meta Platform worker deployments.
 
 ### 5.2 Rollout Sequence
 
 1. **Pre-deploy:** Apply backward-compatible Postgres migrations and upload initial Data Epoch assets to CDN.
-2. **Boot green:** Provision the green stack parallel to blue; verify controller quorum, Warm Pool `Ready` inventory, and version-namespaced Redpanda consumers.
+2. **Boot green:** Provision the green stack parallel to blue; verify controller quorum, Warm Pool `Ready` inventory, and Meta Redpanda consumers joined to the stable logical `consumer_group`.
 3. **Flip login routing:** Direct new client logins to green Edge Nodes; place blue Edge Nodes into draining mode (reject new logins).
 4. **Staggered graceful drain:** Blue Edge Nodes notify connected clients of the pending update/disconnect (ending with `EdgeEnvelope::LogoutComplete` in [`client_wire.yaml`](../schemas/engine/client_wire.yaml)) in staggered waves to avoid a thundering herd on green:
    - **Wave 1 (`t+0s`):** Safe-zone / lobby sessions.
@@ -88,7 +88,7 @@ Live balance, `LiveConfig`, and static obstacle updates roll out with zero downt
    - **Wave 3 (`t+30s`):** Active-combat sessions (grace window to finish encounter).
    - **Wave 4 (`t+60s`):** Hard disconnect for any remaining sessions.
 5. **Drain confirmation:** Wait for blue entity count to reach `0` and blue Meta consumers to flush remaining `HardEventRecord` offsets.
-6. **Teardown:** Delete blue Kubernetes resources and expire blue consumer groups.
+6. **Teardown:** Delete blue Kubernetes resources while keeping the stable logical `consumer_group` active for green.
 
 ### 5.3 Rollback & Independent Meta Deploys
 

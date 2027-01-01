@@ -40,15 +40,15 @@ Distance uses `fx_hypot_floor(subject.position.x - observer.position.x, subject.
 Because the engine is game-blind (`BOUND-01`), it cannot decide which fields inside opaque `game_ext: bytes` are public versus private to the owning player. Before serializing a subject's delta for a given observer, the Arbiter calls the pure callback defined in [`../game-plugin/interface.md`](../game-plugin/interface.md):
 
 ```text
-filtered_bytes = filter_ext_for_observer(subject_id, observer_id, subject.game_ext)
+filtered_bytes = filter_ext_for_observer(subject_id, observer_id, subject.core.archetype_id, subject.game_ext)
 ```
 
 Normative constraints:
 
-- **Purity (`NO-IO-01`, `DET-03`):** MUST depend solely on `(subject_id, observer_id, subject_ext)`.
+- **Purity (`NO-IO-01`, `DET-03`):** MUST depend solely on `(subject_id, observer_id, archetype_id, subject_ext)`.
 - **Self-visibility:** When `subject_id == observer_id`, game templates typically return full `subject_ext` so the client can reconcile private state (for example, local resource bars or cooldown timers).
 - **Third-party redaction:** For `subject_id != observer_id`, templates MAY omit or truncate private bytes; the engine never inspects the returned byte sequence beyond enforcing schema `max_len` (`4096` bytes for both `DownstreamPayload::EntityDelta.game_ext_delta` and client-bound `EntityDeltaSnapshot.game_ext_delta`, so full self-views fit without truncation).
-- **Ghost subjects:** Border Ghosts carry no `game_ext` bytes; `game_ext_delta` is empty (`len == 0`) for Ghost-only delta updates.
+- **Ghost subjects:** Border Ghosts carry opaque `game_ext_summary` (`max_len: 128`) built by `summarize_ext_for_ghost(entity_id, archetype_id, ext)`; `game_ext_delta` is empty (`len == 0`) for Ghost-only delta updates.
 
 ---
 
