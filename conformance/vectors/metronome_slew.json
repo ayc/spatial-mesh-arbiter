@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "profile": "arbiter",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "heartbeat_interval_ticks": 6,
+  "gain_us_per_tick": -200,
+  "max_slew_us_per_frame": 50,
+  "heartbeat_loss_decay_us_per_frame": 10,
+  "stale_threshold_gt_ticks": 180,
+  "degraded_threshold_gt_ticks": 600,
+  "max_abs_offset_us": 1000,
+  "outlier_threshold_ticks": 300,
+  "cases": [
+    {
+      "local_tick": 100,
+      "controller_tick": 110,
+      "prev_offset_us": 0,
+      "prev_target_offset_us": 0,
+      "ticks_since_heartbeat": 0,
+      "expected": {
+        "target_offset_us": -1000,
+        "next_offset_us": -50,
+        "degraded_warning": false,
+        "ignored_outlier": false
+      }
+    },
+    {
+      "local_tick": 101,
+      "controller_tick": null,
+      "prev_offset_us": -50,
+      "prev_target_offset_us": -1000,
+      "ticks_since_heartbeat": 1,
+      "expected": {
+        "target_offset_us": -1000,
+        "next_offset_us": -100,
+        "degraded_warning": false,
+        "ignored_outlier": false
+      }
+    },
+    {
+      "local_tick": 102,
+      "controller_tick": 500,
+      "prev_offset_us": -100,
+      "prev_target_offset_us": -1000,
+      "ticks_since_heartbeat": 2,
+      "expected": {
+        "target_offset_us": -1000,
+        "next_offset_us": -150,
+        "degraded_warning": false,
+        "ignored_outlier": true
+      }
+    },
+    {
+      "local_tick": 103,
+      "controller_tick": 103,
+      "prev_offset_us": -150,
+      "prev_target_offset_us": -1000,
+      "ticks_since_heartbeat": 0,
+      "expected": {
+        "target_offset_us": 0,
+        "next_offset_us": -100,
+        "degraded_warning": false,
+        "ignored_outlier": false
+      }
+    },
+    {
+      "local_tick": 283,
+      "controller_tick": null,
+      "prev_offset_us": -100,
+      "prev_target_offset_us": 0,
+      "ticks_since_heartbeat": 180,
+      "expected": {
+        "target_offset_us": 0,
+        "next_offset_us": -50,
+        "degraded_warning": false,
+        "ignored_outlier": false
+      }
+    },
+    {
+      "local_tick": 284,
+      "controller_tick": null,
+      "prev_offset_us": -50,
+      "prev_target_offset_us": 0,
+      "ticks_since_heartbeat": 181,
+      "expected": {
+        "target_offset_us": 0,
+        "next_offset_us": -40,
+        "degraded_warning": false,
+        "ignored_outlier": false
+      }
+    },
+    {
+      "local_tick": 703,
+      "controller_tick": null,
+      "prev_offset_us": -40,
+      "prev_target_offset_us": 0,
+      "ticks_since_heartbeat": 600,
+      "expected": {
+        "target_offset_us": 0,
+        "next_offset_us": -30,
+        "degraded_warning": false,
+        "ignored_outlier": false
+      }
+    },
+    {
+      "local_tick": 704,
+      "controller_tick": null,
+      "prev_offset_us": -30,
+      "prev_target_offset_us": 0,
+      "ticks_since_heartbeat": 601,
+      "expected": {
+        "target_offset_us": 0,
+        "next_offset_us": -20,
+        "degraded_warning": true,
+        "ignored_outlier": false
+      }
+    }
+  ],
+  "convergence_300_tick_sla": {
+    "initial_lag_ticks": 10,
+    "max_sla_ticks": 300,
+    "heartbeat_interval_ticks": 6,
+    "gain_us_per_tick": -200,
+    "converged_at_controller_step": 188,
+    "final_tick_diff": 0,
+    "final_offset_us": 0
+  }
+}

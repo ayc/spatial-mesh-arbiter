@@ -1,0 +1,363 @@
+schema_version: 1
+namespace: engine.handoffs
+imports:
+  - ./primitives.yaml
+  - ./entity_core.yaml
+types:
+  LedgerEntrySnapshot:
+    kind: record
+    doc: "Single deduplication key (event_id, target_id) and cached terminal outcome captured from an Arbiter idempotency ring bucket."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: target_id, type: EntityId }
+      - { name: outcome_code, type: u16, doc: "0 = Accepted (ActionAck / applied internal relay); 1..=255 = Engine RejectReason discriminant + 1; 0x0100..=0xFFFF = Game-plugin ActionRejection.reason_code (disjoint from engine codes)." }
+
+  EventDedupeEntry:
+    kind: record
+    doc: "Transferable EventDedupeRing entry (42 bytes) preserving exact max(recorded_tick, issued_tick) + EVENT_DEDUPE_TTL_TICKS expiry and idempotent outcome_code across handoffs, splits, and merges (MEM-01)."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: entity_id, type: EntityId }
+      - { name: recorded_tick, type: u64 }
+      - { name: issued_tick, type: u64 }
+      - { name: outcome_code, type: u16, doc: "0 = Accepted/Applied; 1..=255 = Engine RejectReason or SpawnRejectReason discriminant + 1." }
+
+  CompletedHandoffEntry:
+    kind: record
+    doc: "Completed handoff cache entry (41 B) retained strictly while receiver_tick <= commit_tick + COMPLETED_HANDOFF_CACHE_TTL_TICKS + COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS (1230), evicted strictly when receiver_tick > commit_tick + COMPLETED_HANDOFF_CACHE_TTL_TICKS + COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS."
+    fields:
+      - { name: handoff_id, type: uuid }
+      - { name: handoff_seq, type: u64 }
+      - { name: commit_tick, type: u64 }
+      - { name: completed_tick, type: u64 }
+      - { name: accepted, type: bool }
+
+  LedgerBucketSnapshot:
+    kind: record
+    doc: "Bounded snapshot of one tick bucket in the idempotency ledger ring."
+    fields:
+      - { name: tick_bucket, type: u64 }
+      - { name: entries, type: "vec<LedgerEntrySnapshot>", max_len: 8192 }
+      - { name: saturated_fail_closed, type: bool }
+
+  ProjectileSnapshot:
+    kind: record
+    doc: "Mid-flight projectile state transferred between neighboring Arbiters."
+    fields:
+      - { name: actor, type: ProjectileActor }
+      - { name: source_arbiter_id, type: u32 }
+      - { name: target_arbiter_id, type: u32 }
+      - { name: handoff_tick, type: u64 }
+
+  HandoffRejectReason:
+    kind: enum
+    tag_type: u8
+    doc: "Canonical rejection/abort reason for entity and projectile handoff messages. Receiver rejections use Ack { accepted: false, reject_reason }; Abort is sender-to-receiver."
+    variants:
+      - { id: 0, name: None }
+      - { id: 1, name: ClockSkewExceeded }
+      - { id: 2, name: EpochRetentionFull }
+      - { id: 3, name: ShadowExpired }
+      - { id: 4, name: UnknownHandoff }
+      - { id: 5, name: TopologyMismatch }
+      - { id: 6, name: AbortedByProbe }
+      - { id: 7, name: CacheFull }
+
+  ProjectileHandoffMessage:
+    kind: enum
+    tag_type: u8
+    doc: "Four-step boundary handoff protocol messages for ProjectileActor ownership with fencing, final-state commit, and CommitAck."
+    variants:
+      - id: 0
+        name: Prepare
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: handoff_seq, type: u64 }
+          - { name: topology_epoch, type: u32 }
+          - { name: source_tick, type: u64 }
+          - { name: commit_tick, type: u64 }
+          - { name: prepare_expiry_tick, type: u64 }
+          - { name: snapshot, type: ProjectileSnapshot }
+      - id: 1
+        name: Ack
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: handoff_seq, type: u64 }
+          - { name: commit_tick, type: u64 }
+          - { name: accepted, type: bool }
+          - { name: reject_reason, type: HandoffRejectReason }
+      - id: 2
+        name: Commit
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: handoff_seq, type: u64 }
+          - { name: commit_tick, type: u64 }
+          - { name: final_snapshot, type: ProjectileSnapshot }
+      - id: 3
+        name: Abort
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: handoff_seq, type: u64 }
+          - { name: reason, type: HandoffRejectReason }
+      - id: 4
+        name: CommitAck
+        doc: "Receiver confirmation after evaluating Commit; Committed = 0, NotCommitted = 1 (safe sender rollback), Unknown = 2 (fail-closed sender discard, never rollback)."
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: handoff_seq, type: u64 }
+          - { name: status, type: HandoffCommittedStatus }
+
+  EntitySaturationLatch:
+    kind: record
+    doc: "Per-entity fail-closed idempotency saturation latch carried across handoff, split, and merge without contaminating unrelated Arbiter buckets."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: expires_at_tick, type: u64 }
+
+  EntityLedgerKey:
+    kind: record
+    doc: "Full deduplication key (event_id, target_id, impact_tick) and cached terminal outcome carried with an individual entity during boundary handoff."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: target_id, type: EntityId }
+      - { name: impact_tick, type: u64 }
+      - { name: outcome_code, type: u16, doc: "0 = Accepted (ActionAck / applied internal relay); 1..=255 = Engine RejectReason discriminant + 1; 0x0100..=0xFFFF = Game-plugin ActionRejection.reason_code (disjoint from engine codes)." }
+
+  EntitySnapshot:
+    kind: record
+    doc: "Authoritative entity state, attached zones, recent dedupe keys, transferable EventDedupeRing entries, and optional per-entity saturation expiry tick for boundary handoff."
+    fields:
+      - { name: record, type: EntityRecord }
+      - { name: attached_zones, type: "vec<ZoneActor>", max_len: 8, doc: "Entity-attached ZoneActors transferred atomically with the owner entity." }
+      - { name: source_arbiter_id, type: u32 }
+      - { name: target_arbiter_id, type: u32 }
+      - { name: handoff_tick, type: u64 }
+      - { name: data_epoch, type: u32 }
+      - { name: recent_ledger_keys, type: "vec<EntityLedgerKey>", max_len: 64 }
+      - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 64, doc: "Up to 64 newest entity-scoped EventDedupeRing entries surviving handoff." }
+      - { name: event_dedupe_latch_expires_at_tick, type: "option<u64>", doc: "Per-entity fail-closed EventDedupeRing latch expiry (stored strictly in entity_event_dedupe_latches[entity_id], never latching the receiver global ring); None otherwise." }
+      - { name: saturation_latch_expires_at_tick, type: "option<u64>", doc: "Exact expiry tick max(existing_latch, max_omitted_impact_tick + MAX_EVENT_AGE_TICKS, active_merge_overflow_latch_expires_at_tick) if the entity carried an active EntitySaturationLatch, exceeded 64 recent keys, or the sender held an active merge_overflow_latch_expires_at_tick (ordinary live single-bucket saturation does not project); None otherwise." }
+
+  EntityHandoffMessage:
+    kind: enum
+    tag_type: u8
+    doc: "Four-step boundary handoff protocol messages for EntityRecord ownership with fencing, final-state commit, and CommitAck."
+    variants:
+      - id: 0
+        name: Prepare
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: handoff_seq, type: u64 }
+          - { name: topology_epoch, type: u32 }
+          - { name: source_tick, type: u64 }
+          - { name: commit_tick, type: u64 }
+          - { name: prepare_expiry_tick, type: u64 }
+          - { name: snapshot, type: EntitySnapshot }
+      - id: 1
+        name: Ack
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: handoff_seq, type: u64 }
+          - { name: commit_tick, type: u64 }
+          - { name: accepted, type: bool }
+          - { name: reject_reason, type: HandoffRejectReason }
+      - id: 2
+        name: Commit
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: handoff_seq, type: u64 }
+          - { name: commit_tick, type: u64 }
+          - { name: final_snapshot, type: EntitySnapshot }
+      - id: 3
+        name: Abort
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: handoff_seq, type: u64 }
+          - { name: reason, type: HandoffRejectReason }
+      - id: 4
+        name: CommitAck
+        doc: "Receiver confirmation after evaluating Commit; Committed = 0, NotCommitted = 1 (safe sender rollback), Unknown = 2 (fail-closed sender discard, never rollback)."
+        fields:
+          - { name: handoff_id, type: uuid }
+          - { name: handoff_seq, type: u64 }
+          - { name: status, type: HandoffCommittedStatus }
+
+  SnapshotChunk:
+    kind: record
+    doc: "UDP-safe chunk fragment for large SplitSnapshot/MergeSnapshot transfers (each chunk <= 32768 bytes, well below 65507-byte UDP limit)."
+    fields:
+      - { name: transfer_id, type: uuid }
+      - { name: chunk_index, type: u32 }
+      - { name: total_chunks, type: u32 }
+      - { name: chunk_bytes, type: bytes, max_len: 32768 }
+
+  SplitSnapshot:
+    kind: record
+    doc: "Initial state snapshot transferred from parent Arbiter to child Arbiter during split (serialized directly over TCP or chunked via SnapshotChunk over RUDP)."
+    fields:
+      - { name: split_id, type: uuid }
+      - { name: parent_arbiter_id, type: u32 }
+      - { name: child_arbiter_id, type: u32 }
+      - { name: topology_epoch, type: u32 }
+      - { name: parent_bounds, type: Rect }
+      - { name: child_bounds, type: Rect }
+      - { name: snapshot_tick, type: u64 }
+      - { name: data_epoch, type: u32 }
+      - { name: entities, type: "vec<EntityRecord>", max_len: 4096 }
+      - { name: projectiles, type: "vec<ProjectileActor>", max_len: 4096 }
+      - { name: zones, type: "vec<ZoneActor>", max_len: 512 }
+      - { name: pending_global_events, type: "vec<GlobalEventEnvelope>", max_len: 64 }
+      - { name: ledger_buckets, type: "vec<LedgerBucketSnapshot>", max_len: 80, doc: "Covers up to 60 active ring buckets plus up to 15 deferred future buckets (<= 75 total)." }
+      - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 4096 }
+      - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 8192 }
+      - { name: ring_saturation_latch_expires_at_tick, type: "option<u64>", doc: "Global EventDedupeRing fail-closed saturation latch expiry tick if set; None otherwise." }
+      - { name: entity_event_dedupe_latches, type: "vec<EntitySaturationLatch>", max_len: 4096, doc: "Per-entity EventDedupeRing fail-closed saturation latches surviving split without latching unrelated entities." }
+      - { name: completed_handoffs, type: "vec<CompletedHandoffEntry>", max_len: 4096 }
+
+  SplitWalDelta:
+    kind: record
+    doc: "Lossless per-tick authoritative state delta part emitted during split catch-up. Large ticks emit multiple ordered parts (seq_in_tick = 0, 1, ...) ending with is_tick_final = true so full 4096/4096/512/8192 ticks transfer losslessly."
+    fields:
+      - { name: split_id, type: uuid }
+      - { name: topology_epoch, type: u32 }
+      - { name: tick, type: u64 }
+      - { name: seq_in_tick, type: u16, doc: "0-based strictly ascending fragment ordinal within tick." }
+      - { name: is_tick_final, type: bool, doc: "True on the final WAL delta part for this tick; cutover fences on tick == cutover_tick - 1 && is_tick_final." }
+      - { name: tick_seed, type: u64, doc: "Recorded deterministic RNG seed for this tick (DET-03)." }
+      - { name: entity_updates, type: "vec<EntityRecord>", max_len: 1024 }
+      - { name: removed_entities, type: "vec<EntityId>", max_len: 1024 }
+      - { name: projectile_updates, type: "vec<ProjectileActor>", max_len: 1024 }
+      - { name: removed_projectiles, type: "vec<EntityId>", max_len: 1024 }
+      - { name: zone_updates, type: "vec<ZoneActor>", max_len: 128 }
+      - { name: removed_zones, type: "vec<EntityId>", max_len: 128 }
+      - { name: pending_global_events, type: "vec<GlobalEventEnvelope>", max_len: 32 }
+      - { name: ledger_entries, type: "vec<EntityLedgerKey>", max_len: 1024 }
+      - { name: saturated_ledger_ticks, type: "vec<u64>", max_len: 64 }
+      - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 1024 }
+      - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 256 }
+      - { name: ring_saturation_latch_expires_at_tick, type: "option<u64>", doc: "Updated global EventDedupeRing fail-closed saturation latch expiry tick if set; None otherwise." }
+      - { name: entity_event_dedupe_latches, type: "vec<EntitySaturationLatch>", max_len: 1024, doc: "Per-entity EventDedupeRing fail-closed saturation latches updated on this WAL part." }
+      - { name: completed_handoffs, type: "vec<CompletedHandoffEntry>", max_len: 256 }
+
+  SplitHandoffMessage:
+    kind: enum
+    tag_type: u8
+    doc: "Three-phase protocol messages orchestrating an Arbiter cell split with chunked snapshot and WAL delta transport."
+    variants:
+      - id: 0
+        name: Prepare
+        fields:
+          - { name: snapshot, type: SplitSnapshot }
+      - id: 1
+        name: WalDelta
+        fields:
+          - { name: delta, type: SplitWalDelta }
+      - id: 2
+        name: Ack
+        fields:
+          - { name: split_id, type: uuid }
+          - { name: last_applied_tick, type: u64 }
+      - id: 3
+        name: Commit
+        fields:
+          - { name: split_id, type: uuid }
+          - { name: topology_epoch, type: u32 }
+          - { name: cutover_tick, type: u64 }
+      - id: 4
+        name: Abort
+        fields:
+          - { name: split_id, type: uuid }
+          - { name: reason, type: u8 }
+      - id: 5
+        name: SnapshotChunk
+        fields:
+          - { name: chunk, type: SnapshotChunk }
+      - id: 6
+        name: WalDeltaChunk
+        fields:
+          - { name: chunk, type: SnapshotChunk }
+
+  MergeSnapshot:
+    kind: record
+    doc: "Initial state snapshot transferred from retiring Arbiter to absorbing Arbiter during merge (serialized over TCP or chunked via SnapshotChunk over RUDP)."
+    fields:
+      - { name: merge_id, type: uuid }
+      - { name: retiring_arbiter_id, type: u32 }
+      - { name: absorbing_arbiter_id, type: u32 }
+      - { name: topology_epoch, type: u32 }
+      - { name: merged_bounds, type: Rect }
+      - { name: snapshot_tick, type: u64 }
+      - { name: data_epoch, type: u32 }
+      - { name: entities, type: "vec<EntityRecord>", max_len: 4096 }
+      - { name: projectiles, type: "vec<ProjectileActor>", max_len: 4096 }
+      - { name: zones, type: "vec<ZoneActor>", max_len: 512 }
+      - { name: pending_global_events, type: "vec<GlobalEventEnvelope>", max_len: 64 }
+      - { name: ledger_buckets, type: "vec<LedgerBucketSnapshot>", max_len: 80, doc: "Covers up to 60 active ring buckets plus up to 15 deferred future buckets (<= 75 total)." }
+      - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 4096 }
+      - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 8192 }
+      - { name: ring_saturation_latch_expires_at_tick, type: "option<u64>", doc: "Global EventDedupeRing fail-closed saturation latch expiry tick if set; None otherwise." }
+      - { name: entity_event_dedupe_latches, type: "vec<EntitySaturationLatch>", max_len: 4096, doc: "Per-entity EventDedupeRing fail-closed saturation latches surviving merge without latching unrelated entities." }
+      - { name: completed_handoffs, type: "vec<CompletedHandoffEntry>", max_len: 4096 }
+
+  MergeWalDelta:
+    kind: record
+    doc: "Lossless per-tick authoritative state delta part emitted during merge catch-up. Large ticks emit multiple ordered parts (seq_in_tick = 0, 1, ...) ending with is_tick_final = true so full 4096/4096/512/8192 ticks transfer losslessly."
+    fields:
+      - { name: merge_id, type: uuid }
+      - { name: topology_epoch, type: u32 }
+      - { name: tick, type: u64 }
+      - { name: seq_in_tick, type: u16, doc: "0-based strictly ascending fragment ordinal within tick." }
+      - { name: is_tick_final, type: bool, doc: "True on the final WAL delta part for this tick; cutover fences on tick == cutover_tick - 1 && is_tick_final." }
+      - { name: tick_seed, type: u64, doc: "Recorded deterministic RNG seed for this tick (DET-03)." }
+      - { name: entity_updates, type: "vec<EntityRecord>", max_len: 1024 }
+      - { name: removed_entities, type: "vec<EntityId>", max_len: 1024 }
+      - { name: projectile_updates, type: "vec<ProjectileActor>", max_len: 1024 }
+      - { name: removed_projectiles, type: "vec<EntityId>", max_len: 1024 }
+      - { name: zone_updates, type: "vec<ZoneActor>", max_len: 128 }
+      - { name: removed_zones, type: "vec<EntityId>", max_len: 128 }
+      - { name: pending_global_events, type: "vec<GlobalEventEnvelope>", max_len: 32 }
+      - { name: ledger_entries, type: "vec<EntityLedgerKey>", max_len: 1024 }
+      - { name: saturated_ledger_ticks, type: "vec<u64>", max_len: 64 }
+      - { name: entity_saturation_latches, type: "vec<EntitySaturationLatch>", max_len: 1024 }
+      - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 256 }
+      - { name: ring_saturation_latch_expires_at_tick, type: "option<u64>", doc: "Updated global EventDedupeRing fail-closed saturation latch expiry tick if set; None otherwise." }
+      - { name: entity_event_dedupe_latches, type: "vec<EntitySaturationLatch>", max_len: 1024, doc: "Per-entity EventDedupeRing fail-closed saturation latches updated on this WAL part." }
+      - { name: completed_handoffs, type: "vec<CompletedHandoffEntry>", max_len: 256 }
+
+  MergeHandoffMessage:
+    kind: enum
+    tag_type: u8
+    doc: "Three-phase protocol messages orchestrating an Arbiter cell merge with chunked snapshot and WAL delta transport."
+    variants:
+      - id: 0
+        name: Prepare
+        fields:
+          - { name: snapshot, type: MergeSnapshot }
+      - id: 1
+        name: WalDelta
+        fields:
+          - { name: delta, type: MergeWalDelta }
+      - id: 2
+        name: Ack
+        fields:
+          - { name: merge_id, type: uuid }
+          - { name: last_applied_tick, type: u64 }
+      - id: 3
+        name: Commit
+        fields:
+          - { name: merge_id, type: uuid }
+          - { name: topology_epoch, type: u32 }
+          - { name: cutover_tick, type: u64 }
+      - id: 4
+        name: Abort
+        fields:
+          - { name: merge_id, type: uuid }
+          - { name: reason, type: u8 }
+      - id: 5
+        name: SnapshotChunk
+        fields:
+          - { name: chunk, type: SnapshotChunk }
+      - id: 6
+        name: WalDeltaChunk
+        fields:
+          - { name: chunk, type: SnapshotChunk }

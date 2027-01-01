@@ -1,0 +1,335 @@
+{
+  "schema_version": 1,
+  "profile": "core-math",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "curve_cases": [
+    {
+      "entity_count": 0,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 1,
+      "expected_raw_i64": 4294967296,
+      "approx_decimal": "1.000000"
+    },
+    {
+      "entity_count": 299,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 1,
+      "expected_raw_i64": 4294967296,
+      "approx_decimal": "1.000000"
+    },
+    {
+      "entity_count": 300,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 1,
+      "expected_raw_i64": 4294967296,
+      "approx_decimal": "1.000000"
+    },
+    {
+      "entity_count": 301,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 1,
+      "expected_raw_i64": 4290058763,
+      "approx_decimal": "0.998857"
+    },
+    {
+      "entity_count": 400,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 1,
+      "expected_raw_i64": 3804113892,
+      "approx_decimal": "0.885714"
+    },
+    {
+      "entity_count": 650,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 1,
+      "expected_raw_i64": 2576980378,
+      "approx_decimal": "0.600000"
+    },
+    {
+      "entity_count": 850,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 1,
+      "expected_raw_i64": 1595273568,
+      "approx_decimal": "0.371429"
+    },
+    {
+      "entity_count": 999,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 1,
+      "expected_raw_i64": 863901994,
+      "approx_decimal": "0.201143"
+    },
+    {
+      "entity_count": 1000,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 1,
+      "expected_raw_i64": 858993459,
+      "approx_decimal": "0.200000"
+    },
+    {
+      "entity_count": 4000,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 1,
+      "expected_raw_i64": 858993459,
+      "approx_decimal": "0.200000"
+    },
+    {
+      "entity_count": 0,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 2,
+      "expected_raw_i64": 4294967296,
+      "approx_decimal": "1.000000"
+    },
+    {
+      "entity_count": 299,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 2,
+      "expected_raw_i64": 4294967296,
+      "approx_decimal": "1.000000"
+    },
+    {
+      "entity_count": 300,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 2,
+      "expected_raw_i64": 4294967296,
+      "approx_decimal": "1.000000"
+    },
+    {
+      "entity_count": 301,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 2,
+      "expected_raw_i64": 4294960284,
+      "approx_decimal": "0.999998"
+    },
+    {
+      "entity_count": 400,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 2,
+      "expected_raw_i64": 4224845382,
+      "approx_decimal": "0.983673"
+    },
+    {
+      "entity_count": 650,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 2,
+      "expected_raw_i64": 3435973837,
+      "approx_decimal": "0.800000"
+    },
+    {
+      "entity_count": 850,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 2,
+      "expected_raw_i64": 2173779367,
+      "approx_decimal": "0.506122"
+    },
+    {
+      "entity_count": 999,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 2,
+      "expected_raw_i64": 868803516,
+      "approx_decimal": "0.202284"
+    },
+    {
+      "entity_count": 1000,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 2,
+      "expected_raw_i64": 858993459,
+      "approx_decimal": "0.200000"
+    },
+    {
+      "entity_count": 4000,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 2,
+      "expected_raw_i64": 858993459,
+      "approx_decimal": "0.200000"
+    },
+    {
+      "entity_count": 0,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 3,
+      "expected_raw_i64": 4294967296,
+      "approx_decimal": "1.000000"
+    },
+    {
+      "entity_count": 299,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 3,
+      "expected_raw_i64": 4294967296,
+      "approx_decimal": "1.000000"
+    },
+    {
+      "entity_count": 300,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 3,
+      "expected_raw_i64": 4294967296,
+      "approx_decimal": "1.000000"
+    },
+    {
+      "entity_count": 301,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 3,
+      "expected_raw_i64": 4294967287,
+      "approx_decimal": "1.000000"
+    },
+    {
+      "entity_count": 400,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 3,
+      "expected_raw_i64": 4284949880,
+      "approx_decimal": "0.997668"
+    },
+    {
+      "entity_count": 650,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 3,
+      "expected_raw_i64": 3865470567,
+      "approx_decimal": "0.900000"
+    },
+    {
+      "entity_count": 850,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 3,
+      "expected_raw_i64": 2628319638,
+      "approx_decimal": "0.611953"
+    },
+    {
+      "entity_count": 999,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 3,
+      "expected_raw_i64": 873698037,
+      "approx_decimal": "0.203424"
+    },
+    {
+      "entity_count": 1000,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 3,
+      "expected_raw_i64": 858993459,
+      "approx_decimal": "0.200000"
+    },
+    {
+      "entity_count": 4000,
+      "safe_entity_threshold": 300,
+      "critical_entity_threshold": 1000,
+      "minimum_dilation_factor": 858993459,
+      "curve_exponent": 3,
+      "expected_raw_i64": 858993459,
+      "approx_decimal": "0.200000"
+    }
+  ],
+  "cross_boundary_blend_cases": [
+    {
+      "signed_distance": -12884901888,
+      "source_dilation": 4294967296,
+      "dest_dilation": 858993459,
+      "blend_width": 17179869184,
+      "expected_alpha": 0,
+      "expected_effective_dilation": 4294967296
+    },
+    {
+      "signed_distance": -8589934592,
+      "source_dilation": 4294967296,
+      "dest_dilation": 858993459,
+      "blend_width": 17179869184,
+      "expected_alpha": 0,
+      "expected_effective_dilation": 4294967296
+    },
+    {
+      "signed_distance": -4294967296,
+      "source_dilation": 4294967296,
+      "dest_dilation": 858993459,
+      "blend_width": 17179869184,
+      "expected_alpha": 1073741824,
+      "expected_effective_dilation": 3435973836
+    },
+    {
+      "signed_distance": 0,
+      "source_dilation": 4294967296,
+      "dest_dilation": 858993459,
+      "blend_width": 17179869184,
+      "expected_alpha": 2147483648,
+      "expected_effective_dilation": 2576980377
+    },
+    {
+      "signed_distance": 4294967296,
+      "source_dilation": 4294967296,
+      "dest_dilation": 858993459,
+      "blend_width": 17179869184,
+      "expected_alpha": 3221225472,
+      "expected_effective_dilation": 1717986918
+    },
+    {
+      "signed_distance": 8589934592,
+      "source_dilation": 4294967296,
+      "dest_dilation": 858993459,
+      "blend_width": 17179869184,
+      "expected_alpha": 4294967296,
+      "expected_effective_dilation": 858993459
+    },
+    {
+      "signed_distance": 12884901888,
+      "source_dilation": 4294967296,
+      "dest_dilation": 858993459,
+      "blend_width": 17179869184,
+      "expected_alpha": 4294967296,
+      "expected_effective_dilation": 858993459
+    }
+  ]
+}

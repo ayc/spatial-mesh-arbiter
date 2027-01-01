@@ -1,0 +1,229 @@
+schema_version: 1
+namespace: engine.entity_core
+imports:
+  - ./primitives.yaml
+types:
+  EntityCore:
+    kind: record
+    doc: "Game-blind spatial, kinematic (meters, meters/sec, radians), and lifecycle state owned by the engine (ADR-0003)."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: archetype_id, type: u32, doc: "Game-blind entity archetype ID populated from SpawnEntityDirective.archetype_id (0 if unused); preserved across handoff, split, and merge." }
+      - { name: position, type: Vec2F, doc: "World-space position in meters." }
+      - { name: velocity, type: Vec2F, doc: "Authoritative velocity in meters/second." }
+      - { name: facing, type: q32_32, doc: "Orientation angle in radians in [-pi, pi] (Q32.32)." }
+      - { name: knockback_vel, type: Vec2F, doc: "Knockback velocity in meters/second." }
+      - { name: move_speed, type: q32_32, doc: "Maximum legal movement speed in meters/second." }
+      - { name: weight, type: q32_32, doc: "Positive mass factor for soft-separation weighting." }
+      - { name: time_scale, type: q32_32, doc: "Per-entity subjective time multiplier (1.0 = normal)." }
+      - { name: radius, type: q32_32, doc: "Entity collision radius in meters." }
+      - { name: last_movement_tick, type: u64 }
+      - { name: is_active, type: bool }
+      - { name: movement_class, type: GhostMovementClass }
+      - { name: group_tag, type: u32, doc: "Game-blind grouping tag mirrored to Ghosts (e.g., Boids flock_id; 0 if unused)." }
+      - { name: npc_tier, type: "option<NpcTier>", doc: "None for player-controlled entities; Some(tier) for NPCs (preserved across spawn, handoff, split, and merge)." }
+      - { name: edge_node_id, type: "option<u32>", doc: "Engine-owned Edge Node routing target (None for NPCs without a client proxy; preserved across handoff, split, and merge)." }
+      - { name: edge_udp_endpoint, type: "option<string>", max_len: 128, doc: "Engine-owned Edge Node RUDP endpoint (None for NPCs; preserved across handoff, split, and merge for immediate post-transfer downstream routing)." }
+      - { name: session_id, type: "option<uuid>", doc: "Engine-owned active session UUID (preserved across handoff, split, and merge)." }
+      - { name: last_acked_client_seq, type: u32, doc: "Engine-owned monotonic client movement/action sequence for rollback and coalescing continuity across transfers." }
+      - { name: handoff_seq, type: u64, doc: "Engine-owned monotonic per-entity boundary handoff fencing counter preserved across transfers." }
+      - { name: logout_fuse_ticks, type: "option<u32>", doc: "Engine-owned wilderness/Edge-crash logout countdown in fixed 60Hz ticks (None when not armed)." }
+      - { name: pinned_data_epoch, type: u32, doc: "Immutable data_epoch pinned to this entity and carried automatically across handoffs, WAL, and snapshots." }
+
+  EntityRecord:
+    kind: record
+    doc: "Authoritative entity storage pairing engine core state with opaque game extension bytes (prefixed by game_schema_version: u16 LE per ADR-0004)."
+    fields:
+      - { name: core, type: EntityCore }
+      - { name: game_ext, type: bytes, max_len: 4096 }
+
+  EntityStateUpdate:
+    kind: record
+    doc: "Partial or full entity state delta for snapshot or replication paths."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: core_delta, type: "option<EntityCore>" }
+      - { name: game_ext_delta, type: "option<bytes>", max_len: 4096 }
+
+  SoftStateSnapshot:
+    kind: record
+    doc: "Complete point-in-time snapshot of an entity for spawn and transfer."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: core, type: EntityCore }
+      - { name: game_ext, type: bytes, max_len: 4096 }
+      - { name: snapshot_tick, type: u64 }
+      - { name: data_epoch, type: u32 }
+
+  ProjectileActor:
+    kind: record
+    doc: "Game-blind moving collision actor simulated by the Spatial Arbiter (velocity in meters/second)."
+    fields:
+      - { name: projectile_id, type: EntityId }
+      - { name: owner_id, type: EntityId }
+      - { name: position, type: Vec2F }
+      - { name: velocity, type: Vec2F, doc: "Projectile velocity in meters/second." }
+      - { name: collision, type: CollisionGeometry }
+      - { name: homing_target, type: "option<EntityId>" }
+      - { name: max_turn_rate_rad_per_tick, type: q32_32, doc: "Maximum homing angular turn rate in radians per tick (0 = unconstrained instant orientation toward homing_target)." }
+      - { name: pierce_remaining, type: u16 }
+      - { name: detonate_on_impact, type: bool, doc: "When true, impact or fuse expiry evaluates collision geometry against all overlapping local entities and Ghosts once before despawning." }
+      - { name: hit_entities, type: "vec<EntityId>", max_len: 64, doc: "Ascending unique EntityIds already struck by this piercing projectile (prevents re-hitting the same victim on consecutive ticks)." }
+      - { name: fuse_remaining_ticks, type: u32 }
+      - { name: ttl_ticks, type: u32 }
+      - { name: origin_arbiter_id, type: u32 }
+      - { name: handoff_seq, type: u64, default: 0, doc: "Monotonic per-projectile handoff fencing counter preserved across handoffs, split, and merge." }
+      - { name: impact_sequence, type: u32, doc: "Monotonic per-projectile hit counter preserved across handoffs for deterministic impact IDs." }
+      - { name: data_epoch, type: u32 }
+      - { name: game_payload, type: bytes, max_len: 2048 }
+
+  ZoneActor:
+    kind: record
+    doc: "Stationary or entity-attached periodic collision region simulated by the Spatial Arbiter."
+    fields:
+      - { name: zone_id, type: EntityId }
+      - { name: owner_id, type: EntityId }
+      - { name: attached_entity, type: "option<EntityId>" }
+      - { name: position, type: Vec2F }
+      - { name: collision, type: CollisionGeometry }
+      - { name: pulse_interval_ticks, type: u32 }
+      - { name: ticks_until_next_pulse, type: u32 }
+      - { name: fuse_remaining_ticks, type: u32, doc: "Pre-arming countdown in fixed 60Hz ticks; zone pulses begin when fuse_remaining_ticks reaches 0." }
+      - { name: remaining_duration_ticks, type: u32 }
+      - { name: impact_sequence, type: u32, doc: "Monotonic per-zone pulse hit counter." }
+      - { name: pulse_index, type: u32, default: 0, doc: "Monotonic per-zone pulse counter incremented once per pulse for unified SMA-ZONE-HIT-V1 impact_id derivation." }
+      - { name: data_epoch, type: u32 }
+      - { name: local_clipped_only, type: bool, default: false, doc: "When true, evaluates ONLY locally owned active entities (skipping Ghosts) and replicates to intersecting child cells on split." }
+      - { name: logical_event_id, type: "option<uuid>", doc: "Default None; set to Some(GlobalEventEnvelope.event_id) for replicated wide local_clipped_only zones so Merge deduplicates distinct per-Arbiter zone_ids and derives identical impact IDs." }
+      - { name: logical_zone_ordinal, type: u16, default: 0, doc: "0-based ordinal distinguishing multiple replicated wide zones spawned from the same logical_event_id." }
+      - { name: game_payload, type: bytes, max_len: 2048 }
+
+  OpaqueRelay:
+    kind: record
+    doc: "Directed cross-arbiter opaque game payload deduplicated by (event_id, target_id) in bucket impact_tick % 60."
+    fields:
+      - { name: source_arbiter_id, type: u32, doc: "Engine-populated authenticated sender Arbiter ID verified from MeshAuthHeader." }
+      - { name: target_arbiter_id, type: u32 }
+      - { name: event_id, type: uuid }
+      - { name: target_id, type: EntityId, doc: "Authoritative target entity on target_arbiter_id; second half of ledger dedupe key." }
+      - { name: impact_tick, type: u64, doc: "Originating simulation tick used for idempotency ledger ring bucket addressing." }
+      - { name: payload, type: bytes, max_len: 4096 }
+
+  HardEventRecord:
+    kind: record
+    doc: "Durable off-tick event envelope published asynchronously to the Event Bus."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: topic, type: string, max_len: 128 }
+      - { name: partition_key, type: string, max_len: 128 }
+      - { name: event_type, type: u16 }
+      - { name: tick, type: u64 }
+      - { name: stack_id, type: u32, doc: "Monotonically incremented deployment/cluster stack ID preventing blue/green (cell_id, ownership_epoch) collisions." }
+      - { name: cell_id, type: u32, doc: "Logical cell identifier paired with (stack_id, ownership_epoch) for per-(stack_id, cell_id, epoch) OwnershipEpochFence cutoff checks." }
+      - { name: ownership_epoch, type: u32, doc: "Monotonic cell ownership fencing token; consumers accept historical backlog with tick <= max_valid_tick[stack_id][cell_id][ownership_epoch] and reject zombie writes with tick > max_valid_tick." }
+      - { name: payload, type: bytes, max_len: 16384 }
+
+  GlobalEventRequest:
+    kind: record
+    doc: "Spatial escalation request forwarded from an Arbiter to the Mesh Controller."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: caster_id, type: EntityId }
+      - { name: center, type: Vec2F }
+      - { name: collision, type: CollisionGeometry }
+      - { name: lead_time_ticks, type: u32 }
+      - { name: data_epoch, type: u32 }
+      - { name: payload, type: bytes, max_len: 4096 }
+
+  GlobalEventEnvelope:
+    kind: record
+    doc: "Scheduled wide-area opaque event fanned out by the Mesh Controller and preserved across split/merge snapshots."
+    fields:
+      - { name: event_id, type: uuid }
+      - { name: caster_id, type: EntityId }
+      - { name: execute_at_tick, type: u64 }
+      - { name: center, type: Vec2F }
+      - { name: collision, type: CollisionGeometry }
+      - { name: data_epoch, type: u32 }
+      - { name: payload, type: bytes, max_len: 4096 }
+
+  NotificationFrame:
+    kind: record
+    doc: "Bounded opaque game notification targeted at a single entity session."
+    fields:
+      - { name: target_entity, type: EntityId }
+      - { name: payload, type: bytes, max_len: 4096 }
+
+  ActionRejection:
+    kind: record
+    doc: "Explicit deterministic gameplay rejection emitted by a game plugin and mapped by the engine to DownstreamPayload::ActionFailed (NET-01). Game-plugin reason_code values MUST lie in 0x0100..=0xFFFF (disjoint from engine RejectReason codes)."
+    fields:
+      - { name: reason_code, type: u16 }
+      - { name: detail, type: string, max_len: 128 }
+
+  SpawnEntityDirective:
+    kind: record
+    doc: "Game-blind directive returned by a plugin callback to spawn a new entity atomically in ascending entity_id order."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: archetype_id, type: u32 }
+      - { name: pos, type: Vec2F }
+      - { name: vel, type: Vec2F }
+      - { name: radius, type: q32_32 }
+      - { name: ext_payload, type: bytes, max_len: 4096 }
+
+  PluginMetaRequest:
+    kind: record
+    doc: "Game-blind Arbiter-to-Meta request emitted deterministically by a pure plugin callback over the Meta transport link."
+    fields:
+      - { name: correlation_id, type: uuid }
+      - { name: command_type, type: u16 }
+      - { name: payload, type: bytes, max_len: 1024 }
+
+  ActionOutcome:
+    kind: record
+    doc: "Pure deterministic output returned by game-plugin callbacks on the 60Hz tick (immediate single-tick resolution per ADR-0007)."
+    fields:
+      - { name: rejection, type: "option<ActionRejection>", doc: "When Some, engine emits DownstreamPayload::ActionFailed and applies zero entity mutations." }
+      - { name: entity_mutations, type: "ordered_map<EntityId, EntityRecord>", max_len: 256 }
+      - { name: spawn_projectiles, type: "vec<ProjectileActor>", max_len: 64 }
+      - { name: spawn_zones, type: "vec<ZoneActor>", max_len: 16 }
+      - { name: outgoing_relays, type: "vec<OpaqueRelay>", max_len: 64 }
+      - { name: hard_events, type: "vec<HardEventRecord>", max_len: 256 }
+      - { name: downstream_notifications, type: "vec<NotificationFrame>", max_len: 256 }
+      - { name: global_event_requests, type: "vec<GlobalEventRequest>", max_len: 8 }
+      - { name: spawn_entities, type: "vec<SpawnEntityDirective>", max_len: 16 }
+      - { name: despawn_entities, type: "vec<EntityId>", max_len: 64, doc: "Game-blind entity despawn directives applied in strictly ascending EntityId order." }
+      - { name: meta_requests, type: "vec<PluginMetaRequest>", max_len: 8 }
+
+  NpcTier:
+    kind: enum
+    tag_type: u8
+    doc: "Static engine-level NPC scheduling tier (restored legacy priority order: T0 highest, T3 lowest)."
+    variants:
+      - { id: 0, name: T0CombatCritical }
+      - { id: 1, name: T1LaneCreep }
+      - { id: 2, name: T2Ambient }
+      - { id: 3, name: T3SocialStatic }
+
+  NpcDecision:
+    kind: record
+    doc: "Deterministic output of a local NPC tick step (desired_velocity in meters/second)."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: desired_velocity, type: Vec2F }
+      - { name: facing, type: q32_32 }
+      - { name: updated_game_ext, type: "option<bytes>", max_len: 4096, doc: "Optional replacement game_ext bytes for the NPC." }
+      - { name: action_intent_id, type: "option<u16>" }
+      - { name: action_payload, type: "option<bytes>", max_len: 2048 }
+
+  AiDirective:
+    kind: record
+    doc: "Opaque commander override directive scoped to Arbiter-local target entities."
+    fields:
+      - { name: directive_id, type: uuid }
+      - { name: commander_id, type: EntityId }
+      - { name: target_entities, type: "vec<EntityId>", max_len: 256 }
+      - { name: issued_tick, type: u64 }
+      - { name: ttl_ticks, type: u32 }
+      - { name: payload, type: bytes, max_len: 4096 }

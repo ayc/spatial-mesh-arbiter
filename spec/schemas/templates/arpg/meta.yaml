@@ -1,0 +1,584 @@
+schema_version: 1
+namespace: templates.arpg.meta
+imports:
+  - ../../engine/primitives.yaml
+  - ./stats.yaml
+
+types:
+  LootVoteChoice:
+    kind: enum
+    tag_type: u8
+    doc: "Player choice for NeedGreed party loot rolls."
+    variants:
+      - { id: 0, name: Need }
+      - { id: 1, name: Greed }
+      - { id: 2, name: Pass }
+
+  PartyLootMode:
+    kind: enum
+    tag_type: u8
+    doc: "Loot distribution rule configured by the party leader."
+    variants:
+      - { id: 0, name: FreeForAll }
+      - { id: 1, name: RoundRobin }
+      - { id: 2, name: NeedGreed }
+      - { id: 3, name: MasterLoot }
+
+  PartyRole:
+    kind: enum
+    tag_type: u8
+    doc: "Role tag used for party display and LFG matchmaking."
+    variants:
+      - { id: 0, name: Tank }
+      - { id: 1, name: Healer }
+      - { id: 2, name: Damage }
+      - { id: 3, name: Flex }
+
+  GuildPermission:
+    kind: enum
+    tag_type: u8
+    doc: "Granular guild rank permission flags."
+    variants:
+      - { id: 0, name: Invite }
+      - { id: 1, name: Kick }
+      - { id: 2, name: Promote }
+      - { id: 3, name: Demote }
+      - { id: 4, name: BankDeposit }
+      - { id: 5, name: BankWithdraw }
+      - { id: 6, name: BankManageTabs }
+      - { id: 7, name: EditMotd }
+      - { id: 8, name: EditRanks }
+      - { id: 9, name: StartGuildEvent }
+      - { id: 10, name: UseGuildRepair }
+
+  ReportReason:
+    kind: enum
+    tag_type: u8
+    doc: "Moderation report category."
+    variants:
+      - { id: 0, name: Harassment }
+      - { id: 1, name: Cheating }
+      - { id: 2, name: BotOrAutomation }
+      - { id: 3, name: InappropriateName }
+      - { id: 4, name: RealMoneyTrading }
+      - { id: 5, name: Spam }
+      - { id: 6, name: Other }
+
+  LfgActivity:
+    kind: enum
+    tag_type: u8
+    doc: "Matchmaking activity selector for the LFG queue."
+    variants:
+      - id: 0
+        name: Dungeon
+        fields:
+          - { name: dungeon_id, type: u16 }
+      - id: 1
+        name: WorldBoss
+        fields:
+          - { name: boss_id, type: u16 }
+      - { id: 2, name: PvpArena }
+      - { id: 3, name: PvpBattleground }
+      - { id: 4, name: OpenWorld }
+
+  InventorySlot:
+    kind: record
+    doc: "Lightweight inventory slot summary for bag, equipment, and guild bank listings (instance_id is a positive 63-bit ID in [0, i64::MAX] for SQL BIGINT parity)."
+    fields:
+      - { name: slot, type: u8 }
+      - { name: base_item_id, type: u32 }
+      - { name: quantity, type: u32 }
+      - { name: instance_id, type: "option<u64>" }
+      - { name: quality_tier, type: u8 }
+
+  InventorySnapshot:
+    kind: record
+    doc: "Synchronized bag, equipment, and compiled primary attributes for a character."
+    fields:
+      - { name: character_id, type: uuid }
+      - { name: bag_slots, type: "vec<InventorySlot>", max_len: 256 }
+      - { name: equipment_slots, type: "vec<InventorySlot>", max_len: 32 }
+      - { name: bag_capacity, type: u8 }
+      - { name: primary_attributes, type: PrimaryAttributes }
+
+  ResolvedAffix:
+    kind: record
+    doc: "Resolved item affix detail returned by InspectItem."
+    fields:
+      - { name: affix_id, type: u16 }
+      - { name: tier, type: u8 }
+      - { name: slot_type, type: string, max_len: 16 }
+      - { name: display_text, type: string, max_len: 128 }
+
+  DurabilityInfo:
+    kind: record
+    doc: "Current and maximum durability for degradable equipment."
+    fields:
+      - { name: current, type: u16 }
+      - { name: max, type: u16 }
+
+  ItemDetail:
+    kind: record
+    doc: "Full item instance inspection payload."
+    fields:
+      - { name: base_item_id, type: u32 }
+      - { name: instance_id, type: u64 }
+      - { name: quality_tier, type: u8 }
+      - { name: affixes, type: "vec<ResolvedAffix>", max_len: 16 }
+      - { name: durability, type: "option<DurabilityInfo>" }
+
+  RepairResult:
+    kind: record
+    doc: "Outcome of repairing one or all equipped items."
+    fields:
+      - { name: items_repaired, type: u8 }
+      - { name: total_cost_gold, type: u64 }
+
+  PartyMember:
+    kind: record
+    doc: "Member summary for party frame synchronization."
+    fields:
+      - { name: character_id, type: uuid }
+      - { name: character_name, type: string, max_len: 64 }
+      - { name: level, type: u16 }
+      - { name: role, type: PartyRole }
+      - { name: is_online, type: bool }
+      - { name: current_hp_pct, type: u8 }
+      - { name: current_resource_pct, type: u8 }
+
+  PartySnapshot:
+    kind: record
+    doc: "Full party roster and settings snapshot."
+    fields:
+      - { name: party_id, type: uuid }
+      - { name: leader_id, type: uuid }
+      - { name: loot_mode, type: PartyLootMode }
+      - { name: members, type: "vec<PartyMember>", max_len: 32 }
+
+  GuildMemberEntry:
+    kind: record
+    doc: "Single roster row within a GuildSnapshot."
+    fields:
+      - { name: character_id, type: uuid }
+      - { name: character_name, type: string, max_len: 64 }
+      - { name: rank, type: string, max_len: 32 }
+      - { name: level, type: u16 }
+      - { name: is_online, type: bool }
+      - { name: last_seen_unix_s, type: u64 }
+
+  GuildRankInfo:
+    kind: record
+    doc: "Guild rank metadata and assigned permission flags."
+    fields:
+      - { name: rank_name, type: string, max_len: 32 }
+      - { name: ordinal, type: u8 }
+      - { name: permissions, type: "vec<GuildPermission>", max_len: 32 }
+
+  GuildBankTabInfo:
+    kind: record
+    doc: "Guild bank tab contents reusing InventorySlot entries."
+    fields:
+      - { name: tab_index, type: u8 }
+      - { name: tab_name, type: string, max_len: 32 }
+      - { name: slots, type: "vec<InventorySlot>", max_len: 128 }
+
+  GuildSnapshot:
+    kind: record
+    doc: "Guild roster, ranks, settings, and bank tab snapshot (bounded so worst-case GuildSync fits <= 65000 B EdgeEnvelope::MetaResponse.payload)."
+    fields:
+      - { name: guild_id, type: uuid }
+      - { name: guild_name, type: string, max_len: 64 }
+      - { name: leader_id, type: uuid }
+      - { name: motd, type: string, max_len: 256 }
+      - { name: member_count, type: u16 }
+      - { name: ranks, type: "vec<GuildRankInfo>", max_len: 16 }
+      - { name: members, type: "vec<GuildMemberEntry>", max_len: 200 }
+      - { name: bank_tabs, type: "vec<GuildBankTabInfo>", max_len: 8 }
+
+  FriendEntry:
+    kind: record
+    doc: "Friend, blocked player, or pending friend-request entry."
+    fields:
+      - { name: character_id, type: uuid }
+      - { name: character_name, type: string, max_len: 64 }
+      - { name: is_online, type: bool }
+      - { name: current_zone, type: "option<string>", max_len: 64 }
+
+  FriendsSnapshot:
+    kind: record
+    doc: "Complete social relationship snapshot for a character (bounded so worst-case FriendsSync fits <= 65000 B EdgeEnvelope::MetaResponse.payload)."
+    fields:
+      - { name: friends, type: "vec<FriendEntry>", max_len: 128 }
+      - { name: blocked, type: "vec<FriendEntry>", max_len: 128 }
+      - { name: pending_sent, type: "vec<FriendEntry>", max_len: 64 }
+      - { name: pending_received, type: "vec<FriendEntry>", max_len: 64 }
+
+  ArpgMetaErrorCode:
+    kind: enum
+    tag_type: u16
+    doc: "Deterministic error codes returned for failed ARPG Meta lane requests."
+    variants:
+      - { id: 0, name: InvalidRequest }
+      - { id: 1, name: Unauthorized }
+      - { id: 2, name: NotFound }
+      - { id: 3, name: Conflict }
+      - { id: 4, name: InsufficientFunds }
+      - { id: 5, name: InventoryFull }
+      - { id: 6, name: RateLimited }
+      - { id: 7, name: Muted }
+      - { id: 8, name: InternalError }
+
+  ArpgMetaError:
+    kind: record
+    doc: "Structured error payload returned by ARPG Meta services."
+    fields:
+      - { name: code, type: ArpgMetaErrorCode }
+      - { name: message, type: string, max_len: 256 }
+
+  RecoveryInboxEntry:
+    kind: record
+    doc: "Single bounded recovery inbox item summary (paginated in <= 100-entry key-ordered windows filtering expired rows per T3-09)."
+    fields:
+      - { name: entry_id, type: uuid }
+      - { name: item_id, type: u32 }
+      - { name: instance_id, type: "option<u64>", doc: "Preserved positive 63-bit item instance ID for equipment/affixed items (None for stackables)." }
+      - { name: quantity, type: u32 }
+      - { name: reason, type: string, max_len: 32 }
+      - { name: expires_unix_s, type: u64 }
+      - { name: claimed, type: bool }
+
+  ArpgMetaRequest:
+    kind: enum
+    tag_type: u16
+    doc: "The 40 ARPG-owned Meta lane requests forwarded opaquely by the engine Edge Node (ADR-0003 §6.5). Excludes RequestLogout, which is engine-owned (0x0002 / engine.logout)."
+    variants:
+      # --- Chat (3) ---
+      - id: 0
+        name: SendChatMessage
+        fields:
+          - { name: channel, type: string, max_len: 64 }
+          - { name: text, type: string, max_len: 512 }
+      - id: 1
+        name: JoinChannel
+        fields:
+          - { name: channel, type: string, max_len: 64 }
+      - id: 2
+        name: LeaveChannel
+        fields:
+          - { name: channel, type: string, max_len: 64 }
+
+      # --- Inventory (6) ---
+      - id: 3
+        name: MoveInventoryItem
+        fields:
+          - { name: from_slot, type: u8 }
+          - { name: to_slot, type: u8 }
+      - id: 4
+        name: EquipItem
+        fields:
+          - { name: bag_slot, type: u8 }
+          - { name: equipment_slot, type: string, max_len: 32 }
+      - id: 5
+        name: UnequipItem
+        fields:
+          - { name: equipment_slot, type: string, max_len: 32 }
+          - { name: bag_slot, type: u8 }
+      - id: 6
+        name: InspectItem
+        fields:
+          - { name: slot, type: u8 }
+      - id: 7
+        name: RepairItem
+        fields:
+          - { name: slot, type: u8 }
+      - id: 8
+        name: RepairAllItems
+
+      # --- Loot (2) ---
+      - id: 9
+        name: LootVote
+        fields:
+          - { name: drop_id, type: uuid }
+          - { name: vote, type: LootVoteChoice }
+      - id: 10
+        name: AssignLoot
+        fields:
+          - { name: drop_id, type: uuid }
+          - { name: target_character_id, type: uuid }
+
+      # --- Party (7) ---
+      - id: 11
+        name: InviteToParty
+        fields:
+          - { name: target_character_name, type: string, max_len: 64 }
+      - id: 12
+        name: RespondToPartyInvite
+        fields:
+          - { name: from_character_id, type: uuid }
+          - { name: accepted, type: bool }
+      - id: 13
+        name: LeaveParty
+      - id: 14
+        name: KickFromParty
+        fields:
+          - { name: target_character_id, type: uuid }
+      - id: 15
+        name: PromotePartyLeader
+        fields:
+          - { name: target_character_id, type: uuid }
+      - id: 16
+        name: SetPartyLootMode
+        fields:
+          - { name: mode, type: PartyLootMode }
+      - id: 17
+        name: SetPartyRole
+        fields:
+          - { name: target_character_id, type: uuid }
+          - { name: role, type: PartyRole }
+
+      # --- Guild (11) ---
+      - id: 18
+        name: CreateGuild
+        fields:
+          - { name: guild_name, type: string, max_len: 64 }
+      - id: 19
+        name: InviteToGuild
+        fields:
+          - { name: target_character_name, type: string, max_len: 64 }
+      - id: 20
+        name: RespondToGuildInvite
+        fields:
+          - { name: guild_id, type: uuid }
+          - { name: accepted, type: bool }
+      - id: 21
+        name: LeaveGuild
+      - id: 22
+        name: KickFromGuild
+        fields:
+          - { name: target_character_id, type: uuid }
+      - id: 23
+        name: SetGuildRank
+        fields:
+          - { name: target_character_id, type: uuid }
+          - { name: rank, type: string, max_len: 32 }
+      - id: 24
+        name: SetGuildRankPermissions
+        fields:
+          - { name: rank, type: string, max_len: 32 }
+          - { name: permissions, type: "vec<GuildPermission>", max_len: 32 }
+      - id: 25
+        name: GuildBankDeposit
+        fields:
+          - { name: bag_slot, type: u8 }
+      - id: 26
+        name: GuildBankWithdraw
+        fields:
+          - { name: bank_tab, type: u8 }
+          - { name: bank_slot, type: u8 }
+      - id: 27
+        name: SetGuildMotd
+        fields:
+          - { name: text, type: string, max_len: 256 }
+      - id: 28
+        name: DisbandGuild
+
+      # --- Friends (3) ---
+      - id: 29
+        name: SendFriendRequest
+        fields:
+          - { name: target_character_name, type: string, max_len: 64 }
+      - id: 30
+        name: RespondToFriendRequest
+        fields:
+          - { name: from_character_id, type: uuid }
+          - { name: accepted, type: bool }
+      - id: 31
+        name: RemoveFriend
+        fields:
+          - { name: target_character_id, type: uuid }
+
+      # --- Moderation (3) ---
+      - id: 32
+        name: BlockPlayer
+        fields:
+          - { name: target_character_name, type: string, max_len: 64 }
+      - id: 33
+        name: UnblockPlayer
+        fields:
+          - { name: target_character_id, type: uuid }
+      - id: 34
+        name: ReportPlayer
+        fields:
+          - { name: target_character_name, type: string, max_len: 64 }
+          - { name: reason, type: ReportReason }
+          - { name: details, type: string, max_len: 512 }
+
+      # --- LFG / Matchmaking & Recovery Inbox (5) ---
+      - id: 35
+        name: LfgEnqueue
+        fields:
+          - { name: activity, type: LfgActivity }
+          - { name: role, type: PartyRole }
+      - id: 36
+        name: LfgDequeue
+      - id: 37
+        name: LfgRespondReadyCheck
+        fields:
+          - { name: ready_check_id, type: uuid }
+          - { name: accept, type: bool }
+      - id: 38
+        name: ListRecoveryInbox
+        doc: "Key-based cursor pagination over unclaimed non-expired entries sorted by ascending entry_id (resumes at entry_id > cursor_entry_id even if cursor row was claimed)."
+        fields:
+          - { name: cursor_entry_id, type: "option<uuid>" }
+          - { name: limit, type: u16 }
+      - id: 39
+        name: ClaimRecoveryInboxEntry
+        fields:
+          - { name: entry_id, type: uuid }
+
+  ArpgMetaResponse:
+    kind: enum
+    tag_type: u16
+    doc: "ARPG Meta service responses carried opaquely inside EdgeEnvelope::MetaResponse.payload."
+    variants:
+      # --- Chat ---
+      - id: 0
+        name: ChatReceived
+        fields:
+          - { name: channel, type: string, max_len: 64 }
+          - { name: sender, type: string, max_len: 64 }
+          - { name: text, type: string, max_len: 512 }
+      - id: 1
+        name: ChatError
+        fields:
+          - { name: reason, type: string, max_len: 256 }
+      - id: 2
+        name: ChannelJoined
+        fields:
+          - { name: channel, type: string, max_len: 64 }
+      - id: 3
+        name: ChannelLeft
+        fields:
+          - { name: channel, type: string, max_len: 64 }
+
+      # --- Inventory ---
+      - id: 4
+        name: InventorySync
+        fields:
+          - { name: snapshot, type: InventorySnapshot }
+      - id: 5
+        name: ItemDetailResponse
+        fields:
+          - { name: detail, type: ItemDetail }
+      - id: 6
+        name: RepairComplete
+        fields:
+          - { name: result, type: RepairResult }
+
+      # --- Loot ---
+      - id: 7
+        name: LootVotePrompt
+        fields:
+          - { name: drop_id, type: uuid }
+          - { name: base_item_id, type: u32 }
+          - { name: quality_tier, type: u8 }
+          - { name: timeout_seconds, type: u8 }
+      - id: 8
+        name: LootVoteResult
+        fields:
+          - { name: drop_id, type: uuid }
+          - { name: winner_name, type: string, max_len: 64 }
+          - { name: winning_vote, type: string, max_len: 16 }
+      - id: 9
+        name: LootAssigned
+        fields:
+          - { name: drop_id, type: uuid }
+          - { name: assigned_to_name, type: string, max_len: 64 }
+
+      # --- Party ---
+      - id: 10
+        name: PartyInviteReceived
+        fields:
+          - { name: from_name, type: string, max_len: 64 }
+          - { name: from_character_id, type: uuid }
+      - id: 11
+        name: PartySync
+        fields:
+          - { name: snapshot, type: PartySnapshot }
+      - id: 12
+        name: PartyDisbanded
+
+      # --- Guild ---
+      - id: 13
+        name: GuildInviteReceived
+        fields:
+          - { name: guild_name, type: string, max_len: 64 }
+          - { name: from_name, type: string, max_len: 64 }
+          - { name: guild_id, type: uuid }
+      - id: 14
+        name: GuildSync
+        fields:
+          - { name: snapshot, type: GuildSnapshot }
+      - id: 15
+        name: GuildMotdUpdated
+        fields:
+          - { name: text, type: string, max_len: 256 }
+      - id: 16
+        name: GuildDisbanded
+
+      # --- Friends ---
+      - id: 17
+        name: FriendRequestReceived
+        fields:
+          - { name: from_name, type: string, max_len: 64 }
+          - { name: from_character_id, type: uuid }
+      - id: 18
+        name: FriendsSync
+        fields:
+          - { name: snapshot, type: FriendsSnapshot }
+
+      # --- LFG & Recovery ---
+      - id: 19
+        name: LfgMatchFound
+        fields:
+          - { name: activity, type: LfgActivity }
+          - { name: party_id, type: uuid }
+      - id: 20
+        name: LfgQueueUpdate
+        fields:
+          - { name: position, type: u32 }
+          - { name: estimated_wait_seconds, type: u32 }
+      - id: 21
+        name: LfgReadyCheckPrompt
+        fields:
+          - { name: ready_check_id, type: uuid }
+          - { name: activity, type: LfgActivity }
+          - { name: timeout_seconds, type: u8 }
+      - id: 22
+        name: RecoveryInboxSync
+        fields:
+          - { name: entries, type: "vec<RecoveryInboxEntry>", max_len: 100 }
+          - { name: next_cursor, type: "option<uuid>" }
+          - { name: total_unclaimed, type: u32 }
+
+      # --- Moderation ---
+      - id: 23
+        name: PlayerMuted
+        fields:
+          - { name: until_unix_s, type: u64 }
+          - { name: reason, type: string, max_len: 256 }
+      - id: 24
+        name: ReportAcknowledged
+        fields:
+          - { name: report_id, type: uuid }
+
+      # --- General / Error ---
+      - id: 25
+        name: SystemAlert
+        fields:
+          - { name: message, type: string, max_len: 256 }
+      - id: 26
+        name: Error
+        fields:
+          - { name: error, type: ArpgMetaError }

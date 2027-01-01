@@ -1,0 +1,702 @@
+{
+  "schema_version": 1,
+  "profile": "arbiter",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "prepare_shadow_ttl_ticks": 420,
+  "commit_ack_retry_ticks": 180,
+  "rudp_retransmit_timeout_ticks": 180,
+  "completed_handoff_cache_ttl_ticks": 1200,
+  "completed_handoff_cache_skew_guard_ticks": 30,
+  "cases": [
+    {
+      "name": "timely_ack_commit_promoted",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 606,
+      "commit_arrival_tick": 608,
+      "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": null,
+      "peer_committed": null,
+      "controller_probe_tick": null,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "CommitPromoted",
+        "peer_status": "Committed",
+        "commit_ack_status": "Committed",
+        "commit_ack_accepted": true,
+        "final_owner": "Receiver",
+        "session_reconnect_required": false,
+        "effective_commit_tick": 607
+      }
+    },
+    {
+      "name": "boundary_exact_lease_commits",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 847,
+      "commit_arrival_tick": 848,
+      "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": null,
+      "peer_committed": null,
+      "controller_probe_tick": null,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "CommitPromoted",
+        "peer_status": "Committed",
+        "commit_ack_status": "Committed",
+        "commit_ack_accepted": true,
+        "final_owner": "Receiver",
+        "session_reconnect_required": false,
+        "effective_commit_tick": 847
+      }
+    },
+    {
+      "name": "late_ack_aborts_insufficient_lease",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 848,
+      "commit_arrival_tick": null,
+      "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": null,
+      "peer_committed": null,
+      "controller_probe_tick": null,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "AbortInsufficientLease",
+        "peer_status": null,
+        "commit_ack_status": null,
+        "commit_ack_accepted": null,
+        "final_owner": "Sender",
+        "session_reconnect_required": false
+      }
+    },
+    {
+      "name": "expired_shadow_live_receiver_rollback",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 847,
+      "commit_arrival_tick": 1028,
+      "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": null,
+      "peer_committed": null,
+      "controller_probe_tick": null,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "RolledBackOnReject",
+        "peer_status": "NotCommitted",
+        "commit_ack_status": "NotCommitted",
+        "commit_ack_accepted": false,
+        "final_owner": "Sender",
+        "session_reconnect_required": false
+      }
+    },
+    {
+      "name": "unknown_handoff_live_receiver_rollback",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 606,
+      "commit_arrival_tick": 610,
+      "receiver_knows_handoff": false,
+      "receiver_alive": true,
+      "retry_recovery_tick": null,
+      "peer_committed": null,
+      "controller_probe_tick": null,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "RolledBackOnReject",
+        "peer_status": "NotCommitted",
+        "commit_ack_status": "NotCommitted",
+        "commit_ack_accepted": false,
+        "final_owner": "Sender",
+        "session_reconnect_required": false
+      }
+    },
+    {
+      "name": "timeout_no_ack",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": null,
+      "commit_arrival_tick": null,
+      "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": null,
+      "peer_committed": null,
+      "controller_probe_tick": null,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "TimeoutNoAck",
+        "peer_status": null,
+        "commit_ack_status": null,
+        "commit_ack_accepted": null,
+        "final_owner": "Sender",
+        "session_reconnect_required": false
+      }
+    },
+    {
+      "name": "commit_lost_receiver_dead_discarded",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 606,
+      "commit_arrival_tick": null,
+      "receiver_knows_handoff": true,
+      "receiver_alive": false,
+      "retry_recovery_tick": null,
+      "peer_committed": null,
+      "controller_probe_tick": 788,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "DiscardedOnReceiverCrash",
+        "peer_status": "ReceiverDead",
+        "commit_ack_status": null,
+        "commit_ack_accepted": null,
+        "final_owner": "Discarded",
+        "session_reconnect_required": true
+      }
+    },
+    {
+      "name": "commit_lost_receiver_alive_recovers_before_expiry",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 606,
+      "commit_arrival_tick": null,
+      "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": 800,
+      "peer_committed": null,
+      "controller_probe_tick": 820,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "CommitPromoted",
+        "peer_status": "Committed",
+        "commit_ack_status": "Committed",
+        "commit_ack_accepted": true,
+        "final_owner": "Receiver",
+        "session_reconnect_required": false,
+        "effective_commit_tick": 607
+      }
+    },
+    {
+      "name": "commit_lost_receiver_alive_recovers_after_probe_before_expiry",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 606,
+      "commit_arrival_tick": null,
+      "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": 850,
+      "peer_committed": null,
+      "controller_probe_tick": 820,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "RolledBackOnRejectViaControllerProbe",
+        "peer_status": "NotCommitted",
+        "commit_ack_status": "NotCommitted",
+        "commit_ack_accepted": false,
+        "final_owner": "Sender",
+        "session_reconnect_required": false
+      }
+    },
+    {
+      "name": "commit_lost_receiver_alive_recovers_after_expiry",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 606,
+      "commit_arrival_tick": null,
+      "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": 1050,
+      "peer_committed": null,
+      "controller_probe_tick": 1060,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "RolledBackOnReject",
+        "peer_status": "NotCommitted",
+        "commit_ack_status": "NotCommitted",
+        "commit_ack_accepted": false,
+        "final_owner": "Sender",
+        "session_reconnect_required": false
+      }
+    },
+    {
+      "name": "commit_link_severed_controller_probe_committed",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 606,
+      "commit_arrival_tick": null,
+      "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": null,
+      "peer_committed": true,
+      "controller_probe_tick": 788,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "CommitPromotedViaControllerProbe",
+        "peer_status": "Committed",
+        "commit_ack_status": "Committed",
+        "commit_ack_accepted": true,
+        "final_owner": "Receiver",
+        "session_reconnect_required": false,
+        "effective_commit_tick": 607
+      }
+    },
+    {
+      "name": "commit_link_severed_controller_probe_not_committed",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 606,
+      "commit_arrival_tick": null,
+      "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": null,
+      "peer_committed": false,
+      "controller_probe_tick": 788,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "RolledBackOnRejectViaControllerProbe",
+        "peer_status": "NotCommitted",
+        "commit_ack_status": "NotCommitted",
+        "commit_ack_accepted": false,
+        "final_owner": "Sender",
+        "session_reconnect_required": false
+      }
+    },
+    {
+      "name": "commit_probe_after_cache_ttl_returns_unknown",
+      "source_tick": 605,
+      "commit_tick": 607,
+      "ack_arrival_tick": 606,
+      "commit_arrival_tick": null,
+      "receiver_knows_handoff": true,
+      "receiver_alive": true,
+      "retry_recovery_tick": null,
+      "peer_committed": null,
+      "controller_probe_tick": 1808,
+      "expected": {
+        "prepare_expiry_tick": 1027,
+        "sender_action": "DiscardedOnUnknown",
+        "peer_status": "Unknown",
+        "commit_ack_status": "Unknown",
+        "commit_ack_accepted": null,
+        "final_owner": "Discarded",
+        "session_reconnect_required": true
+      }
+    }
+  ],
+  "late_direct_commit_unknown_case": {
+    "input": {
+      "handoff_id": "55555555-6666-4777-8888-999999999930",
+      "handoff_seq": 3,
+      "entity_id": 10,
+      "commit_tick": 100,
+      "ack_arrival_tick": 100,
+      "commit_arrival_tick": 1301,
+      "receiver_knows_handoff": true,
+      "receiver_alive": true
+    },
+    "expected": {
+      "prepare_expiry_tick": 520,
+      "sender_action": "DiscardedOnUnknown",
+      "peer_status": "Unknown",
+      "commit_ack_status": "Unknown",
+      "commit_ack_accepted": null,
+      "final_owner": "Discarded",
+      "session_reconnect_required": true,
+      "probe_reply_status": null,
+      "probe_reply_committed": null,
+      "tombstone_written": false,
+      "delayed_commit_ack_accepted": null,
+      "sender_owns": false,
+      "receiver_owns": false,
+      "dual_ownership": false
+    }
+  },
+  "delayed_ack_effective_commit_tick_cases": [
+    {
+      "name": "delayed_ack_200_inside_window_1369_not_committed",
+      "input": {
+        "handoff_id": "55555555-6666-4777-8888-999999999931",
+        "handoff_seq": 3,
+        "entity_id": 10,
+        "commit_tick": 100,
+        "ack_arrival_tick": 200,
+        "commit_arrival_tick": 1369,
+        "receiver_knows_handoff": false,
+        "receiver_alive": true
+      },
+      "expected": {
+        "prepare_expiry_tick": 520,
+        "sender_action": "RolledBackOnReject",
+        "peer_status": "NotCommitted",
+        "commit_ack_status": "NotCommitted",
+        "commit_ack_accepted": false,
+        "final_owner": "Sender",
+        "session_reconnect_required": false,
+        "probe_reply_status": null,
+        "probe_reply_committed": null,
+        "tombstone_written": true,
+        "delayed_commit_ack_accepted": false,
+        "sender_owns": true,
+        "receiver_owns": false,
+        "dual_ownership": false
+      }
+    },
+    {
+      "name": "delayed_ack_200_at_cutoff_1370_unknown",
+      "input": {
+        "handoff_id": "55555555-6666-4777-8888-999999999932",
+        "handoff_seq": 3,
+        "entity_id": 10,
+        "commit_tick": 100,
+        "ack_arrival_tick": 200,
+        "commit_arrival_tick": 1370,
+        "receiver_knows_handoff": false,
+        "receiver_alive": true
+      },
+      "expected": {
+        "prepare_expiry_tick": 520,
+        "sender_action": "DiscardedOnUnknown",
+        "peer_status": "Unknown",
+        "commit_ack_status": "Unknown",
+        "commit_ack_accepted": null,
+        "final_owner": "Discarded",
+        "session_reconnect_required": true,
+        "probe_reply_status": null,
+        "probe_reply_committed": null,
+        "tombstone_written": false,
+        "delayed_commit_ack_accepted": null,
+        "sender_owns": false,
+        "receiver_owns": false,
+        "dual_ownership": false
+      }
+    }
+  ],
+  "probe_commit_race_cases": [
+    {
+      "name": "probe_before_same_tick_delayed_commit_fences_shadow",
+      "input": {
+        "handoff_id": "55555555-6666-4777-8888-999999999901",
+        "handoff_seq": 3,
+        "commit_tick": 100,
+        "probe_arrival_tick": 281,
+        "delayed_commit_arrival_tick": 281,
+        "atomic_abort_tombstone": true
+      },
+      "expected": {
+        "prepare_expiry_tick": 520,
+        "probe_reply_status": "NotCommitted",
+        "probe_reply_committed": false,
+        "tombstone_written": true,
+        "delayed_commit_ack_accepted": false,
+        "sender_owns": true,
+        "receiver_owns": false,
+        "dual_ownership": false
+      }
+    },
+    {
+      "name": "probe_before_later_delayed_commit_within_shadow_ttl",
+      "input": {
+        "handoff_id": "55555555-6666-4777-8888-999999999902",
+        "handoff_seq": 4,
+        "commit_tick": 100,
+        "probe_arrival_tick": 281,
+        "delayed_commit_arrival_tick": 400,
+        "atomic_abort_tombstone": true
+      },
+      "expected": {
+        "prepare_expiry_tick": 520,
+        "probe_reply_status": "NotCommitted",
+        "probe_reply_committed": false,
+        "tombstone_written": true,
+        "delayed_commit_ack_accepted": false,
+        "sender_owns": true,
+        "receiver_owns": false,
+        "dual_ownership": false
+      }
+    }
+  ],
+  "handoff_merge_successor_cases": [
+    {
+      "name": "a_commits_to_b_merges_into_c_recycled_confirmed_via_cache",
+      "input": {
+        "handoff_id": "55555555-6666-4777-8888-999999999910",
+        "handoff_seq": 7,
+        "entity_id": 42,
+        "initial_peer_arbiter_id": 2,
+        "merged_successors": [
+          {
+            "retired": 2,
+            "absorbing": 3,
+            "merged_at_tick": 700
+          }
+        ],
+        "live_arbiters": [
+          1,
+          3
+        ],
+        "recycled_arbiters": [
+          2
+        ],
+        "query_tick": 900,
+        "target_live_ownership": {},
+        "target_completed_handoffs": {
+          "3": {
+            "55555555-6666-4777-8888-999999999910": {
+              "handoff_seq": 7,
+              "commit_tick": 650,
+              "completed_tick": 650,
+              "accepted": true
+            }
+          }
+        }
+      },
+      "expected": {
+        "resolved_peer_arbiter_id": 3,
+        "hop_chain": [
+          2,
+          3
+        ],
+        "probed_recycled_arbiter": false,
+        "peer_status": "Committed",
+        "final_owner": "Arbiter_3",
+        "confirmed_via": "completed_handoffs",
+        "dual_ownership": false
+      }
+    },
+    {
+      "name": "transitive_b_to_c_to_d_confirmed_via_live_ownership",
+      "input": {
+        "handoff_id": "55555555-6666-4777-8888-999999999911",
+        "handoff_seq": 8,
+        "entity_id": 43,
+        "initial_peer_arbiter_id": 2,
+        "merged_successors": [
+          {
+            "retired": 2,
+            "absorbing": 3,
+            "merged_at_tick": 700
+          },
+          {
+            "retired": 3,
+            "absorbing": 4,
+            "merged_at_tick": 800
+          }
+        ],
+        "live_arbiters": [
+          1,
+          4
+        ],
+        "recycled_arbiters": [
+          2,
+          3
+        ],
+        "query_tick": 950,
+        "target_live_ownership": {
+          "4": {
+            "43": 8
+          }
+        },
+        "target_completed_handoffs": {}
+      },
+      "expected": {
+        "resolved_peer_arbiter_id": 4,
+        "hop_chain": [
+          2,
+          3,
+          4
+        ],
+        "probed_recycled_arbiter": false,
+        "peer_status": "Committed",
+        "final_owner": "Arbiter_4",
+        "confirmed_via": "live_ownership",
+        "dual_ownership": false
+      }
+    },
+    {
+      "name": "recycled_without_successor_returns_receiver_dead",
+      "input": {
+        "handoff_id": "55555555-6666-4777-8888-999999999912",
+        "handoff_seq": 9,
+        "entity_id": 44,
+        "initial_peer_arbiter_id": 2,
+        "merged_successors": [],
+        "live_arbiters": [
+          1
+        ],
+        "recycled_arbiters": [
+          2
+        ],
+        "query_tick": 950,
+        "target_live_ownership": {},
+        "target_completed_handoffs": {}
+      },
+      "expected": {
+        "resolved_peer_arbiter_id": null,
+        "hop_chain": [
+          2
+        ],
+        "probed_recycled_arbiter": false,
+        "peer_status": "ReceiverDead",
+        "final_owner": "Discarded",
+        "dual_ownership": false
+      }
+    }
+  ],
+  "merge_source_frozen_third_party_case": {
+    "input": {
+      "entity_id": 88,
+      "handoff_id": "55555555-6666-4777-8888-999999999920",
+      "handoff_seq": 5,
+      "freeze_tick": 700,
+      "inbound_prepare_tick": 701,
+      "inbound_commit_tick": 702
+    },
+    "expected": {
+      "entity_id": 88,
+      "handoff_id": "55555555-6666-4777-8888-999999999920",
+      "handoff_seq": 5,
+      "inbound_aborted_on_freeze": true,
+      "prepare_reply": {
+        "accepted": false,
+        "reject_reason": "TopologyMismatch"
+      },
+      "commit_ack_accepted": false,
+      "lost_entity": false,
+      "dual_ownership": false,
+      "final_owner": "ThirdPartySender"
+    }
+  },
+  "completed_handoffs_cache_full_cases": [
+    {
+      "name": "full_unexpired_rejects_cache_full",
+      "input": {
+        "max_entries": 4,
+        "ttl_ticks": 1200,
+        "skew_guard_ticks": 30,
+        "existing_completed_ticks": [
+          100,
+          200,
+          300,
+          400
+        ],
+        "prepare_tick": 1330
+      },
+      "expected": {
+        "evicted_expired_count": 0,
+        "remaining_unexpired_count": 4,
+        "prepare_accepted": false,
+        "reject_reason": "CacheFull"
+      }
+    },
+    {
+      "name": "ttl_expired_evicts_and_accepts",
+      "input": {
+        "max_entries": 4,
+        "ttl_ticks": 1200,
+        "skew_guard_ticks": 30,
+        "existing_completed_ticks": [
+          100,
+          200,
+          300,
+          400
+        ],
+        "prepare_tick": 1331
+      },
+      "expected": {
+        "evicted_expired_count": 1,
+        "remaining_unexpired_count": 3,
+        "prepare_accepted": true,
+        "reject_reason": "None"
+      }
+    }
+  ],
+  "atomic_commit_skew_rejection_cases": [
+    {
+      "name": "ledger_impact_tick_116_rejected_atomic",
+      "input": {
+        "handoff_id": "55555555-6666-4777-8888-999999999941",
+        "handoff_seq": 4,
+        "entity_id": 99,
+        "receiver_tick": 100,
+        "commit_tick": 100,
+        "recent_ledger_keys": [
+          [
+            "12345678-0000-4000-8000-000000000010",
+            99,
+            100,
+            0
+          ],
+          [
+            "12345678-0000-4000-8000-000000000011",
+            99,
+            116,
+            0
+          ]
+        ],
+        "event_dedupe_entries": [
+          {
+            "event_id": "99999999-0000-4000-8000-000000009901",
+            "entity_id": 99,
+            "recorded_tick": 100,
+            "issued_tick": 100,
+            "outcome_code": 0
+          }
+        ],
+        "buffered_proposals": 2
+      },
+      "expected": {
+        "commit_ack_status": "NotCommitted",
+        "rejected_reason": "ClockSkewExceeded",
+        "shadow_purged": true,
+        "abort_tombstone_written": true,
+        "buffered_proposals_rejected_topology_changed": 2,
+        "receiver_owns_entity": false,
+        "ledger_entries_after": 0,
+        "dedupe_entries_after": 0,
+        "zero_state_mutation": true
+      }
+    },
+    {
+      "name": "event_dedupe_issued_tick_116_rejected_atomic",
+      "input": {
+        "handoff_id": "55555555-6666-4777-8888-999999999942",
+        "handoff_seq": 4,
+        "entity_id": 99,
+        "receiver_tick": 100,
+        "commit_tick": 100,
+        "recent_ledger_keys": [
+          [
+            "12345678-0000-4000-8000-000000000010",
+            99,
+            100,
+            0
+          ]
+        ],
+        "event_dedupe_entries": [
+          {
+            "event_id": "99999999-0000-4000-8000-000000009902",
+            "entity_id": 99,
+            "recorded_tick": 100,
+            "issued_tick": 116,
+            "outcome_code": 0
+          }
+        ],
+        "buffered_proposals": 3
+      },
+      "expected": {
+        "commit_ack_status": "NotCommitted",
+        "rejected_reason": "ClockSkewExceeded",
+        "shadow_purged": true,
+        "abort_tombstone_written": true,
+        "buffered_proposals_rejected_topology_changed": 3,
+        "receiver_owns_entity": false,
+        "ledger_entries_after": 0,
+        "dedupe_entries_after": 0,
+        "zero_state_mutation": true
+      }
+    }
+  ]
+}

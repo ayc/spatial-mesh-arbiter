@@ -1,0 +1,333 @@
+namespace sma.core.fixed_math
+
+// Pure zero-effect Q32.32 fixed-point math implementing ADR-0001.
+// Invariants:
+//   - DET-01: Zero f32/f64 types anywhere in simulation math.
+//   - DET-03 / NO-IO-01: Every function omits `needs` (empty effect set).
+//   - Saturation safety: No reliance on Blood overflow traps or `requires`/`ensures` traps.
+
+const I64_MAX_U64: u64 = 9223372036854775807
+const I64_SIGN_BIT: u64 = 9223372036854775808
+const MAX_WHOLE_MAG: u64 = 2147483648
+const TEN_POW_18: u64 = 1000000000000000000
+const HALF_TEN_POW_18: u64 = 500000000000000000
+
+const BYTE_TAB: u8 = 9
+const BYTE_LF: u8 = 10
+const BYTE_CR: u8 = 13
+const BYTE_SPACE: u8 = 32
+const BYTE_PLUS: u8 = 43
+const BYTE_MINUS: u8 = 45
+const BYTE_DOT: u8 = 46
+const BYTE_ZERO: u8 = 48
+const BYTE_NINE: u8 = 57
+
+@derive(Copy, Eq)
+pub struct SimFixed {
+    pub raw: i64,
+}
+
+@derive(Copy, Eq)
+pub struct Vec2F {
+    pub x: SimFixed,
+    pub y: SimFixed,
+}
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub min: Vec2F,
+    pub max: Vec2F,
+}
+
+/// Exact conversion from `i32` to Q32.32 (`n << 32`).
+pub fn fx_from_i32(n: i32) -> SimFixed {
+    SimFixed { raw: n.to_i64() << 32 }
+}
+
+/// Converts Q32.32 to `i32` using arithmetic right shift (floor toward -inf),
+/// clamped to `[i32::MIN, i32::MAX]`.
+pub fn fx_to_i32_floor(a: SimFixed) -> i32 {
+    let shifted: i64 = a.raw >> 32
+    let min_i64: i64 = std.i32.MIN.to_i64()
+    let max_i64: i64 = std.i32.MAX.to_i64()
+    if shifted < min_i64 {
+        std.i32.MIN
+    } else if shifted > max_i64 {
+        std.i32.MAX
+    } else {
+        shifted.to_i32()
+    }
+}
+
+/// Saturating Q32.32 addition with explicit pre-operation bounds checks (no overflow trap).
+pub fn fx_add_sat(a: SimFixed, b: SimFixed) -> SimFixed {
+    if b.raw > 0 && a.raw > std.i64.MAX - b.raw {
+        SimFixed { raw: std.i64.MAX }
+    } else if b.raw < 0 && a.raw < std.i64.MIN - b.raw {
+        SimFixed { raw: std.i64.MIN }
+    } else {
+        SimFixed { raw: a.raw + b.raw }
+    }
+}
+
+/// Saturating Q32.32 subtraction with explicit pre-operation bounds checks (no overflow trap).
+pub fn fx_sub_sat(a: SimFixed, b: SimFixed) -> SimFixed {
+    if b.raw < 0 && a.raw > std.i64.MAX + b.raw {
+        SimFixed { raw: std.i64.MAX }
+    } else if b.raw > 0 && a.raw < std.i64.MIN + b.raw {
+        SimFixed { raw: std.i64.MIN }
+    } else {
+        SimFixed { raw: a.raw - b.raw }
+    }
+}
+
+/// Saturating Q32.32 multiplication: exact 128-bit product shifted right by 32
+/// (floor toward -inf), clamped to `[i64::MIN, i64::MAX]`.
+pub fn fx_mul_floor_sat(a: SimFixed, b: SimFixed) -> SimFixed {
+    let prod = sma.core.int128.i128_mul_i64(a.raw, b.raw)
+    SimFixed { raw: sma.core.int128.i128_shr32_floor_sat(prod) }
+}
+
+/// Saturating Q32.32 division: truncates toward zero, saturates on `/ 0` and overflow.
+pub fn fx_div_trunc_sat(a: SimFixed, b: SimFixed) -> SimFixed {
+    SimFixed { raw: sma.core.int128.i128_div_trunc_sat_i64(a.raw, b.raw) }
+}
+
+/// Clamps `x` to the closed interval `[lo, hi]`.
+pub fn fx_clamp(x: SimFixed, lo: SimFixed, hi: SimFixed) -> SimFixed {
+    if x.raw < lo.raw {
+        lo
+    } else if x.raw > hi.raw {
+        hi
+    } else {
+        x
+    }
+}
+
+/// Returns `0` for `a <= 0`; otherwise `floor(sqrt(u128(a) << 32))`.
+pub fn fx_sqrt_floor(a: SimFixed) -> SimFixed {
+    if a.raw <= 0 {
+        return SimFixed { raw: 0 }
+    }
+    let scaled = sma.core.int128.u128_shl(
+        sma.core.int128.U128 { hi: 0, lo: a.raw.to_u64() },
+        32,
+    )
+    SimFixed { raw: sma.core.int128.u128_isqrt(scaled).to_i64() }
+}
+
+/// Computes `clamp(isqrt(dx^2 + dy^2), 0, i64::MAX)` using exact `U128` arithmetic.
+/// `2 * (2^63)^2 = 2^127 <= U128::MAX`, so the sum never overflows.
+pub fn fx_hypot_floor(x: SimFixed, y: SimFixed) -> SimFixed {
+    let dx: u64 = sma.core.int128.i64_abs_to_u64(x.raw)
+    let dy: u64 = sma.core.int128.i64_abs_to_u64(y.raw)
+    let dx2 = sma.core.int128.u128_mul_u64(dx, dx)
+    let dy2 = sma.core.int128.u128_mul_u64(dy, dy)
+    let sum = sma.core.int128.u128_add(dx2, dy2)
+    let root: u64 = sma.core.int128.u128_isqrt(sum)
+    if root >= I64_MAX_U64 {
+        SimFixed { raw: std.i64.MAX }
+    } else {
+        SimFixed { raw: root.to_i64() }
+    }
+}
+
+/// Repeated `fx_mul_floor_sat` (`exp == 0` returns `fx_from_i32(1)`).
+pub fn fx_pow_u8(base: SimFixed, exp: u8) -> SimFixed {
+    loop (i: u8 = 0, acc: SimFixed = fx_from_i32(1)) {
+        if i >= exp {
+            break acc
+        }
+        continue(i + 1, fx_mul_floor_sat(acc, base))
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == BYTE_SPACE || b == BYTE_TAB || b == BYTE_LF || b == BYTE_CR
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= BYTE_ZERO && b <= BYTE_NINE
+}
+
+/// Parses a valid decimal string (optional whitespace, optional sign, optional `.`)
+/// into Q32.32 using exact integer-rational round-half-away-from-zero with zero floats.
+/// Clamps out-of-range values to `[i64::MIN, i64::MAX]`.
+/// Returns `0` on empty/malformed input (ADR-0001 §2.2 defines conversion over valid decimals).
+pub fn fx_parse_decimal(s: str) -> SimFixed {
+    let total_len: u64 = s.len()
+    let start: u64 = loop (i: u64 = 0) {
+        if i >= total_len || !is_ascii_ws(s.byte(i)) {
+            break i
+        }
+        continue(i + 1)
+    }
+    let end: u64 = loop (j: u64 = total_len) {
+        if j <= start || !is_ascii_ws(s.byte(j - 1)) {
+            break j
+        }
+        continue(j - 1)
+    }
+    if start >= end {
+        return SimFixed { raw: 0 }
+    }
+
+    let first: u8 = s.byte(start)
+    let neg: bool = first == BYTE_MINUS
+    let cursor0: u64 = if first == BYTE_MINUS || first == BYTE_PLUS {
+        start + 1
+    } else {
+        start
+    }
+    if cursor0 >= end {
+        return SimFixed { raw: 0 }
+    }
+
+    // Parse whole-number digits, saturating if magnitude reaches >= 2^31.
+    let whole_end: u64 = loop (i: u64 = cursor0) {
+        if i >= end || !is_ascii_digit(s.byte(i)) {
+            break i
+        }
+        continue(i + 1)
+    }
+    let whole_mag: u64 = loop (i: u64 = cursor0, acc: u64 = 0, overflowed: bool = false) {
+        if i >= whole_end {
+            break if overflowed { MAX_WHOLE_MAG + 1 } else { acc }
+        }
+        let d: u64 = (s.byte(i) - BYTE_ZERO).to_u64()
+        if overflowed || acc > (MAX_WHOLE_MAG - d) / 10 {
+            continue(i + 1, MAX_WHOLE_MAG + 1, true)
+        } else {
+            continue(i + 1, acc * 10 + d, false)
+        }
+    }
+
+    // Parse optional fractional part.
+    let frac_start: u64 = if whole_end < end && s.byte(whole_end) == BYTE_DOT {
+        whole_end + 1
+    } else {
+        whole_end
+    }
+    let has_dot: bool = frac_start != whole_end
+    if has_dot {
+        // Ensure no unexpected trailing non-digit characters follow the fractional digits.
+        let bad_after_dot: bool = loop (i: u64 = frac_start) {
+            if i >= end {
+                break false
+            }
+            if !is_ascii_digit(s.byte(i)) {
+                break true
+            }
+            continue(i + 1)
+        }
+        if bad_after_dot {
+            return SimFixed { raw: 0 }
+        }
+    } else if whole_end != end {
+        return SimFixed { raw: 0 }
+    }
+
+    // Early saturation when whole integer magnitude already exceeds 2^31 - 1.
+    if whole_mag > MAX_WHOLE_MAG {
+        return if neg {
+            SimFixed { raw: std.i64.MIN }
+        } else {
+            SimFixed { raw: std.i64.MAX }
+        }
+    }
+    if whole_mag == MAX_WHOLE_MAG {
+        // Positive 2^31 overflows i64::MAX; negative -2^31.0 is exact i64::MIN.
+        return if neg {
+            SimFixed { raw: std.i64.MIN }
+        } else {
+            SimFixed { raw: std.i64.MAX }
+        }
+    }
+
+    // Compute rounded fractional Q32.32 units in [0, 2^32] using exact integer arithmetic.
+    let frac_len: u64 = if has_dot { end - frac_start } else { 0 }
+    let frac_q: u64 = if frac_len == 0 {
+        0
+    } else if frac_len <= 18 {
+        // Exact rational: floor((frac_num * 2^32 + den / 2) / den) with den = 10^frac_len (even).
+        let frac_num: u64 = loop (i: u64 = frac_start, acc: u64 = 0) {
+            if i >= end {
+                break acc
+            }
+            let d: u64 = (s.byte(i) - BYTE_ZERO).to_u64()
+            continue(i + 1, acc * 10 + d)
+        }
+        let den: u64 = loop (k: u64 = 0, p: u64 = 1) {
+            if k >= frac_len {
+                break p
+            }
+            continue(k + 1, p * 10)
+        }
+        let scaled = sma.core.int128.u128_shl(
+            sma.core.int128.U128 { hi: 0, lo: frac_num },
+            32,
+        )
+        let half_den = sma.core.int128.U128 { hi: 0, lo: den / 2 }
+        let rounded_num = sma.core.int128.u128_add(scaled, half_den)
+        sma.core.int128.u128_div_u64(rounded_num, den).lo
+    } else {
+        // Exact round-half-away-from-zero for >18 fractional digits:
+        // 0.frac = f18 / 10^18 + s18 / 10^36 + eps / 10^36, where eps * 2^32 < 10^10 < 10^18.
+        // Thus floor((s18 * 2^32) / 10^18) captures the exact carry into the 10^-18 place,
+        // and the remainder cannot push r = (10^18 / 2 - 1) across the exact half boundary.
+        let f18: u64 = loop (i: u64 = 0, acc: u64 = 0) {
+            if i >= 18 {
+                break acc
+            }
+            let d: u64 = (s.byte(frac_start + i) - BYTE_ZERO).to_u64()
+            continue(i + 1, acc * 10 + d)
+        }
+        let s18_end: u64 = if frac_len < 36 { frac_len } else { 36 }
+        let s18: u64 = loop (i: u64 = 18, acc: u64 = 0) {
+            if i >= 36 {
+                break acc
+            }
+            let d: u64 = if i < s18_end {
+                (s.byte(frac_start + i) - BYTE_ZERO).to_u64()
+            } else {
+                0
+            }
+            continue(i + 1, acc * 10 + d)
+        }
+        let s18_scaled = sma.core.int128.u128_shl(
+            sma.core.int128.U128 { hi: 0, lo: s18 },
+            32,
+        )
+        let carry_low: u64 = sma.core.int128.u128_div_u64(s18_scaled, TEN_POW_18).lo
+        let f18_scaled = sma.core.int128.u128_shl(
+            sma.core.int128.U128 { hi: 0, lo: f18 },
+            32,
+        )
+        let total = sma.core.int128.u128_add(
+            f18_scaled,
+            sma.core.int128.U128 { hi: 0, lo: carry_low },
+        )
+        let dm = sma.core.int128.u128_divmod_u64(total, TEN_POW_18)
+        if dm.rem >= HALF_TEN_POW_18 {
+            dm.quot.lo + 1
+        } else {
+            dm.quot.lo
+        }
+    }
+
+    // whole_mag <= 2^31 - 1 and frac_q <= 2^32, so mag_u64 <= 2^63 and fits in u64.
+    let mag_u64: u64 = (whole_mag << 32) + frac_q
+    if neg {
+        if mag_u64 >= I64_SIGN_BIT {
+            SimFixed { raw: std.i64.MIN }
+        } else {
+            SimFixed { raw: 0 - mag_u64.to_i64() }
+        }
+    } else {
+        if mag_u64 >= I64_MAX_U64 {
+            SimFixed { raw: std.i64.MAX }
+        } else {
+            SimFixed { raw: mag_u64.to_i64() }
+        }
+    }
+}

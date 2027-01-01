@@ -1,44 +1,80 @@
 # Spatial Mesh Arbiter
 
-A lock-free, deterministic, 60Hz distributed game engine designed for massive-scale (4,000+ player) multiplayer environments. It solves the "Blackhole" density problem — extreme player concentration in a single area — using spatial partitioning, kinematic dilation, and a strict single-authority actor model, without generic distributed locks or time-travel buffers.
+A language-agnostic, lock-free, deterministic 60Hz distributed multiplayer networking and spatial simulation engine specification, executable conformance oracle, protocol composition verifier, and reference implementation workspace.
 
-## Project Structure
+Designed for massive-scale (4,000+ player) real-time environments, Spatial Mesh Arbiter solves the "Blackhole" density problem — extreme player concentration in a single area — using dynamic R-Tree spatial partitioning, deterministic kinematic dilation, and a strict single-authority actor model without distributed locks or rollback/time-travel buffers.
 
-The project is organized into three documentation layers with a clear precedence hierarchy:
+---
 
-### 1. [`docs-core/`](docs-core/README.md) — Engine Framework (Authoritative)
+## Current Versions
 
-The game-agnostic engine contract. Defines the reusable runtime rules for time, space, topology, and transport that remain constant regardless of the game built on top. Covers:
+- **Wire Protocol Version:** `11` ([`spec/VERSION`](spec/VERSION))
+- **ARPG Template Schema Version:** `7` ([`spec/VERSION`](spec/VERSION))
+- **Frozen Wire Layout Digests:** [`spec/schemas/WIRE_LAYOUT_DIGESTS.json`](spec/schemas/WIRE_LAYOUT_DIGESTS.json)
 
-- Spatial runtime kernel (authority, ticks, R-Tree topology)
-- Messaging plane (wire envelopes, routing, idempotency)
-- Durability bridge (hard vs. soft state, persistence reconciliation)
-- Game adapter interface (trait-based boundary for plugging in game logic)
-- Conformance invariants and test matrix
+---
 
-**This layer is authoritative.** If any other layer conflicts with `docs-core/`, `docs-core/` wins.
+## Authority Order
 
-### 2. [`docs-game-compiler/`](docs-game-compiler/README.md) — Game Compiler Framework
+When two sources disagree, the higher-ranked source wins (see [`AGENTS.md`](AGENTS.md)):
 
-The designer-facing game definition model and compiler toolchain that targets the engine contracts in `docs-core/`. Allows non-engineers to author game behavior in a constrained Lua subset and YAML/JSON, which gets compiled into deterministic runtime artifacts the engine can load.
+1. **`spec/schemas/**/*.yaml`** (+ `ai_node.proto`, `sql/*.sql`) — Canonical binary data contracts (machine-validated by `tools/spec-check`).
+2. **`conformance/vectors/**`** — Canonical byte-exact golden outputs (generated and verified by `tools/spec-oracle`).
+3. **`spec/decisions/NNNN-*.md`** — Locked Architectural Decision Records (`ADR-0001`–`ADR-0007`).
+4. **`spec/engine/**`, `spec/protocols/**`, `spec/templates/**`, `spec/ops/**`** — Normative engine behavior, cross-process protocols, game templates, and operations.
+5. **`spec/gaps/**`** — Open unresolved questions (currently empty; legacy `docs/` reached 100% migration coverage in [`spec/MIGRATION_LEDGER.md`](spec/MIGRATION_LEDGER.md) and is preserved on the `docs` and `engine_docs` branches).
 
-Covers the designer language spec, Lua subset profile, whitelisted API surface, schema validation, compiler pipeline, game image format, and runtime loading.
+---
 
-### 3. [`docs/`](docs/README.md) — ARPG Reference Implementation
+## Hard Engineering Invariants
 
-The first concrete game built on the framework — a Diablo-style MMO-ARPG. Serves as both a production spec and a reference template demonstrating how to implement the `docs-core/` engine contracts. Covers architecture, wire protocols, RPG mechanics, ability systems, NPC architecture, infrastructure, and conformance scenarios.
+- **Deterministic Fixed-Point Math (`DET-01`):** No `f32`/`f64` anywhere in simulation logic, schemas, or wire frames. All spatial math uses saturating `q32_32` (`i64` raw bits) per [`ADR-0001`](spec/decisions/0001-deterministic-fixed-point-math.md).
+- **Pure 60Hz Tick (`NO-IO-01`):** The Spatial Arbiter `tick()` loop never blocks on I/O, acquires shared locks, reads wall clocks directly, or draws unrecorded entropy.
+- **Ordered Authority (`DET-02`):** Authoritative entity, projectile, zone, and mutation iteration strictly uses ascending key order.
+- **Bounded Memory & Fail-Closed (`MEM-01`):** Every ingress queue, replay cache, idempotency ring ledger, and off-loop Event Bus publisher channel enforces explicit hard capacity caps and fail-closed / explicit-reject semantics (zero silent drops).
+- **Game-Blind Engine (`BOUND-01`):** `spec/engine/**` and `spec/schemas/engine/**` never reference game-specific concepts. Games plug in strictly through the locked 14-callback `GamePlugin` seam ([`spec/engine/game-plugin/interface.md`](spec/engine/game-plugin/interface.md), [`ADR-0003`](spec/decisions/0003-engine-game-boundary.md)).
 
-## How These Layers Relate
+---
 
-`docs/` was written first as a monolithic game server specification. The project then recognized that a reusable, game-agnostic engine was embedded inside it. `docs-core/` is the result of extracting and distilling that engine contract — every section was deliberately chosen, refined, and stripped of game-specific semantics.
+## Repository Map
 
-`docs-game-compiler/` is the newest layer, defining the tooling that sits between the engine and game content. It specifies how designers author game logic that compiles down to artifacts the engine can load via its adapter interface.
+| Path | Purpose |
+| :--- | :--- |
+| [`spec/schemas/`](spec/schemas/) | Machine-checked YAML wire/data contracts (`META.md` defines grammar & binary layout), `ai_node.proto`, and PostgreSQL DDL |
+| [`spec/engine/`](spec/engine/) | Game-agnostic engine specs (`spatial-arbiter`, `mesh-controller`, `edge-node`, `ai-node`, `meta-platform`, `game-plugin`) |
+| [`spec/protocols/`](spec/protocols/) | Cross-process state machines (`entity-handoff`, `split`, `merge`, `arbiter-crash`, `edge-crash`, `spawn-and-logout`, `data-epoch-rollout`) |
+| [`spec/decisions/`](spec/decisions/) | Locked Architectural Decision Records (`ADR-0001`–`ADR-0007`) |
+| [`spec/templates/`](spec/templates/) | Reference game templates built on `GamePlugin` (`boids-benchmark`, `arpg`) |
+| [`spec/ops/`](spec/ops/) | Deployment, Blue/Green stack orchestration, and observability specs |
+| [`conformance/`](conformance/) | Language-agnostic byte-exact golden vectors (`vectors/`) and integration scenarios A–T (`scenarios/`) |
+| [`tools/`](tools/) | Spec linter (`spec-check/check.py`), reference math/wire oracle (`spec-oracle/oracle.py`), protocol composition simulator (`sim_composition.py`), and mutation proof suite (`test_mutants.py`) |
+| [`reference/`](reference/) | Reference implementation workspaces (`rust/`, `blood/`), each with a language `PROFILE.md` and task cards |
+| [`AGENTS.md`](AGENTS.md) | Canonical entrypoint and workflow rules for human and AI contributors |
 
-The extraction from `docs/` into `docs-core/` is ongoing. [`docs-core/06-architecture-section-mapping.md`](docs-core/06-architecture-section-mapping.md) is the active roadmap for this decomposition — it maps every section of `docs/1-architecture/` to a disposition (`retain-core`, `split`, or `move-template`) indicating where that content belongs in the final structure.
+---
 
-## Key Engineering Constraints
+## Verification & Tooling
 
-- **No floating-point math** in the simulation loop — fixed-point (`I32F32`) only, for cross-CPU determinism
-- **60Hz tick rate is sacred** — the Arbiter never drops frames; load adaptation happens via kinematic dilation
-- **Lock-free mutability** — actors share no memory; concurrency through spatial jurisdiction, not mutexes
-- **Strict single authority** — each entity has exactly one authoritative owner per tick
+All specification and conformance checks run locally with Python 3 (zero external service dependencies):
+
+```bash
+# 1. Validate all YAML schemas, proto, SQL, wire budgets, prose symbols & cross-references
+PYTHONDONTWRITEBYTECODE=1 python3 tools/spec-check/check.py
+
+# 2. Verify all 16 golden conformance vector suites match the reference oracle byte-for-byte
+PYTHONDONTWRITEBYTECODE=1 python3 tools/spec-oracle/oracle.py verify
+
+# 3. Run the protocol composition simulator (30 historical bug proofs, 39 timing cases,
+#    1,000 interleaved traces & 1,000 strict conservation traces)
+PYTHONDONTWRITEBYTECODE=1 python3 tools/spec-oracle/sim_composition.py --mode all --traces 1000 --ticks 260
+
+# 4. Run the behavioral mutant & validator negative-injection proof suite
+PYTHONDONTWRITEBYTECODE=1 python3 tools/spec-oracle/test_mutants.py
+```
+
+---
+
+## Reference Implementations
+
+- **Rust:** [`reference/rust/`](reference/rust/) — see [`reference/rust/PROFILE.md`](reference/rust/PROFILE.md) and [`reference/rust/tasks/`](reference/rust/tasks/)
+- **Blood:** [`reference/blood/`](reference/blood/) — see [`reference/blood/PROFILE.md`](reference/blood/PROFILE.md) and [`reference/blood/tasks/`](reference/blood/tasks/)

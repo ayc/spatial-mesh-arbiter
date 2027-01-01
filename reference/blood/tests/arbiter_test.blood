@@ -1,0 +1,338 @@
+// Conformance test suite for `arbiter.ledger` and `arbiter.tick`
+// (`idempotency_ledger.json`, `movement_drain_ordering.json`, `DET-02`, `DET-03`, `NO-IO-01`).
+
+// UUID helper matching `00000000-0000-4000-8000-0000000000XX` used in `idempotency_ledger.json`.
+fn test_key(low_tail: u64, target_id: u64) -> arbiter.ledger.DedupeKey {
+    let hi: u64 = 0x0000_0000_0000_4000
+    let lo: u64 = 0x8000_0000_0000_0000 | low_tail
+    arbiter.ledger.dedupe_key(hi, lo, target_id)
+}
+
+test "conformance idempotency_ledger steps and H+T merge overflow latch" {
+    // horizon = 60, bucket_capacity = 3 (`conformance/vectors/idempotency_ledger.json`)
+    let ledger: arbiter.ledger.EventIdempotencyLedger = arbiter.ledger.ledger_new(60, 3)
+
+    // Step 1: try_record(100, 100, ...0001, 10) -> Inserted
+    assert arbiter.ledger.try_record(mut ledger, 100, 100, test_key(1, 10))
+        == arbiter.ledger.LedgerRecordOutcome.Inserted
+
+    // Step 2: try_record(100, 100, ...0001, 10) -> Duplicate
+    assert arbiter.ledger.try_record(mut ledger, 100, 100, test_key(1, 10))
+        == arbiter.ledger.LedgerRecordOutcome.Duplicate
+
+    // Step 3: try_record(100, 100, ...0002, 10) -> Inserted
+    assert arbiter.ledger.try_record(mut ledger, 100, 100, test_key(2, 10))
+        == arbiter.ledger.LedgerRecordOutcome.Inserted
+
+    // Step 4: try_record(100, 100, ...0003, 10) -> Inserted (bucket reaches capacity 3/3)
+    assert arbiter.ledger.try_record(mut ledger, 100, 100, test_key(3, 10))
+        == arbiter.ledger.LedgerRecordOutcome.Inserted
+
+    // Step 5: try_record(100, 100, ...0001, 10) -> Duplicate MUST beat Overflow at full capacity
+    assert arbiter.ledger.try_record(mut ledger, 100, 100, test_key(1, 10))
+        == arbiter.ledger.LedgerRecordOutcome.Duplicate
+    assert ledger.overflow_drop_count == 0
+
+    // Step 6: try_record(100, 100, ...0004, 10) -> Overflow (latches saturated_fail_closed)
+    assert arbiter.ledger.try_record(mut ledger, 100, 100, test_key(4, 10))
+        == arbiter.ledger.LedgerRecordOutcome.Overflow
+    assert ledger.overflow_drop_count == 1
+
+    // Step 7: try_record(100, 40, ...0005, 10) -> Expired (100 - 40 >= 60)
+    assert arbiter.ledger.try_record(mut ledger, 100, 40, test_key(5, 10))
+        == arbiter.ledger.LedgerRecordOutcome.Expired
+
+    // Step 8: on_tick_start(160) -> rotates slot 40 (100 % 60 == 40), clearing entries & latch
+    arbiter.ledger.on_tick_start(mut ledger, 160)
+
+    // Step 9: try_record(160, 160, ...0006, 10) -> Inserted
+    assert arbiter.ledger.try_record(mut ledger, 160, 160, test_key(6, 10))
+        == arbiter.ledger.LedgerRecordOutcome.Inserted
+
+    // --- merge_overflow_scenario_H_plus_T ---
+    // Seed winner tick 161 with (...0011, 1) and (...0012, 2)
+    assert arbiter.ledger.try_record(mut ledger, 161, 161, test_key(0x11, 1))
+        == arbiter.ledger.LedgerRecordOutcome.Inserted
+    assert arbiter.ledger.try_record(mut ledger, 161, 161, test_key(0x12, 2))
+        == arbiter.ledger.LedgerRecordOutcome.Inserted
+
+    // Loser snapshot has (...0013, 3) and (...0014, 4), source_saturated = false
+    let loser_keys: Vec<arbiter.ledger.DedupeKey> = Vec.new()
+    loser_keys.push(test_key(0x14, 4)) // intentionally unsorted input to prove DET-02 sort
+    loser_keys.push(test_key(0x13, 3))
+
+    let merge_res: arbiter.ledger.MergeReport = arbiter.ledger.merge_bucket_snapshot(
+        mut ledger,
+        161,
+        161,
+        loser_keys,
+        false,
+    )
+    assert merge_res.imported == 1
+    assert merge_res.duplicates == 0
+    assert merge_res.overflows == 1
+    assert merge_res.saturated == true
+    assert ledger.merge_overflow_drop_count == 1
+
+    // Replay dropped key (...0014, 4) at tick 162 -> MUST return Overflow (fail-closed)
+    assert arbiter.ledger.try_record(mut ledger, 162, 161, test_key(0x14, 4))
+        == arbiter.ledger.LedgerRecordOutcome.Overflow
+
+    // Known key (...0013, 3) still returns Duplicate even while bucket is latched saturated
+    assert arbiter.ledger.try_record(mut ledger, 162, 161, test_key(0x13, 3))
+        == arbiter.ledger.LedgerRecordOutcome.Duplicate
+
+    // Merging an empty snapshot with source_saturated = true preserves latch on target slot
+    let empty_loser: Vec<arbiter.ledger.DedupeKey> = Vec.new()
+    let sat_report: arbiter.ledger.MergeReport = arbiter.ledger.merge_bucket_snapshot(
+        mut ledger,
+        165,
+        165,
+        empty_loser,
+        true,
+    )
+    assert sat_report.saturated == true
+    assert arbiter.ledger.try_record(mut ledger, 165, 165, test_key(0x20, 9))
+        == arbiter.ledger.LedgerRecordOutcome.Overflow
+}
+
+test "conformance movement_drain_ordering stale-before-fresh ascending actor_id" {
+    // Vectors from `conformance/vectors/movement_drain_ordering.json`:
+    let stale: Vec<arbiter.tick.PendingMovement> = Vec.new()
+    stale.push(arbiter.tick.PendingMovement {
+        actor_id: 200,
+        origin_tick: 98,
+        arrival_tick: 99,
+        x: 42949672960,
+    })
+    stale.push(arbiter.tick.PendingMovement {
+        actor_id: 100,
+        origin_tick: 97,
+        arrival_tick: 99,
+        x: 21474836480,
+    })
+
+    let fresh: Vec<arbiter.tick.PendingMovement> = Vec.new()
+    fresh.push(arbiter.tick.PendingMovement {
+        actor_id: 200,
+        origin_tick: 100,
+        arrival_tick: 100,
+        x: 107374182400,
+    })
+    fresh.push(arbiter.tick.PendingMovement {
+        actor_id: 50,
+        origin_tick: 100,
+        arrival_tick: 100,
+        x: 4294967296,
+    })
+
+    let drained: Vec<arbiter.tick.PendingMovement> =
+        arbiter.tick.drain_movements_ordered(stale, fresh)
+
+    assert (drained.len() as u64) == 3
+
+    // 0: actor 50 (100, 100, 4294967296)
+    assert drained[0].actor_id == 50
+    assert drained[0].origin_tick == 100
+    assert drained[0].arrival_tick == 100
+    assert drained[0].x == 4294967296
+
+    // 1: actor 100 (97, 99, 21474836480)
+    assert drained[1].actor_id == 100
+    assert drained[1].origin_tick == 97
+    assert drained[1].arrival_tick == 99
+    assert drained[1].x == 21474836480
+
+    // 2: actor 200 (100, 100, 107374182400) — fresh overwrote stale!
+    assert drained[2].actor_id == 200
+    assert drained[2].origin_tick == 100
+    assert drained[2].arrival_tick == 100
+    assert drained[2].x == 107374182400
+}
+
+fn test_entity(id: u64, pos_x: i64, vel_x: i64) -> arbiter.tick.EntityRecord {
+    let ext: Vec<u8> = Vec.new()
+    ext.push(0x01)
+    arbiter.tick.EntityRecord {
+        core: arbiter.tick.EntityCore {
+            entity_id: id,
+            pos_x: pos_x,
+            pos_y: 0,
+            vel_x: vel_x,
+            vel_y: 0,
+            facing: 0,
+            move_speed: 6 * arbiter.tick.Q32_ONE,
+            time_scale: arbiter.tick.Q32_ONE,
+            last_movement_tick: 0,
+            is_active: true,
+        },
+        game_ext: ext,
+    }
+}
+
+fn test_resolve_game_action(
+    ctx: arbiter.tick.TickContext,
+    actor_core: arbiter.tick.EntityCore,
+    actor_ext: Vec<u8>,
+    intent_id: u16,
+    _payload: Vec<u8>,
+    recorded_rng: u64,
+) -> arbiter.tick.ActionOutcome {
+    let mutations: Vec<arbiter.tick.EntityRecord> = Vec.new()
+    if intent_id == 0x0100 {
+        let new_ext: Vec<u8> = Vec.new()
+        let i: u64 = 0
+        while i < (actor_ext.len() as u64) {
+            new_ext.push(actor_ext[i])
+            i = i + 1
+        }
+        new_ext.push((recorded_rng & 0xFF) as u8)
+        let updated_core: arbiter.tick.EntityCore = actor_core
+        updated_core.facing = (ctx.current_tick as i64) * arbiter.tick.Q32_ONE
+        mutations.push(arbiter.tick.EntityRecord {
+            core: updated_core,
+            game_ext: new_ext,
+        })
+    }
+    arbiter.tick.ActionOutcome {
+        entity_mutations: mutations,
+        outgoing_relays: Vec.new(),
+    }
+}
+
+fn test_resolve_internal_relay(
+    _ctx: arbiter.tick.TickContext,
+    target_core: arbiter.tick.EntityCore,
+    target_ext: Vec<u8>,
+    _relay_payload: Vec<u8>,
+    _recorded_rng: u64,
+) -> arbiter.tick.ActionOutcome {
+    let mutations: Vec<arbiter.tick.EntityRecord> = Vec.new()
+    let updated: arbiter.tick.EntityCore = target_core
+    updated.vel_x = updated.vel_x + arbiter.tick.Q32_ONE
+    mutations.push(arbiter.tick.EntityRecord {
+        core: updated,
+        game_ext: target_ext,
+    })
+    arbiter.tick.ActionOutcome {
+        entity_mutations: mutations,
+        outgoing_relays: Vec.new(),
+    }
+}
+
+fn make_seeded_arbiter() -> arbiter.tick.ArbiterState {
+    let st: arbiter.tick.ArbiterState = arbiter.tick.arbiter_new(1, 60, 8, 0, 0, 100 * arbiter.tick.Q32_ONE, 100 * arbiter.tick.Q32_ONE)
+    // Spawn out-of-order to verify ascending EntityId storage (`DET-02`).
+    arbiter.tick.spawn_entity_ordered(mut st, test_entity(200, 0, 0))
+    arbiter.tick.spawn_entity_ordered(mut st, test_entity(50, 0, arbiter.tick.Q32_ONE))
+    arbiter.tick.spawn_entity_ordered(mut st, test_entity(100, 0, 0))
+    st
+}
+
+test "pure arbiter_tick deterministic replay and relay deduplication" {
+    let plugin: arbiter.tick.GamePlugin = arbiter.tick.GamePlugin {
+        resolve_game_action: test_resolve_game_action,
+        resolve_internal_relay: test_resolve_internal_relay,
+    }
+
+    // Build two identical input streams with duplicate relay key across the tick.
+    let frames_a: Vec<arbiter.tick.TickInputFrame> = Vec.new()
+    let frames_b: Vec<arbiter.tick.TickInputFrame> = Vec.new()
+
+    let stale_a: Vec<arbiter.tick.PendingMovement> = Vec.new()
+    stale_a.push(arbiter.tick.PendingMovement { actor_id: 200, origin_tick: 1, arrival_tick: 1, x: 42949672960 })
+    let fresh_a: Vec<arbiter.tick.PendingMovement> = Vec.new()
+    fresh_a.push(arbiter.tick.PendingMovement { actor_id: 200, origin_tick: 2, arrival_tick: 2, x: 107374182400 })
+    fresh_a.push(arbiter.tick.PendingMovement { actor_id: 50, origin_tick: 2, arrival_tick: 2, x: 4294967296 })
+
+    let relays_a: Vec<arbiter.tick.PendingRelay> = Vec.new()
+    relays_a.push(arbiter.tick.PendingRelay {
+        key: test_key(0x99, 50),
+        impact_tick: 1,
+        payload: Vec.new(),
+    })
+    relays_a.push(arbiter.tick.PendingRelay {
+        key: test_key(0x99, 50),
+        impact_tick: 1,
+        payload: Vec.new(),
+    })
+
+    let intents_a: Vec<arbiter.tick.PendingGameIntent> = Vec.new()
+    intents_a.push(arbiter.tick.PendingGameIntent {
+        entity_id: 100,
+        client_seq: 1,
+        data_epoch: 1,
+        intent_id: 0x0100,
+        payload: Vec.new(),
+    })
+
+    // Clone identical inputs for run B.
+    let stale_b: Vec<arbiter.tick.PendingMovement> = Vec.new()
+    stale_b.push(arbiter.tick.PendingMovement { actor_id: 200, origin_tick: 1, arrival_tick: 1, x: 42949672960 })
+    let fresh_b: Vec<arbiter.tick.PendingMovement> = Vec.new()
+    fresh_b.push(arbiter.tick.PendingMovement { actor_id: 200, origin_tick: 2, arrival_tick: 2, x: 107374182400 })
+    fresh_b.push(arbiter.tick.PendingMovement { actor_id: 50, origin_tick: 2, arrival_tick: 2, x: 4294967296 })
+
+    let relays_b: Vec<arbiter.tick.PendingRelay> = Vec.new()
+    relays_b.push(arbiter.tick.PendingRelay {
+        key: test_key(0x99, 50),
+        impact_tick: 1,
+        payload: Vec.new(),
+    })
+    relays_b.push(arbiter.tick.PendingRelay {
+        key: test_key(0x99, 50),
+        impact_tick: 1,
+        payload: Vec.new(),
+    })
+
+    let intents_b: Vec<arbiter.tick.PendingGameIntent> = Vec.new()
+    intents_b.push(arbiter.tick.PendingGameIntent {
+        entity_id: 100,
+        client_seq: 1,
+        data_epoch: 1,
+        intent_id: 0x0100,
+        payload: Vec.new(),
+    })
+
+    frames_a.push(arbiter.tick.TickInputFrame {
+        stale_movements: stale_a,
+        external_movements: fresh_a,
+        internal_relays: relays_a,
+        external_intents: intents_a,
+        recorded_rng: 0xDEADBEEF_CAFEBABE,
+    })
+    frames_b.push(arbiter.tick.TickInputFrame {
+        stale_movements: stale_b,
+        external_movements: fresh_b,
+        internal_relays: relays_b,
+        external_intents: intents_b,
+        recorded_rng: 0xDEADBEEF_CAFEBABE,
+    })
+
+    let st_a: arbiter.tick.ArbiterState = make_seeded_arbiter()
+    let st_b: arbiter.tick.ArbiterState = make_seeded_arbiter()
+
+    let out_a: Vec<arbiter.tick.TickOutputs> = arbiter.tick.replay_ticks(mut st_a, plugin, frames_a)
+    let out_b: Vec<arbiter.tick.TickOutputs> = arbiter.tick.replay_ticks(mut st_b, plugin, frames_b)
+
+    assert (out_a.len() as u64) == 1
+    assert (out_b.len() as u64) == 1
+    assert out_a[0].tick == 1
+    assert out_a[0].applied_relay_count == 1
+    assert out_a[0].suppressed_relay_count == 1
+    assert out_a[0].applied_intent_count == 1
+    assert out_a[0].state_digest == out_b[0].state_digest
+    assert out_a[0] == out_b[0]
+
+    // Verify ascending EntityId order & movement + kinematics result:
+    // Entity 50: pos_x set to 1.0 (4294967296), vel_x became 2.0 via relay -> pos_x = 3.0
+    assert st_a.entities[0].core.entity_id == 50
+    assert st_a.entities[0].core.pos_x == 3 * arbiter.tick.Q32_ONE
+    // Entity 100: intent appended low byte of recorded_rng (0xBE) to game_ext
+    assert st_a.entities[1].core.entity_id == 100
+    assert (st_a.entities[1].game_ext.len() as u64) == 2
+    assert st_a.entities[1].game_ext[1] == 0xBE
+    // Entity 200: fresh movement won (107374182400 = 25.0)
+    assert st_a.entities[2].core.entity_id == 200
+    assert st_a.entities[2].core.pos_x == 107374182400
+}

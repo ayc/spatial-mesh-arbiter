@@ -1,0 +1,246 @@
+{
+  "schema_version": 1,
+  "profile": "arbiter",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "ghost_high_speed_threshold": 64424509440,
+  "ghost_teleport_distance": 107374182400,
+  "ghost_anomaly_margin": 3221225472,
+  "max_ghost_gap_ticks": 15,
+  "source_classification_cases": [
+    {
+      "delta_x": 858993459,
+      "delta_y": 0,
+      "vel_x": 25769803776,
+      "vel_y": 0,
+      "discrete_teleport": false,
+      "expected_class": "Normal"
+    },
+    {
+      "delta_x": 2147483648,
+      "delta_y": 0,
+      "vel_x": 85899345920,
+      "vel_y": 0,
+      "discrete_teleport": false,
+      "expected_class": "HighSpeed"
+    },
+    {
+      "delta_x": 128849018880,
+      "delta_y": 0,
+      "vel_x": 21474836480,
+      "vel_y": 0,
+      "discrete_teleport": false,
+      "expected_class": "Teleport"
+    },
+    {
+      "delta_x": 4294967296,
+      "delta_y": 0,
+      "vel_x": 0,
+      "vel_y": 0,
+      "discrete_teleport": true,
+      "expected_class": "Teleport"
+    }
+  ],
+  "receiver_validation_cases": [
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 25769803776,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 429496730,
+      "new_y": 0,
+      "new_vx": 25769803776,
+      "new_vy": 0,
+      "source_tick": 101,
+      "movement_class": "Normal",
+      "is_keyframe": false,
+      "obstacles": [],
+      "expected_result": "AcceptHealthy"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 51539607552,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 8589934592,
+      "new_y": 0,
+      "new_vx": 51539607552,
+      "new_vy": 0,
+      "source_tick": 110,
+      "movement_class": "Normal",
+      "is_keyframe": false,
+      "obstacles": [],
+      "expected_result": "AcceptHealthy"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 25769803776,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 5153960755,
+      "new_y": 0,
+      "new_vx": 25769803776,
+      "new_vy": 0,
+      "source_tick": 101,
+      "movement_class": "Normal",
+      "is_keyframe": false,
+      "obstacles": [],
+      "expected_result": "DegradeGhost"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 77309411328,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 12884901888,
+      "new_y": 0,
+      "new_vx": 77309411328,
+      "new_vy": 0,
+      "source_tick": 101,
+      "movement_class": "HighSpeed",
+      "is_keyframe": false,
+      "obstacles": [],
+      "expected_result": "AcceptHealthy"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 77309411328,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 12884901888,
+      "new_y": 0,
+      "new_vx": 77309411328,
+      "new_vy": 0,
+      "source_tick": 101,
+      "movement_class": "HighSpeed",
+      "is_keyframe": false,
+      "obstacles": [
+        [
+          4294967296,
+          -8589934592,
+          8589934592,
+          8589934592
+        ]
+      ],
+      "expected_result": "DegradeGhost"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 0,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 214748364800,
+      "new_y": 0,
+      "new_vx": 0,
+      "new_vy": 0,
+      "source_tick": 101,
+      "movement_class": "Teleport",
+      "is_keyframe": false,
+      "obstacles": [
+        [
+          4294967296,
+          -8589934592,
+          8589934592,
+          8589934592
+        ]
+      ],
+      "expected_result": "AcceptSnap"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 51539607552,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 17179869184,
+      "new_y": 0,
+      "new_vx": 51539607552,
+      "new_vy": 0,
+      "source_tick": 125,
+      "movement_class": "Normal",
+      "is_keyframe": false,
+      "obstacles": [],
+      "expected_result": "DegradeGhost"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 25769803776,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 10737418240,
+      "new_y": 0,
+      "new_vx": 25769803776,
+      "new_vy": 0,
+      "source_tick": 101,
+      "movement_class": "Normal",
+      "is_keyframe": true,
+      "current_tick": 102,
+      "obstacles": [
+        [
+          4294967296,
+          -8589934592,
+          8589934592,
+          8589934592
+        ]
+      ],
+      "expected_result": "AcceptSnap"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 25769803776,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 21474836480,
+      "new_y": 0,
+      "new_vx": 25769803776,
+      "new_vy": 0,
+      "source_tick": 99,
+      "movement_class": "Normal",
+      "is_keyframe": true,
+      "current_tick": 120,
+      "obstacles": [],
+      "expected_result": "DropStale"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 25769803776,
+      "last_vy": 0,
+      "last_tick": 100,
+      "new_x": 2147483648,
+      "new_y": 0,
+      "new_vx": 25769803776,
+      "new_vy": 0,
+      "source_tick": 105,
+      "movement_class": "Normal",
+      "is_keyframe": true,
+      "current_tick": 165,
+      "obstacles": [],
+      "expected_result": "DropExpired"
+    },
+    {
+      "last_x": 0,
+      "last_y": 0,
+      "last_vx": 0,
+      "last_vy": -25769803776,
+      "last_tick": 100,
+      "new_x": 0,
+      "new_y": -5153960755,
+      "new_vx": 0,
+      "new_vy": -25769803776,
+      "source_tick": 101,
+      "movement_class": "Normal",
+      "is_keyframe": false,
+      "current_tick": 102,
+      "obstacles": [],
+      "expected_result": "DegradeGhost"
+    }
+  ]
+}

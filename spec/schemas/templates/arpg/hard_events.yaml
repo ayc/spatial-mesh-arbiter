@@ -1,0 +1,102 @@
+schema_version: 1
+namespace: templates.arpg.hard_events
+imports:
+  - ../../engine/primitives.yaml
+  - ./stats.yaml
+
+types:
+  FactionId:
+    kind: newtype
+    inner: u16
+    doc: "Faction or team affiliation identifier for PvP and objective control."
+
+  ObjectiveRegionId:
+    kind: newtype
+    inner: u16
+    doc: "Named objective zone identifier."
+
+  TransactionOutcomeStatus:
+    kind: enum
+    tag_type: u8
+    doc: "Terminal outcome of a cross-layer pending transaction."
+    variants:
+      - { id: 0, name: Confirmed }
+      - { id: 1, name: Refunded }
+      - { id: 2, name: Failed }
+
+  ArpgHardEvent:
+    kind: enum
+    tag_type: u16
+    doc: "ARPG-owned durable Redpanda hard events carried opaquely inside engine HardEventRecord.payload."
+    variants:
+      - id: 0
+        name: PlayerDied
+        fields:
+          - { name: killer, type: "option<EntityId>" }
+          - { name: victim, type: EntityId }
+      - id: 1
+        name: PlayerResurrected
+        fields:
+          - { name: healer, type: EntityId }
+          - { name: victim, type: EntityId }
+      - id: 2
+        name: LootSpawned
+        fields:
+          - { name: drop_id, type: uuid }
+          - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID (0 for stackables / SQL NULL) matching PostgreSQL BIGINT CHECK (instance_id IS NULL OR instance_id > 0)." }
+          - { name: base_item_id, type: u32, doc: "Unsigned 32-bit item catalog ID (matching ArpgMetaCommand::SpawnWorldLoot and ArpgWorldLootExt)." }
+          - { name: quality_tier, type: u8 }
+          - { name: location, type: Vec2F }
+          - { name: source_monster_id, type: "option<EntityId>" }
+          - { name: eligible_entity_ids, type: "vec<EntityId>", max_len: 256 }
+          - { name: despawn_tick, type: u64 }
+      - id: 3
+        name: ZoneCaptured
+        fields:
+          - { name: faction, type: FactionId }
+          - { name: region, type: ObjectiveRegionId }
+          - { name: captured_by, type: "option<EntityId>" }
+      - id: 4
+        name: MonsterDied
+        fields:
+          - { name: killer, type: "option<EntityId>" }
+          - { name: monster_id, type: EntityId }
+          - { name: monster_type_id, type: u32 }
+          - { name: location, type: Vec2F }
+          - { name: participants, type: "vec<ParticipantContribution>", max_len: 64 }
+      - id: 5
+        name: BossSpawned
+        fields:
+          - { name: boss_id, type: EntityId }
+          - { name: boss_type_id, type: u32 }
+          - { name: location, type: Vec2F }
+          - { name: spawn_tick, type: u64 }
+      - id: 6
+        name: LootClaimed
+        fields:
+          - { name: drop_id, type: uuid }
+          - { name: character_id, type: uuid }
+          - { name: instance_id, type: u64, doc: "Positive 63-bit item instance ID (0 for stackables / SQL NULL) matching PostgreSQL BIGINT CHECK (instance_id IS NULL OR instance_id > 0)." }
+      - id: 7
+        name: PendingTransactionResult
+        fields:
+          - { name: tx_id, type: uuid }
+          - { name: character_id, type: uuid }
+          - { name: status, type: TransactionOutcomeStatus }
+          - { name: reason, type: string, max_len: 128 }
+      - id: 8
+        name: InstanceTransferRetired
+        fields:
+          - { name: transfer_id, type: uuid }
+          - { name: entity_id, type: EntityId }
+          - { name: character_id, type: uuid }
+          - { name: source_arbiter_id, type: u32 }
+          - { name: destination_instance_id, type: u32 }
+      - id: 9
+        name: InstanceTransferSpawned
+        fields:
+          - { name: transfer_id, type: uuid }
+          - { name: entity_id, type: EntityId }
+          - { name: character_id, type: uuid }
+          - { name: destination_arbiter_id, type: u32 }
+          - { name: destination_instance_id, type: u32 }

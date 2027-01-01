@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "profile": "wire",
+  "generated_by": "tools/spec-oracle/oracle.py",
+  "rudp_reliable_window": 32,
+  "rudp_sender_queue_max": 1024,
+  "rudp_initial_rto_ticks": 3,
+  "rudp_max_rto_ticks": 30,
+  "rudp_retransmit_timeout_ticks": 180,
+  "independent_unreliable_channel_seqs": [
+    1,
+    2
+  ],
+  "seq33_when_window_full": {
+    "status": "WindowFullQueued",
+    "seq": 33,
+    "in_flight": 32,
+    "queued": 1
+  },
+  "selective_ack_leaving_seq1_unacked": {
+    "acked_seqs": [
+      2,
+      3,
+      4,
+      5
+    ],
+    "promoted_seqs": [],
+    "in_flight_remaining": 28,
+    "queued_remaining": 1
+  },
+  "head_ack_seq1_promotes_seq33": {
+    "acked_seqs": [
+      1
+    ],
+    "promoted_seqs": [
+      33
+    ],
+    "in_flight_remaining": 28,
+    "queued_remaining": 0
+  },
+  "sender_queue_full_backpressure": {
+    "status": "QueueFull",
+    "seq": null,
+    "in_flight": 32,
+    "queued": 1024
+  },
+  "ack_only_when_window_and_queue_full": {
+    "status": "TransmittedControl",
+    "channel": 1,
+    "seq": 0,
+    "payload_len": 0,
+    "ack_seq": 10,
+    "ack_bits": 5,
+    "reliable_seq_unchanged": 1056,
+    "in_flight": 32,
+    "queued": 1024
+  },
+  "unreliable_monotonic_validation": [
+    {
+      "seq": 10,
+      "expected": "Accepted"
+    },
+    {
+      "seq": 9,
+      "expected": "ReplaySeq"
+    },
+    {
+      "seq": 0,
+      "expected": "MalformedFrame"
+    },
+    {
+      "seq": 10,
+      "expected": "ReplaySeq"
+    },
+    {
+      "seq": 11,
+      "expected": "Accepted"
+    }
+  ],
+  "reliable_sliding_receive_window": [
+    {
+      "seq": 10,
+      "expected": "Accepted"
+    },
+    {
+      "seq": 8,
+      "expected": "Accepted"
+    },
+    {
+      "seq": 8,
+      "expected": "ReplaySeq"
+    },
+    {
+      "seq": 70,
+      "expected": "Accepted"
+    },
+    {
+      "seq": 7,
+      "expected": "Accepted"
+    },
+    {
+      "seq": 6,
+      "expected": "ReplaySeq"
+    },
+    {
+      "seq": 7,
+      "expected": "ReplaySeq"
+    },
+    {
+      "seq": 134,
+      "expected": "Accepted"
+    },
+    {
+      "seq": 70,
+      "expected": "ReplaySeq"
+    }
+  ],
+  "exponential_rto_schedule_ticks": [
+    3,
+    6,
+    12,
+    24,
+    30,
+    30
+  ],
+  "ack_only_invariants": {
+    "channel": 1,
+    "seq": 0,
+    "payload_len": 0
+  }
+}

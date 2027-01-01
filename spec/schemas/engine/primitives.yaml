@@ -1,0 +1,215 @@
+schema_version: 1
+namespace: engine.primitives
+types:
+  EntityId:
+    kind: newtype
+    inner: u64
+    doc: "Generational ID: persistent entities (bit 63 == 0) use [0 | 31-bit index | 32-bit generation] minted by Meta; transient Arbiter actors (ProjectileActor/ZoneActor, bit 63 == 1) use (1 << 63) | (arbiter_id << 32) | local_seq where arbiter_id < 2^31 is enforced by the Mesh Controller."
+
+  NetCoord:
+    kind: newtype
+    inner: i32
+    doc: "Quantized 32-bit wire coordinate: fx_to_i32_floor(fx_mul_floor_sat(meters, fx_from_i32(WireQuantization.NET_COORD_SCALE)))."
+
+  WireQuantization:
+    kind: const_group
+    type: i32
+    doc: "Canonical wire quantization scales for NetCoord and facing_quantized (1 cm position quantum, 0.0001 rad facing quantum)."
+    values:
+      - { name: NET_COORD_SCALE, value: 100, doc: "100 NetCoord units per meter (0.01 m quantum; covers +-21,474 km)." }
+      - { name: FACING_QUANTIZED_SCALE, value: 10000, doc: "10000 units per radian (0.0001 rad quantum; [-pi, pi] maps to [-31416, +31416])." }
+
+  NetVec2:
+    kind: record
+    doc: "Compact 2D wire vector for high-frequency snapshots."
+    fields:
+      - { name: x, type: NetCoord }
+      - { name: y, type: NetCoord }
+
+  Vec2F:
+    kind: record
+    doc: "2D deterministic Q32.32 simulation coordinate or velocity."
+    fields:
+      - { name: x, type: q32_32 }
+      - { name: y, type: q32_32 }
+
+  Rect:
+    kind: record
+    doc: "Axis-aligned bounding rectangle: min inclusive, max exclusive."
+    fields:
+      - { name: min, type: Vec2F }
+      - { name: max, type: Vec2F }
+
+  CollisionGeometry:
+    kind: enum
+    tag_type: u8
+    doc: "Deterministic 2D hit shape for projectiles, AoEs, and Ghost drift checks."
+    variants:
+      - id: 0
+        name: Circle
+        fields:
+          - { name: radius, type: q32_32 }
+      - id: 1
+        name: Cone
+        fields:
+          - { name: radius, type: q32_32 }
+          - { name: angle_degrees, type: q32_32 }
+          - { name: direction, type: Vec2F }
+      - id: 2
+        name: Box
+        fields:
+          - { name: width, type: q32_32 }
+          - { name: length, type: q32_32 }
+          - { name: rotation, type: q32_32 }
+
+  RudpChannel:
+    kind: enum
+    tag_type: u8
+    doc: "Intra-mesh UDP channel selector per ADR-0006."
+    variants:
+      - { id: 0, name: Unreliable }
+      - { id: 1, name: ReliableUnordered }
+
+  NodeKind:
+    kind: enum
+    tag_type: u8
+    doc: "Authenticated node role discriminator preventing cross-role RUDP sender_id/dest_id collisions (ADR-0006)."
+    variants:
+      - { id: 0, name: Arbiter }
+      - { id: 1, name: Edge }
+      - { id: 2, name: Controller }
+      - { id: 3, name: AiNode }
+      - { id: 4, name: Meta }
+
+  MeshAuthHeader:
+    kind: record
+    doc: "Canonical 69-byte intra-mesh RUDP authentication header per ADR-0006."
+    fields:
+      - { name: wire_version, type: u16 }
+      - { name: channel, type: RudpChannel }
+      - { name: auth_epoch, type: u32 }
+      - { name: sender_kind, type: NodeKind, doc: "Authenticated sender node role isolating replay namespaces across NodeKinds." }
+      - { name: sender_id, type: u32 }
+      - { name: dest_kind, type: NodeKind, doc: "Destination node role verified against local_node_kind to prevent cross-role replay." }
+      - { name: dest_id, type: u32, doc: "Destination node ID verified against local_node_id to prevent cross-node replay." }
+      - { name: seq, type: u64 }
+      - { name: ack_seq, type: u64 }
+      - { name: ack_bits, type: u32 }
+      - { name: hmac_tag, type: "array<u8, 32>" }
+
+  GhostMovementClass:
+    kind: enum
+    tag_type: u8
+    doc: "Movement classification enabling anomaly-gated Ghost validation."
+    variants:
+      - { id: 0, name: Normal }
+      - { id: 1, name: HighSpeed }
+      - { id: 2, name: Teleport }
+
+  GhostQuality:
+    kind: enum
+    tag_type: u8
+    doc: "Local Ghost interpolation health state."
+    variants:
+      - { id: 0, name: Healthy }
+      - { id: 1, name: Degraded }
+
+  GhostUpdate:
+    kind: record
+    doc: "Unreliable/reliable intra-mesh Ghost kinematic projection. Receivers drop stale updates where source_tick < ghost.last_update_tick BEFORE evaluating is_keyframe."
+    fields:
+      - { name: entity_id, type: EntityId }
+      - { name: source_arbiter_id, type: u32 }
+      - { name: source_tick, type: u64 }
+      - { name: position, type: Vec2F }
+      - { name: velocity, type: Vec2F }
+      - { name: facing, type: q32_32, doc: "Orientation angle in radians mirrored from EntityCore.facing." }
+      - { name: radius, type: q32_32, doc: "Entity collision radius in meters mirrored from EntityCore.radius." }
+      - { name: is_active, type: bool, doc: "Whether the source entity is currently active in-world." }
+      - { name: movement_class, type: GhostMovementClass }
+      - { name: group_tag, type: u32, doc: "Game-blind entity group tag mirrored from EntityCore.group_tag (e.g., Boids flock_id)." }
+      - { name: is_keyframe, type: bool }
+      - { name: game_ext_summary, type: bytes, max_len: 128, doc: "Bounded opaque game-template summary (e.g., compact faction/status header) for cross-seam Ghost target filtering (BOUND-01)." }
+
+  LedgerInsertResult:
+    kind: enum
+    tag_type: u8
+    doc: "Deterministic outcome of inserting a dedupe key into an idempotency bucket."
+    variants:
+      - { id: 0, name: Inserted }
+      - { id: 1, name: Duplicate }
+      - { id: 2, name: Overflow }
+
+  LedgerLimits:
+    kind: const_group
+    type: u64
+    doc: "Compile-time / protocol-level ring horizon constants."
+    values:
+      - { name: MAX_EVENT_AGE_TICKS, value: 60 }
+      - { name: MAX_FUTURE_SKEW_TICKS, value: 15, doc: "Maximum tolerated forward tick skew before deferring/rejecting ledger imports." }
+      - { name: MAX_CLIENT_WS_FRAME_BYTES, value: 65536 }
+
+  HandoffCommittedStatus:
+    kind: enum
+    tag_type: u8
+    doc: "Authoritative handoff commit adjudication result returned by EntityHandoffMessage::CommitAck, ProjectileHandoffMessage::CommitAck, and ArbiterControlMessage::HandoffCommittedReply."
+    variants:
+      - { id: 0, name: Committed }
+      - { id: 1, name: NotCommitted }
+      - { id: 2, name: Unknown, doc: "Fail-closed status when receiver_tick + COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS >= commit_tick + COMPLETED_HANDOFF_CACHE_TTL_TICKS (1170); sender MUST discard, never roll back." }
+
+  LeaseAndCutoverLimits:
+    kind: const_group
+    type: u64
+    doc: "Canonical host-monotonic lease, handoff shadow, cutover timeout, PreFreeze settle budget, and EventDedupeRing TTL constants (Option A+)."
+    values:
+      - { name: ARBITER_LEASE_DURATION_MS, value: 10000, doc: "10s host-monotonic fail-stop Arbiter lease duration (strictly > max 5s Raft election + 1s heartbeat cadence, strictly < CONTROLLER_REASSIGN_LEASE_MS)." }
+      - { name: CONTROLLER_REASSIGN_LEASE_MS, value: 12000, doc: "12s Controller dead-Arbiter reassignment lease (2000 ms safety margin over ARBITER_LEASE_DURATION_MS)." }
+      - { name: CONTROLLER_GRANT_FRESHNESS_MS, value: 2000, doc: "2s maximum heartbeat arrival age checked by Controller before Raft-committing AssignJurisdiction, FinalizeSplit, or MergeCommitted." }
+      - { name: PREPARE_SHADOW_TTL_TICKS, value: 420, doc: "7s handoff receiver shadow TTL (240-tick slack past COMMIT_ACK_RETRY_TICKS)." }
+      - { name: PRE_FREEZE_SETTLE_BUDGET_TICKS, value: 240, doc: "4s minimum PreFreeze lead time before cutover_tick (>= COMMIT_ACK_RETRY_TICKS + TCP adjudication round-trip)." }
+      - { name: SPLIT_CUTOVER_TIMEOUT_TICKS, value: 600, doc: "10s single-decider Controller wait window for Split/Merge promotion (exceeds 2-5s Raft election)." }
+      - { name: EVENT_DEDUPE_TTL_TICKS, value: 3600, doc: "60s retention horizon in EventDedupeRing independent of arrival tick." }
+
+  ControllerElectionLimits:
+    kind: const_group
+    type: u64
+    doc: "Canonical Mesh Controller post-election grace window (Pass 5.6a)."
+    values:
+      - { name: CONTROLLER_NEW_LEADER_GRACE_MS, value: 12000, doc: "12s grace period after a Raft leader election during which the new leader MUST NOT expire Arbiter leases it never observed." }
+
+  HandoffCacheLimits:
+    kind: const_group
+    type: u64
+    doc: "Canonical receiver completed-handoff cache retention, skew guard band, and capacity bounds (Option A+)."
+    values:
+      - { name: COMPLETED_HANDOFF_CACHE_TTL_TICKS, value: 1200, doc: "20s receiver retention window for CompletedHandoffEntry idempotent CommitAck replies (600-tick fail-stop lease + 180-tick retry = 780 < 1200)." }
+      - { name: COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS, value: 30, doc: "30-tick (500ms) clock-skew guard band separating ambiguity cutoff (TTL - 30 = 1170) from cache eviction (TTL + 30 = 1230)." }
+      - { name: COMPLETED_HANDOFF_CACHE_MAX_ENTRIES, value: 4096, doc: "Hard entry cap on receiver completed-handoff cache (slots reserved at Prepare)." }
+
+  RudpLimits:
+    kind: const_group
+    type: u64
+    doc: "Canonical intra-mesh RUDP window, retry, and backlog bounds (ADR-0006)."
+    values:
+      - { name: RUDP_RELIABLE_WINDOW, value: 32, doc: "Strict sequence-span sliding window matching 32-bit ack_bits." }
+      - { name: COMMIT_ACK_RETRY_TICKS, value: 180, doc: "3s RUDP Commit retry window before HandoffStatusQuery." }
+      - { name: RUDP_SENDER_QUEUE_MAX, value: 1024, doc: "Bounded reliable sender backlog before QueueFull backpressure." }
+
+  RudpTimeoutLimits:
+    kind: const_group
+    type: u64
+    doc: "Canonical intra-mesh RUDP retransmission timeout matching COMMIT_ACK_RETRY_TICKS (ADR-0006)."
+    values:
+      - { name: RUDP_RETRANSMIT_TIMEOUT_TICKS, value: 180, doc: "3s RUDP reliable retransmission link liveness timeout (enforced on pre-Commit remaining-lease check)." }
+
+  ProtocolLimits:
+    kind: const_group
+    type: u64
+    doc: "Canonical cross-process engine protocol caps and metronome gain (Pass 5.6a)."
+    values:
+      - { name: MAX_RETAINED_DATA_EPOCHS, value: 4, doc: "Maximum retained ref-counted Data Epoch slots per Arbiter." }
+      - { name: MAX_ATTACHED_ZONES_PER_HOST, value: 8, doc: "Maximum attached ZoneActor instances per host entity (matches EntitySnapshot.attached_zones)." }
+      - { name: METRONOME_GAIN_US_PER_TICK, value: 200, doc: "Proportional metronome negative-feedback gain in us/tick." }
+      - { name: PRE_PROMOTION_BUFFER_CAP, value: 1024, doc: "Bounded pre-promotion proposal buffer per pending split, merge, or handoff shadow." }
+      - { name: EVENT_DEDUPE_CAPACITY, value: 8192, doc: "Hard entry cap on EventDedupeRing for SpawnEntity, GameMetaCommand, and EdgeNodeDead." }

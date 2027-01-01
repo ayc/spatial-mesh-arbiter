@@ -1,0 +1,266 @@
+schema_version: 1
+namespace: templates.arpg.abilities
+imports:
+  - ../../engine/primitives.yaml
+  - ./stats.yaml
+
+types:
+  FalloffCurve:
+    kind: enum
+    tag_type: u8
+    doc: "Canonical Q32.32 ability distance falloff curve (T1-02 resolution)."
+    variants:
+      - { id: 0, name: Linear }
+      - { id: 1, name: InverseSquare }
+      - { id: 2, name: Step }
+      - { id: 3, name: None }
+
+  TargetFilterTag:
+    kind: const_group
+    type: u16
+    doc: "Canonical u16 target filter tag registry shared by SpellData, ArpgProjectilePayload, ArpgCrossSeamHitPayload, ArpgZonePayload, ArpgGlobalEventPayload, and sample_abilities.json."
+    values:
+      - { name: ALL, value: 0 }
+      - { name: ENEMY, value: 1 }
+      - { name: ALLY, value: 2 }
+      - { name: SELF, value: 3 }
+      - { name: ALIVE, value: 4 }
+      - { name: DEAD, value: 5 }
+      - { name: STRUCTURE, value: 6 }
+      - { name: PLAYER, value: 7 }
+      - { name: NPC, value: 8 }
+      - { name: BOSS, value: 9 }
+      - { name: UNDEAD, value: 10 }
+      - { name: DEMON, value: 11 }
+
+  DamageType:
+    kind: enum
+    tag_type: u8
+    doc: "Canonical ARPG damage type discriminants matching 02-ability-framework.md Appendix."
+    variants:
+      - { id: 0, name: Slashing }
+      - { id: 1, name: Piercing }
+      - { id: 2, name: Crushing }
+      - { id: 3, name: Fire }
+      - { id: 4, name: Cold }
+      - { id: 5, name: Lightning }
+      - { id: 6, name: Poison }
+      - { id: 7, name: Holy }
+      - { id: 8, name: Shadow }
+      - { id: 99, name: TrueDamage, doc: "Unmitigable damage bypassing armor and resistances." }
+      - { id: 100, name: Healing, doc: "Adds to HP instead of subtracting." }
+
+  DamageOrigin:
+    kind: enum
+    tag_type: u8
+    doc: "Origin classification preventing infinite recursive reactive proc chains."
+    variants:
+      - { id: 0, name: DirectCast }
+      - { id: 1, name: ReactiveProc }
+      - { id: 2, name: PeriodicEffect }
+      - { id: 3, name: Environmental }
+
+  TargetingMode:
+    kind: enum
+    tag_type: u8
+    doc: "Ability targeting and delivery archetype."
+    variants:
+      - { id: 0, name: SelfTarget }
+      - { id: 1, name: TargetedEntity }
+      - { id: 2, name: GroundPoint }
+      - { id: 3, name: DirectionalProjectile }
+      - { id: 4, name: StationaryZone }
+      - { id: 5, name: AttachedAura }
+
+  SpellData:
+    kind: record
+    doc: "Epoch-versioned ARPG ability/spell definition using exact Q32.32 fixed-point and integer fields (DET-01)."
+    fields:
+      - { name: ability_id, type: u32 }
+      - { name: data_epoch, type: u32 }
+      - { name: targeting_mode, type: TargetingMode }
+      - { name: max_range, type: q32_32 }
+      - { name: base_damage, type: q32_32 }
+      - { name: damage_type, type: DamageType }
+      - { name: knockback_force, type: q32_32 }
+      - { name: armor_penetration_pct, type: q32_32 }
+      - { name: armor_penetration_flat, type: q32_32 }
+      - { name: resource_cost, type: i64 }
+      - { name: cooldown_ticks, type: u64 }
+      - { name: cast_time_ticks, type: u32 }
+      - { name: geometry, type: CollisionGeometry }
+      - { name: status_effect_id, type: "option<u16>" }
+      - { name: projectile_speed, type: q32_32 }
+      - { name: lifetime_ticks, type: u32 }
+      - { name: fuse_ticks, type: u32 }
+      - { name: pierce, type: u16 }
+      - { name: homing, type: bool }
+      - { name: pulse_interval_ticks, type: "option<u32>" }
+      - { name: duration_ticks, type: "option<u32>" }
+      - { name: falloff_curve, type: FalloffCurve }
+      - { name: falloff_radius, type: q32_32 }
+      - { name: target_filters, type: "vec<u16>", max_len: 16 }
+
+  DamageComponent:
+    kind: record
+    doc: "Single regular damage-type share (DamageType 0..=8) produced by Phase 1 conversion for independent per-type Phase 2 mitigation."
+    fields:
+      - { name: damage_type, type: DamageType }
+      - { name: amount, type: q32_32 }
+
+  CombatContext:
+    kind: record
+    doc: "Epoch-pinned cross-boundary combat payload finalized at Phase 1 Pre-Roll for Phase 2 target mitigation."
+    fields:
+      - { name: data_epoch, type: u32 }
+      - { name: attacker_id, type: EntityId }
+      - { name: attacker_arbiter_id, type: u32, doc: "Owning Arbiter ID of attacker_id captured at Phase 1 cast time so LeechHeal and ReactiveProcRequest route back to the attacker even after projectile handoffs." }
+      - { name: ability_id, type: u32 }
+      - { name: offensive_snapshot, type: OffensiveStats }
+      - { name: base_damage, type: q32_32 }
+      - { name: damage_type, type: DamageType }
+      - { name: damage_breakdown, type: "vec<DamageComponent>", max_len: 9, doc: "Post-conversion regular DamageType (0..=8) shares. When non-empty, Phase 2 mitigates each component independently against matching resistance/armor/penetration and sums post-mitigation values." }
+      - { name: crit_roll_seed, type: u64 }
+      - { name: knockback_force, type: q32_32 }
+      - { name: armor_penetration_pct, type: q32_32 }
+      - { name: armor_penetration_flat, type: q32_32 }
+      - { name: is_critical_strike, type: bool }
+      - { name: status_effect_id, type: "option<u16>" }
+      - { name: damage_origin, type: DamageOrigin }
+      - { name: proc_depth, type: u8 }
+      - { name: falloff_curve, type: FalloffCurve }
+      - { name: falloff_radius, type: q32_32 }
+      - { name: impact_distance, type: q32_32 }
+      - { name: conditionals, type: "vec<OffensiveCondition>", max_len: 8, doc: "Up to 8 attacker conditionals evaluated in ascending array index order." }
+
+  AbilityCastPayload:
+    kind: enum
+    tag_type: u8
+    doc: "ARPG simulation intent payloads carried opaquely inside EngineAction::GameIntent."
+    variants:
+      - id: 0
+        name: Targeted
+        fields:
+          - { name: target_id, type: EntityId }
+          - { name: ability_id, type: u32 }
+      - id: 1
+        name: GroundTargeted
+        fields:
+          - { name: destination, type: Vec2F }
+          - { name: ability_id, type: u32 }
+      - id: 2
+        name: SpawnProjectile
+        fields:
+          - { name: direction, type: Vec2F }
+          - { name: target_id, type: "option<EntityId>" }
+          - { name: ability_id, type: u32 }
+      - id: 3
+        name: UseConsumable
+        fields:
+          - { name: item_id, type: u32 }
+      - id: 4
+        name: Interact
+        fields:
+          - { name: target_entity, type: EntityId }
+      - id: 5
+        name: InternalPreparedHit
+        doc: "Internal-only prepared hit for reactive procs such as Thorns; rejected from client ingress."
+        fields:
+          - { name: target_id, type: EntityId }
+          - { name: context, type: CombatContext }
+
+  ArpgProjectilePayload:
+    kind: record
+    doc: "Opaque game_payload packed inside engine ProjectileActor.game_payload (ADR-0003 §6.2)."
+    fields:
+      - { name: context, type: CombatContext }
+      - { name: cascade_ability_id, type: "option<u32>" }
+      - { name: target_filters, type: "vec<u16>", max_len: 16 }
+
+  ArpgCrossSeamHitPayload:
+    kind: record
+    doc: "Canonical ARPG cross-seam hit payload wrapped inside ArpgRelayPayload::CrossSeamHit (<= 4096 B cap)."
+    fields:
+      - { name: projectile_id, type: EntityId }
+      - { name: owner_id, type: EntityId }
+      - { name: impact_position, type: Vec2F }
+      - { name: impact_direction, type: Vec2F }
+      - { name: context, type: CombatContext }
+      - { name: cascade_ability_id, type: "option<u32>" }
+      - { name: target_filters, type: "vec<u16>", max_len: 16 }
+
+  ArpgStatusSpreadRelayPayload:
+    kind: record
+    doc: "Cross-seam status effect spread carried inside ArpgRelayPayload::StatusSpread."
+    fields:
+      - { name: source_entity_id, type: EntityId }
+      - { name: effect, type: ActiveStatusEffect }
+
+  ArpgLeechHealRelayPayload:
+    kind: record
+    doc: "Cross-seam authoritative lifesteal/spell-vamp heal emitted by victim Arbiter inside ArpgRelayPayload::LeechHeal using single-hop best-effort delivery: check local ownership first; if remote and attacker_arbiter_id (or ArpgDotPulsePayload.caster_arbiter_id for DoTs) is a current neighbor, emit a single-hop OpaqueRelay with deterministic event_id domain 'SMA-LEECH-V1'; if stale or non-neighbor, drop deterministically and increment stale_remote_effect_drop_total."
+    fields:
+      - { name: attacker_id, type: EntityId }
+      - { name: source_victim_id, type: EntityId }
+      - { name: heal_hp, type: i64 }
+
+  ArpgReactiveProcRelayPayload:
+    kind: record
+    doc: "Cross-seam attacker OnHit proc request emitted by victim Arbiter inside ArpgRelayPayload::ReactiveProcRequest using single-hop best-effort delivery so the attacker's owning Arbiter enforces its own procs_this_tick < 4 budget: check local ownership first; if remote and attacker_arbiter_id (or ArpgDotPulsePayload.caster_arbiter_id for DoTs) is a current neighbor, emit a single-hop OpaqueRelay with deterministic event_id domain 'SMA-PROC-V1'; if stale or non-neighbor, drop deterministically and increment stale_remote_effect_drop_total."
+    fields:
+      - { name: attacker_id, type: EntityId }
+      - { name: victim_id, type: EntityId }
+      - { name: proc_ability_id, type: u32 }
+      - { name: damage_origin, type: DamageOrigin }
+      - { name: proc_depth, type: u8 }
+      - { name: impact_position, type: Vec2F }
+
+  ArpgRelayPayload:
+    kind: enum
+    tag_type: u8
+    doc: "Single canonical discriminated wrapper for ALL ARPG OpaqueRelay.payload messages (game_schema_version = 7; <= 4096 B incl. 2B version prefix)."
+    variants:
+      - id: 0
+        name: CrossSeamHit
+        fields:
+          - { name: payload, type: ArpgCrossSeamHitPayload }
+      - id: 1
+        name: ClaimRequest
+        fields:
+          - { name: payload, type: ArpgClaimRelayPayload }
+      - id: 2
+        name: ClaimResult
+        fields:
+          - { name: payload, type: ArpgClaimResultRelayPayload }
+      - id: 3
+        name: StatusSpread
+        fields:
+          - { name: payload, type: ArpgStatusSpreadRelayPayload }
+      - id: 4
+        name: LeechHeal
+        fields:
+          - { name: payload, type: ArpgLeechHealRelayPayload }
+      - id: 5
+        name: ReactiveProcRequest
+        fields:
+          - { name: payload, type: ArpgReactiveProcRelayPayload }
+
+  ArpgZonePayload:
+    kind: record
+    doc: "Opaque game_payload packed inside engine ZoneActor.game_payload."
+    fields:
+      - { name: context, type: CombatContext }
+      - { name: apply_on_enter, type: bool }
+      - { name: refresh_effect, type: bool }
+      - { name: target_filters, type: "vec<u16>", max_len: 16 }
+
+  ArpgGlobalEventPayload:
+    kind: record
+    doc: "Opaque payload packed inside engine GlobalEventRequest/GlobalEventEnvelope (ADR-0003 §6.3)."
+    fields:
+      - { name: ability_id, type: u32 }
+      - { name: caster_id, type: EntityId }
+      - { name: context, type: CombatContext }
+      - { name: pulse_interval_ticks, type: "option<u32>" }
+      - { name: duration_ticks, type: "option<u32>" }
+      - { name: target_filters, type: "vec<u16>", max_len: 16 }

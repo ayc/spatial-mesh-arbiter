@@ -1,0 +1,262 @@
+{
+  "schema_version": 1,
+  "description": "Machine-verifiable conformance scenario matrix (Scenarios A-T), resolving T4-01 and T4-02.",
+  "scenarios": [
+    {
+      "id": "A",
+      "name": "Organic Split (Hitless Handoff)",
+      "profile": "mesh",
+      "requires_game": "boids-benchmark",
+      "setup": "Spawn 15 bots walking toward (0,0) with split_entity_threshold=10.",
+      "timeout_ms": 5000,
+      "assertions": [
+        "controller.active_arbiters >= 2 within 5000ms after 11th entity enters cell",
+        "sum(arbiter.entity_count) == 15 across all ticks during and after split",
+        "dropped_movement_proposals == 0 across split cutover_tick",
+        "all split rects satisfy zero-overlap zero-gap partition invariant"
+      ]
+    },
+    {
+      "id": "B",
+      "name": "Cross-Border Projectiles & Ghost Relays",
+      "profile": "mesh",
+      "requires_game": "boids-benchmark",
+      "setup": "5 bots on Arbiter West (x=-8m) and 5 bots on Arbiter East (x=+0.8m) across seam x=0 (inside projectile radius 1.5m at seam crossing) firing linear projectiles across the shared boundary.",
+      "timeout_ms": 5000,
+      "assertions": [
+        "ghost_updates_received > 0 on both neighboring Arbiters",
+        "projectile impact fires as a cross-border OpaqueRelay before destination transfer (cross_border_opaque_relays_applied >= 1)",
+        "every cross-border OpaqueRelay event_id is applied at most once (duplicate_hits == 0)",
+        "all intra-mesh RUDP datagrams pass 69-byte HMAC-SHA256 verification"
+      ]
+    },
+    {
+      "id": "C",
+      "name": "Blackhole Kinematic Dilation",
+      "profile": "mesh",
+      "requires_game": "boids-benchmark",
+      "setup": "Spawn 30 bots onto (0,0) with min_cell_size=20.0, safe_entity_threshold=10, critical_entity_threshold=30.",
+      "timeout_ms": 5000,
+      "assertions": [
+        "controller refuses split below min_cell_size (cell width >= 20.0 and height >= 20.0)",
+        "arbiter.dilation_factor_raw == 858993459 (exact 0.2 in Q32.32) once 30 entities reside in cell",
+        "every 60Hz tick executes continuously (no skipped ticks); per-tick kinematic step scales by dilation_factor",
+        "DownstreamPayload::DilationTelemetry delivered to connected clients"
+      ]
+    },
+    {
+      "id": "D",
+      "name": "Data Epoch Drift Rejection & Recovery",
+      "profile": "mesh",
+      "requires_game": "boids-benchmark",
+      "setup": "Force one Edge Node to data_epoch N-1 via /test-control/inject while Arbiters run on epoch N.",
+      "timeout_ms": 3000,
+      "assertions": [
+        "non-movement proposals on epoch N-1 receive explicit ActionFailed / RejectReason::DataEpochMismatch",
+        "zero state mutations applied for mismatched proposals",
+        "after Edge syncs to epoch N, subsequent proposals receive ActionAck without restart"
+      ]
+    },
+    {
+      "id": "E",
+      "name": "Stale Topology Buffer Timeout & Saturation",
+      "profile": "mesh",
+      "requires_game": "boids-benchmark",
+      "setup": "Submit future-epoch proposals (proposal.topology_epoch > current_topology_epoch) for an unowned entity with NO active pre-promotion shadow, matching stale_proposals_buffer, stale_proposals_capacity, and the 60-tick timeout in ingress-and-buckets.md.",
+      "timeout_ms": 5000,
+      "assertions": [
+        "buffered proposals exceeding MAX_EVENT_AGE_TICKS (60) emit explicit ActionFailed (zero silent drops)",
+        "exceeding stale_proposals_capacity emits deterministic ActionFailed / RejectReason::QueueFull"
+      ]
+    },
+    {
+      "id": "F",
+      "name": "Controller Outage During Global Event",
+      "profile": "mesh",
+      "requires_game": "boids-benchmark",
+      "setup": "Pause Controller RPC via /test-control/inject and submit a GlobalEventRequest.",
+      "timeout_ms": 3000,
+      "assertions": [
+        "Arbiter aborts escalation and emits ActionFailed to Edge Node",
+        "zero partial GlobalEventEnvelope executions occur on any Arbiter",
+        "pending_global_events queue length returns to 0"
+      ]
+    },
+    {
+      "id": "G",
+      "name": "Projectile Handoff Replay Deduplication",
+      "profile": "mesh",
+      "requires_game": "boids-benchmark",
+      "setup": "Inject duplicate/stale ProjectileHandoffMessage::Prepare frames during cross-border transfer.",
+      "timeout_ms": 4000,
+      "assertions": [
+        "receiver rejects duplicate/stale handoff_id Prepare frames",
+        "sender remains sole simulator until Commit",
+        "impact callbacks execute exactly once across replayed frames"
+      ]
+    },
+    {
+      "id": "H",
+      "name": "Merge Ledger Union Deduplication",
+      "profile": "mesh",
+      "requires_game": "boids-benchmark",
+      "setup": "Trigger sibling merge (Mini-Mesh merge_hysteresis_ticks = 120) and replay delayed OpaqueRelay packets via replay_relay within <= 30 ticks of merge cutover (inside the 60-tick ledger horizon).",
+      "timeout_ms": 6000,
+      "assertions": [
+        "absorbing Arbiter unions LedgerBucketSnapshot entries deterministically",
+        "replayed event_ids post-merge return LedgerInsertResult::Duplicate (zero double-apply)",
+        "if union exceeds idempotency_bucket_capacity, saturated_fail_closed latches true for bucket horizon"
+      ]
+    },
+    {
+      "id": "I",
+      "name": "Arbiter Crash Recovery (v1 Bounded Loss + Refund)",
+      "profile": "arpg",
+      "requires_game": "arpg",
+      "setup": "Spawn 10 bots on one Arbiter, create PendingTransaction in Meta, SIGKILL Arbiter.",
+      "timeout_ms": 20000,
+      "assertions": [
+        "Controller detects missed heartbeats, revokes producer, persists OwnershipEpochFence, publishes ArbiterCrashedEvent with partition_end_offsets, and re-provisions lost Rect (or marks Unassigned if pool empty)",
+        "neighboring Arbiters purge Ghost entities sourced from crashed_arbiter_id",
+        "reconnecting bots respawn cleanly and PendingTransaction transitions to REFUNDED after broker end-offset drain + zero un-triaged DLQ records"
+      ]
+    },
+    {
+      "id": "J",
+      "name": "Crash During Boss Loot Window (Audit Trail Integrity)",
+      "profile": "arpg",
+      "requires_game": "arpg",
+      "setup": "Emit MonsterDied hard event, wait for loot table roll, SIGKILL Arbiter before claim.",
+      "timeout_ms": 10000,
+      "assertions": [
+        "Meta DB retains committed MonsterDied + rolled drop rows with zero LootClaimed row"
+      ]
+    },
+    {
+      "id": "K",
+      "name": "Edge Node Crash & Fast-Path Session Resume",
+      "profile": "mesh",
+      "requires_game": "boids-benchmark",
+      "setup": "Connect 10 bots through Edge 1, SIGKILL Edge 1, reconnect bots to Edge 2 with resume_session_id.",
+      "timeout_ms": 10000,
+      "assertions": [
+        "Session Manager marks Edge 1 sessions ORPHANED within 7000ms (6s heartbeat TTL + 1s slack)",
+        "Arbiter starts logout fuse and halts downstream writes to dead Edge 1",
+        "reconnecting on Edge 2 succeeds with AuthStatus::Ok, updates SessionMapping, and delivers bootstrap WorldSnapshot"
+      ]
+    },
+    {
+      "id": "L",
+      "name": "Edge Node Crash Without Reconnect (Orphan Expiry)",
+      "profile": "mesh",
+      "requires_game": "boids-benchmark",
+      "setup": "Connect 5 bots through Edge 1 with Mini-Mesh overrides logout_fuse_ticks = 180 (3s) and orphan_ttl_override_ticks = 300 (5s), SIGKILL Edge 1, do not reconnect.",
+      "timeout_ms": 15000,
+      "assertions": [
+        "entities despawn after logout_fuse_ticks (180 ticks / 3s) expires",
+        "orphaned SessionMapping entries prune after orphan_ttl_override_ticks (300 ticks / 5s)",
+        "late reconnect runs full Spawn Handshake with zero stale Ghost records"
+      ]
+    },
+    {
+      "id": "M",
+      "name": "Tiered NPC Cadence Scheduler",
+      "profile": "mesh",
+      "requires_game": "boids-benchmark",
+      "setup": "Spawn mixed NpcTier (T0CombatCritical..T3SocialStatic) entities moving across combat_radius and visible_radius.",
+      "timeout_ms": 5000,
+      "assertions": [
+        "high-priority tiers maintain full cadence while lower tiers throttle deterministically",
+        "reliable spawn/despawn lifecycle order is never violated"
+      ]
+    },
+    {
+      "id": "N",
+      "name": "Mass On-Screen NPC Saturation Budget Degradation",
+      "profile": "mesh",
+      "requires_game": "boids-benchmark",
+      "setup": "Place 250 mixed-tier entities inside one observer's visible_radius.",
+      "timeout_ms": 5000,
+      "assertions": [
+        "WorldSnapshot entity count respects max_len <= 512 and per-client byte budget",
+        "zero dropped EntityDespawn or lifecycle notifications; best-effort movement deltas thin lowest-tier first"
+      ]
+    },
+    {
+      "id": "O",
+      "name": "Interaction Contention Single-Winner Determinism",
+      "profile": "arpg",
+      "requires_game": "arpg",
+      "setup": "Two bots target the same interactable entity within the same tick.",
+      "timeout_ms": 3000,
+      "assertions": [
+        "exactly 1 winner succeeds and 1 loser receives deterministic rejection",
+        "replaying identical inputs yields bit-identical winner selection"
+      ]
+    },
+    {
+      "id": "P",
+      "name": "Metronome Drift & Heartbeat Loss Slew",
+      "profile": "mesh",
+      "requires_game": "boids-benchmark",
+      "setup": "Inject SyncHeartbeat +10 tick delta via /test-control/inject, then drop pacing SyncClock heartbeats for 12s while TCP lease ArbiterHeartbeat/HeartbeatAck continue (Option A+ is fail-stop on lease expiry).",
+      "timeout_ms": 18000,
+      "assertions": [
+        "arbiter.current_tick is strictly monotonic across all samples",
+        "per-frame delta(pacing_offset_us) <= 50 and abs(pacing_offset_us) <= 1000",
+        "abs(arbiter_tick - controller_tick) <= 1 within 5000ms of restoration",
+        "outlier deltas abs(diff) > 300 are ignored; offset decays to 0 after 3s SyncClock loss and emits degraded warning at 10s without tripping fail-stop TCP lease"
+      ]
+    },
+    {
+      "id": "Q",
+      "name": "Cross-Boundary Dilation Blend Continuity",
+      "profile": "mesh",
+      "requires_game": "boids-benchmark",
+      "setup": "Set neighboring Arbiters to dilation 1.0 and 0.2, fire projectiles through 4.0m blend band.",
+      "timeout_ms": 5000,
+      "assertions": [
+        "both Arbiters compute bit-identical alpha and effective_dilation matching conformance/vectors/dilation_curve.json",
+        "zero position or velocity discontinuity on ProjectileHandoff Commit tick",
+        "single-commit impact resolution"
+      ]
+    },
+    {
+      "id": "R",
+      "name": "Projectile Handoff Sender Crash After Prepare",
+      "profile": "mesh",
+      "requires_game": "boids-benchmark",
+      "setup": "Use /test-control/inject force_crash_after_prepare on sender Arbiter before Ack arrives.",
+      "timeout_ms": 9000,
+      "assertions": [
+        "receiver never promotes un-committed shadow to active owner",
+        "prepared shadow purges upon expiry or crash cleanup with zero phantom impacts"
+      ]
+    },
+    {
+      "id": "S",
+      "name": "Projectile Handoff Receiver Crash Before Ack",
+      "profile": "mesh",
+      "requires_game": "boids-benchmark",
+      "setup": "Deliver Prepare to receiver, SIGKILL receiver before Ack.",
+      "timeout_ms": 6000,
+      "assertions": [
+        "sender retains sole authority until valid Commit or expiry",
+        "restarted receiver ignores stale Prepare frames under previous epoch (zero double-sim)"
+      ]
+    },
+    {
+      "id": "T",
+      "name": "Idempotency Ledger Saturation Fail-Closed",
+      "profile": "mesh",
+      "requires_game": "boids-benchmark",
+      "setup": "Flood one impact_tick bucket with unique OpaqueRelay event_ids exceeding idempotency_bucket_capacity.",
+      "timeout_ms": 5000,
+      "assertions": [
+        "ledger memory remains strictly bounded at idempotency_bucket_capacity per bucket",
+        "ledger_overflow_drops > 0 and duplicate keys still return Duplicate",
+        "overflowed events are dropped fail-closed (zero double-apply) and bucket recovers once ring rotates past 60 ticks"
+      ]
+    }
+  ]
+}

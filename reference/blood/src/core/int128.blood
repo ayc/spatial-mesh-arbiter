@@ -1,0 +1,299 @@
+namespace sma.core.int128
+
+// Pure zero-effect software 128-bit arithmetic backing Q32.32 fixed-point math (ADR-0001).
+// Blood native integers stop at 64 bits and trap on overflow, division by zero,
+// and shift counts >= bit width by default. Every function below guards operands
+// prior to execution so saturation and wrapping helpers never trigger runtime traps.
+//
+// Invariants: DET-01 (no floats), DET-03 (pure), NO-IO-01 (omitted `needs` = zero effects).
+
+const U64_MAX: u64 = 18446744073709551615
+const I64_SIGN_BIT: u64 = 9223372036854775808
+const U64_LOW32_MASK: u64 = 4294967295
+const ISQRT_START_HI: u64 = 4611686018427387904
+
+@derive(Copy, Eq)
+pub struct U128 {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+@derive(Copy, Eq)
+pub struct I128 {
+    pub hi: i64,
+    pub lo: u64,
+}
+
+@derive(Copy, Eq)
+pub struct U128DivMod {
+    pub quot: U128,
+    pub rem: u64,
+}
+
+@derive(Copy, Eq)
+priv struct U64WithCarry {
+    val: u64,
+    carry: u64,
+}
+
+/// Computes `a + b (mod 2^64)` along with the carry bit (0 or 1) without trapping.
+priv fn u64_add_carry(a: u64, b: u64) -> U64WithCarry {
+    let room: u64 = U64_MAX - b
+    if a > room {
+        // Since a > U64_MAX - b, a >= room + 1 >= 1, so (a - room) - 1 cannot underflow.
+        U64WithCarry { val: (a - room) - 1, carry: 1 }
+    } else {
+        U64WithCarry { val: a + b, carry: 0 }
+    }
+}
+
+/// Computes `a - b (mod 2^64)` along with the borrow bit (0 or 1) without trapping.
+priv fn u64_sub_borrow(a: u64, b: u64) -> U64WithCarry {
+    if a >= b {
+        U64WithCarry { val: a - b, carry: 0 }
+    } else {
+        // Since a < b, a <= b - 1, so (U64_MAX - b) + a + 1 <= U64_MAX and cannot overflow.
+        U64WithCarry { val: (U64_MAX - b) + a + 1, carry: 1 }
+    }
+}
+
+/// Returns `|a|` as an exact `u64` for every `i64`, including `i64::MIN` (no unary `-` trap).
+pub fn i64_abs_to_u64(a: i64) -> u64 {
+    if a >= 0 {
+        a.to_u64()
+    } else {
+        // For any a < 0, ~a is in [0, i64::MAX], so (~a).to_u64() + 1 is in [1, 2^63].
+        (~a).to_u64() + 1
+    }
+}
+
+/// Compares two unsigned 128-bit integers: -1 if `a < b`, 0 if equal, 1 if `a > b`.
+pub fn u128_cmp(a: U128, b: U128) -> i32 {
+    if a.hi < b.hi {
+        -1
+    } else if a.hi > b.hi {
+        1
+    } else if a.lo < b.lo {
+        -1
+    } else if a.lo > b.lo {
+        1
+    } else {
+        0
+    }
+}
+
+/// Two's-complement negation modulo `2^128` without overflow traps.
+pub fn u128_neg(a: U128) -> U128 {
+    if a.lo == 0 {
+        if a.hi == 0 {
+            U128 { hi: 0, lo: 0 }
+        } else {
+            // a.hi >= 1 implies ~a.hi < U64_MAX, so (~a.hi) + 1 cannot overflow.
+            U128 { hi: (~a.hi) + 1, lo: 0 }
+        }
+    } else {
+        // a.lo >= 1 implies ~a.lo < U64_MAX, so (~a.lo) + 1 cannot overflow.
+        U128 { hi: ~a.hi, lo: (~a.lo) + 1 }
+    }
+}
+
+/// Unsigned 128-bit addition modulo `2^128` without overflow traps.
+pub fn u128_add(a: U128, b: U128) -> U128 {
+    let lo_r = u64_add_carry(a.lo, b.lo)
+    let hi_r1 = u64_add_carry(a.hi, b.hi)
+    let hi_r2 = u64_add_carry(hi_r1.val, lo_r.carry)
+    U128 { hi: hi_r2.val, lo: lo_r.val }
+}
+
+/// Unsigned 128-bit subtraction modulo `2^128` without overflow traps.
+pub fn u128_sub(a: U128, b: U128) -> U128 {
+    let lo_r = u64_sub_borrow(a.lo, b.lo)
+    let hi_r1 = u64_sub_borrow(a.hi, b.hi)
+    let hi_r2 = u64_sub_borrow(hi_r1.val, lo_r.carry)
+    U128 { hi: hi_r2.val, lo: lo_r.val }
+}
+
+/// Exact widening multiply `u64 * u64 -> U128` using a 32-bit split so no `u64` product overflows.
+pub fn u128_mul_u64(a: u64, b: u64) -> U128 {
+    let a_lo: u64 = a & U64_LOW32_MASK
+    let a_hi: u64 = a >> 32
+    let b_lo: u64 = b & U64_LOW32_MASK
+    let b_hi: u64 = b >> 32
+
+    // Each partial product is at most (2^32 - 1)^2 = 2^64 - 2^33 + 1 < U64_MAX.
+    let p0: u64 = a_lo * b_lo
+    let p1: u64 = a_lo * b_hi
+    let p2: u64 = a_hi * b_lo
+    let p3: u64 = a_hi * b_hi
+
+    let mid_r = u64_add_carry(p1, p2)
+    let mid_lo: u64 = mid_r.val << 32
+    let mid_hi: u64 = (mid_r.val >> 32) + (mid_r.carry << 32)
+
+    let lo_r = u64_add_carry(p0, mid_lo)
+    // True product is <= (2^64 - 1)^2 < 2^128, so hi <= 2^64 - 2 and cannot overflow u64.
+    let hi: u64 = p3 + mid_hi + lo_r.carry
+    U128 { hi, lo: lo_r.val }
+}
+
+/// Logical left shift on `U128`; returns zero for `shift >= 128`.
+pub fn u128_shl(v: U128, shift: u32) -> U128 {
+    if shift == 0 {
+        v
+    } else if shift >= 128 {
+        U128 { hi: 0, lo: 0 }
+    } else if shift >= 64 {
+        let s: u32 = shift - 64
+        U128 { hi: v.lo << s, lo: 0 }
+    } else {
+        let rshift: u32 = 64 - shift
+        U128 { hi: (v.hi << shift) | (v.lo >> rshift), lo: v.lo << shift }
+    }
+}
+
+/// Logical right shift on `U128`; returns zero for `shift >= 128`.
+pub fn u128_shr(v: U128, shift: u32) -> U128 {
+    if shift == 0 {
+        v
+    } else if shift >= 128 {
+        U128 { hi: 0, lo: 0 }
+    } else if shift >= 64 {
+        let s: u32 = shift - 64
+        U128 { hi: 0, lo: v.hi >> s }
+    } else {
+        let lshift: u32 = 64 - shift
+        U128 { hi: v.hi >> shift, lo: (v.lo >> shift) | (v.hi << lshift) }
+    }
+}
+
+/// Exact unsigned division with remainder for `n: U128` divided by `d: u64`.
+/// If `d == 0`, returns saturated quotient `U128 { hi: U64_MAX, lo: U64_MAX }` and remainder `0`.
+pub fn u128_divmod_u64(n: U128, d: u64) -> U128DivMod {
+    if d == 0 {
+        return U128DivMod { quot: U128 { hi: U64_MAX, lo: U64_MAX }, rem: 0 }
+    }
+    let q_hi: u64 = n.hi / d
+    let r0: u64 = n.hi % d
+
+    // Invariant: 0 <= rem < d throughout all 64 iterations.
+    loop (i: u32 = 0, rem: u64 = r0, q_lo: u64 = 0) {
+        if i >= 64 {
+            break U128DivMod { quot: U128 { hi: q_hi, lo: q_lo }, rem }
+        }
+        let bit_shift: u32 = 63 - i
+        let bit: u64 = (n.lo >> bit_shift) & 1
+        let rem_msb: u64 = rem >> 63
+        let rem_shifted: u64 = (rem << 1) | bit
+
+        if rem_msb != 0 || rem_shifted >= d {
+            let next_rem: u64 = if rem_msb != 0 {
+                // rem_msb == 1 implies rem >= 2^63, so d > 2^63 and (2*rem + bit - d) <= d - 1 <= U64_MAX.
+                // (U64_MAX - d) + rem_shifted + 1 computes that exact difference without overflow.
+                (U64_MAX - d) + rem_shifted + 1
+            } else {
+                rem_shifted - d
+            }
+            continue(i + 1, next_rem, (q_lo << 1) | 1)
+        } else {
+            continue(i + 1, rem_shifted, q_lo << 1)
+        }
+    }
+}
+
+/// Exact unsigned division `floor(n / d)` for `n: U128` and `d: u64`.
+/// If `d == 0`, returns `U128 { hi: U64_MAX, lo: U64_MAX }`.
+pub fn u128_div_u64(n: U128, d: u64) -> U128 {
+    u128_divmod_u64(n, d).quot
+}
+
+/// Exact integer floor square root `floor(sqrt(n))` for any `n: U128`.
+/// Result always fits in `u64` because `sqrt(2^128 - 1) = 2^64 - 1`.
+pub fn u128_isqrt(n: U128) -> u64 {
+    if n.hi == 0 && n.lo == 0 {
+        return 0
+    }
+    let start_bit: U128 = loop (b: U128 = U128 { hi: ISQRT_START_HI, lo: 0 }) {
+        if u128_cmp(b, n) <= 0 {
+            break b
+        }
+        continue(u128_shr(b, 2))
+    }
+    loop (rem: U128 = n, res: U128 = U128 { hi: 0, lo: 0 }, b: U128 = start_bit) {
+        if b.hi == 0 && b.lo == 0 {
+            break res.lo
+        }
+        let trial: U128 = u128_add(res, b)
+        let res_half: U128 = u128_shr(res, 1)
+        let next_b: U128 = u128_shr(b, 2)
+        if u128_cmp(rem, trial) >= 0 {
+            continue(u128_sub(rem, trial), u128_add(res_half, b), next_b)
+        } else {
+            continue(rem, res_half, next_b)
+        }
+    }
+}
+
+/// Exact signed widening multiply `i64 * i64 -> I128`.
+/// Magnitude is at most `(2^63)^2 = 2^126`, which always fits in signed `I128`.
+pub fn i128_mul_i64(a: i64, b: i64) -> I128 {
+    let a_neg: bool = a < 0
+    let b_neg: bool = b < 0
+    let mag: U128 = u128_mul_u64(i64_abs_to_u64(a), i64_abs_to_u64(b))
+    if (a_neg != b_neg) && (mag.hi != 0 || mag.lo != 0) {
+        let neg: U128 = u128_neg(mag)
+        I128 { hi: neg.hi.to_i64(), lo: neg.lo }
+    } else {
+        I128 { hi: mag.hi.to_i64(), lo: mag.lo }
+    }
+}
+
+/// Arithmetic right shift of signed `I128` by 32 bits (floors toward -inf),
+/// clamped to `[i64::MIN, i64::MAX]`.
+pub fn i128_shr32_floor_sat(v: I128) -> i64 {
+    let shifted_hi: i64 = v.hi >> 32
+    let shifted_lo: u64 = (v.hi.to_u64() << 32) | (v.lo >> 32)
+    let lo_neg: bool = (shifted_lo & I64_SIGN_BIT) != 0
+
+    if shifted_hi == 0 && !lo_neg {
+        shifted_lo.to_i64()
+    } else if shifted_hi == -1 && lo_neg {
+        shifted_lo.to_i64()
+    } else if shifted_hi >= 0 {
+        std.i64.MAX
+    } else {
+        std.i64.MIN
+    }
+}
+
+/// Computes `clamp(trunc_div(i128(a) << 32, i128(b)), i64::MIN, i64::MAX)`
+/// truncating toward zero and saturating on division by zero per ADR-0001.
+pub fn i128_div_trunc_sat_i64(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        if a > 0 {
+            return std.i64.MAX
+        } else if a < 0 {
+            return std.i64.MIN
+        } else {
+            return 0
+        }
+    }
+    let neg: bool = (a < 0) != (b < 0)
+    let num: U128 = u128_shl(U128 { hi: 0, lo: i64_abs_to_u64(a) }, 32)
+    let b_abs: u64 = i64_abs_to_u64(b)
+    let q: U128 = u128_div_u64(num, b_abs)
+
+    if neg {
+        if q.hi != 0 || q.lo >= I64_SIGN_BIT {
+            std.i64.MIN
+        } else {
+            // q.lo < 2^63, so q.lo.to_i64() is in [0, i64::MAX] and negation cannot trap.
+            0 - q.lo.to_i64()
+        }
+    } else {
+        if q.hi != 0 || q.lo >= std.i64.MAX.to_u64() {
+            std.i64.MAX
+        } else {
+            q.lo.to_i64()
+        }
+    }
+}
