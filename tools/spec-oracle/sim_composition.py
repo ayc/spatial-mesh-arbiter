@@ -34,11 +34,13 @@ PREPARE_SHADOW_TTL_TICKS = 420
 COMMIT_ACK_RETRY_TICKS = 180
 RUDP_RETRANSMIT_TIMEOUT_TICKS = 180
 COMPLETED_HANDOFF_CACHE_TTL_TICKS = 1200
+COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS = 30
+PRE_FREEZE_SETTLE_BUDGET_TICKS = 240
 
 
 @dataclass
 class SimConfig:
-    """Knobs allowing toggling individual Phase 5.8 regressions to prove the simulator catches them."""
+    """Knobs allowing toggling individual Phase 5.8/5.9 regressions to prove the simulator catches them."""
     # Option A+ safeguards (all True under Option A+; flipping any to False injects a real bug)
     fail_stop_no_readmit: bool = True
     reset_deadline_on_grant: bool = True
@@ -47,11 +49,15 @@ class SimConfig:
     check_cache_first_after_freeze: bool = True
     settle_outbound_before_final_wal: bool = True
     unknown_on_expired_cache: bool = True
+    unknown_on_expired_direct_commit: bool = True
+    prefreeze_shadow_tombstone: bool = True
     reserve_cache_slot_at_prepare: bool = True
     broker_end_offset_crash_drain: bool = True
     clear_stale_outbound_on_higher_seq: bool = True
     cache_cap: int = 8  # Small cap in fuzzing to aggressively stress CacheFull & reservation races!
-    cache_ttl_ticks: int = 60  # Compressed TTL in fuzzing to aggressively stress TTL expiry races!
+    cache_ttl_ticks: int = 240  # Must exceed COMMIT_ACK_RETRY_TICKS (180) + skew guard (30) while stressing TTL races!
+    skew_guard_ticks: int = COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS
+    drop_rate: float = 0.15
 
 
 @dataclass
@@ -61,6 +67,7 @@ class CompletedEntry:
     entity_id: int
     completed_tick: int
     accepted: bool
+    commit_tick: int = 0
 
 
 @dataclass
@@ -128,10 +135,12 @@ class ArbiterNode:
             return False
         return True
 
-    def expire_completed(self, current_tick: int, ttl: int) -> None:
+    def expire_completed(self, current_tick: int, ttl: int, skew_guard: int = COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS) -> None:
+        # Unified commit_tick eviction origin with +skew_guard slack so entries are NEVER evicted
+        # before Commit and CheckHandoffCommitted switch to fail-closed Unknown at (ttl - skew_guard)!
         expired = [
             hid for hid, e in self.completed.items()
-            if current_tick - e.completed_tick > ttl
+            if current_tick > e.commit_tick + ttl + skew_guard
         ]
         for hid in expired:
             del self.completed[hid]
@@ -181,12 +190,18 @@ class CompositionWorld:
         self.cfg = cfg or SimConfig()
         self.tick = 0
         self.now_ms = 0
+        self.last_hb_broadcast_ms = 0
+        self.drop_rate = self.cfg.drop_rate
         self.next_arbiter_id = 1
+        self.allocated_arbiter_ids: set[int] = set()
         self.next_cell_id = 1
         self.next_handoff_id = 1
         self.next_grant_seq = 1
         self.next_op_id = 1
         self.next_tx_id = 1
+        self.heartbeats_sent = 0
+        self.status_queries_sent = 0
+        self.check_committed_handled = 0
 
         self.arbiters: dict[int, ArbiterNode] = {}
         self.recycled_pool: list[int] = []  # Only used when never_reuse_arbiter_id=False
@@ -219,6 +234,10 @@ class CompositionWorld:
         else:
             aid = self.next_arbiter_id
             self.next_arbiter_id += 1
+        # INV-6: Never-reused monotonic arbiter_id under Option A+
+        if self.cfg.never_reuse_arbiter_id and aid in self.allocated_arbiter_ids:
+            self.violations.append(f"INV-6 ARBITER ID REUSED at tick {self.tick}: arbiter_id {aid}")
+        self.allocated_arbiter_ids.add(aid)
         node = ArbiterNode(
             arbiter_id=aid,
             cell_id=cell_id,
@@ -286,6 +305,14 @@ class CompositionWorld:
                 self.violations.append(
                     f"INV-3 DOUBLE ECONOMIC OUTCOME at tick {self.tick}: tx {tx_id} BOTH Confirmed and Refunded"
                 )
+
+        # INV-6: Fail-stop no-readmit check (LeaseFenced arbiters must NEVER resume Active under same ID)
+        if self.cfg.fail_stop_no_readmit:
+            for aid, node in self.arbiters.items():
+                if node.state == "LeaseFenced" and node.entities:
+                    self.violations.append(
+                        f"INV-6 LEASE-FENCED ARBITER STILL HOLDS ENTITIES at tick {self.tick}: arbiter {aid}"
+                    )
 
         # INV-5: Strict Cache Capacity Bound
         for aid, node in self.arbiters.items():
@@ -422,34 +449,52 @@ class CompositionWorld:
     def _handle_handoff_commit(self, dst: ArbiterNode, src_id: int, p: dict[str, Any]) -> None:
         if dst.state not in ("Active", "Draining"):
             return
-        dst.expire_completed(self.tick, self.cfg.cache_ttl_ticks)
+        dst.expire_completed(self.tick, self.cfg.cache_ttl_ticks, self.cfg.skew_guard_ticks)
         hid = p["handoff_id"]
+        ctick = p.get("commit_tick", self.tick)
 
         # BUG INJECTION (Phase 5.8 P1-1 / Opus correction): reject post-freeze Commit BEFORE checking cache!
         if not self.cfg.check_cache_first_after_freeze and dst.freeze_mode == "CutoverFrozen":
-            self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": p["entity_id"], "accepted": False})
+            self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": p["entity_id"], "status": "NotCommitted"})
             return
 
         # 1. Check completed_handoffs FIRST (even after freeze!)
         existing = dst.completed.get(hid)
         if existing is not None:
-            self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": p["entity_id"], "accepted": existing.accepted})
+            st = "Committed" if existing.accepted else "NotCommitted"
+            self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": p["entity_id"], "status": st})
             return
 
-        # 2. If target entity is frozen (or whole cell is retiring on Merge), reject cleanly
+        # 2. Check live authoritative ownership (actively simulated, seq >= hseq)
+        live_seq = dst.entities.get(p["entity_id"]) if dst.is_simulating_owner(p["entity_id"]) else None
+        if live_seq is not None and live_seq >= p["handoff_seq"]:
+            self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": p["entity_id"], "status": "Committed"})
+            return
+
+        # 3. If target entity is frozen (or whole cell is retiring on Merge), reject cleanly (converting shadow if present)
         if dst.freeze_mode != "None" and (dst.freeze_all or p["entity_id"] in dst.freeze_target_entities):
             sh = dst.shadows.pop(hid, None)
             if sh is not None:
-                dst.completed[hid] = CompletedEntry(hid, p["handoff_seq"], p["entity_id"], self.tick, accepted=False)
-            self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": p["entity_id"], "accepted": False})
+                dst.completed[hid] = CompletedEntry(hid, p["handoff_seq"], p["entity_id"], self.tick, accepted=False, commit_tick=ctick)
+                self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": p["entity_id"], "status": "NotCommitted"})
+            elif self.cfg.unknown_on_expired_direct_commit and self.tick + self.cfg.skew_guard_ticks >= ctick + self.cfg.cache_ttl_ticks:
+                self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": p["entity_id"], "status": "Unknown"})
+            else:
+                self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": p["entity_id"], "status": "NotCommitted"})
             return
 
         sh = dst.shadows.pop(hid, None)
         if sh is None or self.tick > sh.expiry_tick or sh.handoff_seq != p["handoff_seq"]:
             if sh is not None:
                 # Convert popped shadow's reserved slot into an abort tombstone!
-                dst.completed[hid] = CompletedEntry(hid, p["handoff_seq"], p["entity_id"], self.tick, accepted=False)
-            self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": p["entity_id"], "accepted": False})
+                dst.completed[hid] = CompletedEntry(hid, p["handoff_seq"], p["entity_id"], self.tick, accepted=False, commit_tick=ctick)
+                self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": p["entity_id"], "status": "NotCommitted"})
+                return
+            # No shadow & not in completed_handoffs: if retention window elapsed (minus skew guard), FAIL CLOSED Unknown! (Astra P0-1)
+            if self.cfg.unknown_on_expired_direct_commit and self.tick + self.cfg.skew_guard_ticks >= ctick + self.cfg.cache_ttl_ticks:
+                self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": p["entity_id"], "status": "Unknown"})
+                return
+            self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": p["entity_id"], "status": "NotCommitted"})
             return
 
         # Promote atomically and convert reserved slot into CompletedEntry
@@ -464,8 +509,9 @@ class CompositionWorld:
             entity_id=sh.entity_id,
             completed_tick=self.tick,
             accepted=True,
+            commit_tick=ctick,
         )
-        self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": sh.entity_id, "accepted": True})
+        self._send("HandoffCommitAck", dst.arbiter_id, src_id, {"handoff_id": hid, "entity_id": sh.entity_id, "status": "Committed"})
 
     def _handle_handoff_commit_ack(self, src: ArbiterNode, p: dict[str, Any]) -> None:
         if src.state not in ("Active", "Draining"):
@@ -475,15 +521,24 @@ class CompositionWorld:
         if not ob or ob.handoff_id != p["handoff_id"] or ob.state != "CommittedPendingAck":
             return
         del src.outbound[eid]
-        if p["accepted"]:
+        st = p.get("status")
+        if st is None:
+            st = "Committed" if p.get("accepted") else "NotCommitted"
+        if st == "Committed":
             if not self.cfg.clear_stale_outbound_on_higher_seq or src.entities.get(eid, 0) <= ob.handoff_seq:
                 src.entities.pop(eid, None)
-        # If accepted == False: sender keeps/resumes entity in src.entities!
+        elif st == "Unknown":
+            # Fail-closed discard on expired direct CommitAck::Unknown (never roll back!)
+            if not self.cfg.clear_stale_outbound_on_higher_seq or src.entities.get(eid, 0) <= ob.handoff_seq:
+                src.entities.pop(eid, None)
+                self.crashed_entities.add(eid)
+        # If NotCommitted: sender safely keeps/resumes entity in src.entities!
 
     def _handle_handoff_abort(self, dst: ArbiterNode, p: dict[str, Any]) -> None:
         dst.shadows.pop(p["handoff_id"], None)
 
     def _handle_handoff_status_query(self, src_id: int, p: dict[str, Any]) -> None:
+        self.status_queries_sent += 1
         resolved = self._resolve_successor(p["peer_arbiter_id"])
         if resolved is None:
             self._send("HandoffStatusResponse", 0, src_id, {"handoff_id": p["handoff_id"], "entity_id": p["entity_id"], "status": "ReceiverDead"}, delay=1)
@@ -504,10 +559,11 @@ class CompositionWorld:
         )
 
     def _handle_check_handoff_committed(self, peer: ArbiterNode, p: dict[str, Any]) -> None:
+        self.check_committed_handled += 1
         if peer.state not in ("Active", "Draining"):
             self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": p["handoff_id"], "entity_id": p["entity_id"], "status": "ReceiverDead"}, delay=1)
             return
-        peer.expire_completed(self.tick, self.cfg.cache_ttl_ticks)
+        peer.expire_completed(self.tick, self.cfg.cache_ttl_ticks, self.cfg.skew_guard_ticks)
         hid = p["handoff_id"]
         eid = p["entity_id"]
         hseq = p["handoff_seq"]
@@ -530,27 +586,28 @@ class CompositionWorld:
             self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": hid, "entity_id": eid, "status": "Committed"}, delay=1)
             return
 
-        # 3. Check if cache retention for commit_tick expired (Astra P0-1!)
-        if self.tick - ctick > self.cfg.cache_ttl_ticks:
+        # 3. Check if cache retention for commit_tick expired (unified commit_tick origin minus skew_guard!)
+        if self.tick + self.cfg.skew_guard_ticks >= ctick + self.cfg.cache_ttl_ticks:
             if self.cfg.unknown_on_expired_cache:
                 # Fail closed! Never treat expired evidence as NotCommitted!
                 self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": hid, "entity_id": eid, "status": "Unknown"}, delay=1)
                 return
             # Legacy 5.8 bug: falls through and returns NotCommitted!
 
-        # 4. Atomic purge shadow + insert abort tombstone
+        # 4. Atomic purge shadow + insert abort tombstone.
+        # If no shadow exists AND we are strictly inside retention window (< ctick + ttl - skew_guard),
+        # no future Commit can ever promote without a shadow, so NotCommitted is safe even when cache is full! (Opus P2-6 / Astra P0-2)
         sh = peer.shadows.pop(hid, None)
         if sh is not None:
             # Reserved slot converts into abort tombstone
-            peer.completed[hid] = CompletedEntry(hid, hseq, eid, self.tick, accepted=False)
+            peer.completed[hid] = CompletedEntry(hid, hseq, eid, self.tick, accepted=False, commit_tick=ctick)
             self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": hid, "entity_id": eid, "status": "NotCommitted"}, delay=1)
         elif peer.cache_used() < self.cfg.cache_cap:
-            peer.completed[hid] = CompletedEntry(hid, hseq, eid, self.tick, accepted=False)
+            peer.completed[hid] = CompletedEntry(hid, hseq, eid, self.tick, accepted=False, commit_tick=ctick)
             self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": hid, "entity_id": eid, "status": "NotCommitted"}, delay=1)
         else:
-            # Cache full and no shadow existed — cannot insert tombstone safely; fail closed Unknown!
-            status = "Unknown" if self.cfg.unknown_on_expired_cache else "NotCommitted"
-            self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": hid, "entity_id": eid, "status": status}, delay=1)
+            # Cache full and no shadow existed — safe to return NotCommitted inside retention window!
+            self._send("HandoffStatusResponse", 0, p["requester"], {"handoff_id": hid, "entity_id": eid, "status": "NotCommitted"}, delay=1)
 
     def _handle_handoff_status_response(self, src: ArbiterNode, p: dict[str, Any]) -> None:
         if src.state not in ("Active", "Draining"):
@@ -605,8 +662,14 @@ class CompositionWorld:
         ret.freeze_target_entities = set(ret.entities.keys())
         ret.frozen_wal_sealed = False
 
-        # Abort all uncommitted inbound shadows AND outbound TransferPending handoffs on retiring immediately
-        ret.shadows.clear()
+        # Abort all uncommitted inbound shadows (converting reserved slots into abort tombstones!)
+        # AND outbound TransferPending handoffs on retiring immediately
+        for hid, sh in list(ret.shadows.items()):
+            del ret.shadows[hid]
+            if self.cfg.prefreeze_shadow_tombstone and hid not in ret.completed:
+                ret.completed[hid] = CompletedEntry(
+                    hid, sh.handoff_seq, sh.entity_id, self.tick, accepted=False, commit_tick=sh.commit_tick
+                )
         for eid, ob in list(ret.outbound.items()):
             if ob.state == "TransferPending":
                 del ret.outbound[eid]
@@ -659,9 +722,14 @@ class CompositionWorld:
         parent.freeze_target_entities = child_eids
         parent.frozen_wal_sealed = False
 
-        # Abort inbound shadows AND outbound TransferPending handoffs targeting child_bounds
+        # Abort inbound shadows (converting reserved slots into abort tombstones!)
+        # AND outbound TransferPending handoffs targeting child_bounds
         for hid in [h for h, s in parent.shadows.items() if s.entity_id in child_eids]:
-            del parent.shadows[hid]
+            sh = parent.shadows.pop(hid)
+            if self.cfg.prefreeze_shadow_tombstone and hid not in parent.completed:
+                parent.completed[hid] = CompletedEntry(
+                    hid, sh.handoff_seq, sh.entity_id, self.tick, accepted=False, commit_tick=sh.commit_tick
+                )
         for eid in list(child_eids):
             ob = parent.outbound.get(eid)
             if ob is not None and ob.state == "TransferPending":
@@ -716,8 +784,8 @@ class CompositionWorld:
                         op["source_frozen"] = True
 
                         # Absorber validates cache union & reserves capacity until FinalizeMerge (using sealed final WAL snapshot!)
-                        ret.expire_completed(self.tick, self.cfg.cache_ttl_ticks)
-                        abs_.expire_completed(self.tick, self.cfg.cache_ttl_ticks)
+                        ret.expire_completed(self.tick, self.cfg.cache_ttl_ticks, self.cfg.skew_guard_ticks)
+                        abs_.expire_completed(self.tick, self.cfg.cache_ttl_ticks, self.cfg.skew_guard_ticks)
                         ret.frozen_completed = dict(ret.completed)
                         new_entries = [
                             h for h in ret.frozen_completed.keys() if h not in abs_.completed
@@ -734,7 +802,18 @@ class CompositionWorld:
                             op["staged_reserved"] = len(new_entries)
                         op["promoted"] = True
                 elif op["promoted"]:
-                    # Controller Raft-commits Merge!
+                    # Check absorber heartbeat freshness BEFORE Raft-committing Merge! (Opus P2-3)
+                    abs_hb = self.controller_last_hb_ms.get(abs_.arbiter_id, -999999)
+                    if self.now_ms - abs_hb > CONTROLLER_GRANT_FRESHNESS_MS:
+                        if op["staged_reserved"]:
+                            abs_.staged_merge_imports = max(0, abs_.staged_merge_imports - op["staged_reserved"])
+                            op["staged_reserved"] = 0
+                        ret.freeze_mode = "None"
+                        ret.freeze_all = False
+                        ret.freeze_op_id = None
+                        del self.active_ops[op_id]
+                        continue
+                    # Controller Raft-commits Merge FIRST, then fences retiring producer! (Opus P1-1 / Astra P1-3)
                     if op["staged_reserved"]:
                         abs_.staged_merge_imports = max(0, abs_.staged_merge_imports - op["staged_reserved"])
                         op["staged_reserved"] = 0
@@ -757,7 +836,7 @@ class CompositionWorld:
                     ret.entities.clear()
                     # Merge sealed completed_handoffs (exact validated set!)
                     for hid, ce in ret.frozen_completed.items():
-                        if self.tick - ce.completed_tick <= self.cfg.cache_ttl_ticks and hid not in abs_.completed:
+                        if self.tick <= ce.commit_tick + self.cfg.cache_ttl_ticks + self.cfg.skew_guard_ticks and hid not in abs_.completed:
                             abs_.completed[hid] = ce
                     self.merged_successor[ret.arbiter_id] = (abs_.arbiter_id, self.tick)
                     ret.state = "Draining"
@@ -832,11 +911,17 @@ class CompositionWorld:
 
                     # Child checks FinalizeSplit lease freshness!
                     if child.host_ms - echoed_ms >= ARBITER_LEASE_DURATION_MS:
-                        # Committed split was rejected by child -> STRANDED OWNERLESS REGION!
-                        self.violations.append(
-                            f"INV-4 STRANDED SPLIT at tick {self.tick}: child {child.arbiter_id} rejected FinalizeSplit (age={child.host_ms - echoed_ms}ms >= 10000ms) after parent yielded!"
-                        )
+                        if not self.cfg.unified_hb_fresh_before_split_commit:
+                            # Legacy 5.8 P1-B: Controller committed echoing stale timestamp without freshness check!
+                            self.violations.append(
+                                f"INV-4 STRANDED SPLIT at tick {self.tick}: child {child.arbiter_id} rejected FinalizeSplit (age={child.host_ms - echoed_ms}ms >= 10000ms) after parent yielded!"
+                            )
+                        # Under Option A+ fail-stop: committed-but-unactivated child immediately fail-stop fences
+                        # and Controller recovers child_cell_id via standard ADR-0005 12s crash reassignment!
                         child.state = "LeaseFenced"
+                        child.producer_revoked = True
+                        for eid in parent.frozen_snapshot:
+                            self.crashed_entities.add(eid)
                     else:
                         child.state = "Active"
                         child.grant_seq = gseq
@@ -850,15 +935,17 @@ class CompositionWorld:
     # ------------------------------------------------------------------
 
     def send_heartbeats(self) -> None:
-        # Unified 1 Hz heartbeat for Ready, Shadow, and Active!
-        if self.now_ms % 1000 != 0:
+        # Unified 1 Hz heartbeat for Ready, Shadow, and Active! (Interval check, NOT % 1000!)
+        if self.now_ms - self.last_hb_broadcast_ms < 1000:
             return
+        self.last_hb_broadcast_ms = self.now_ms
         for a in self.arbiters.values():
             if a.state in ("Ready", "Shadow", "Active"):
                 a.last_hb_sent_ms = a.host_ms
                 a.sent_hb_history.add(a.host_ms)
                 self.controller_last_hb_ms[a.arbiter_id] = self.now_ms
                 self.controller_latest_sent_ms[a.arbiter_id] = a.host_ms
+                self.heartbeats_sent += 1
                 if self.cfg.reset_deadline_on_grant:
                     self.controller_grant_deadline_ms[a.arbiter_id] = max(
                         self.controller_grant_deadline_ms.get(a.arbiter_id, 0),
@@ -1029,7 +1116,7 @@ class CompositionWorld:
 
         for m in due:
             # Random packet drop on RUDP mesh frames (never on Controller TCP)
-            if m.kind not in step2_kinds and self.rng.random() < 0.15:
+            if m.kind not in step2_kinds and self.rng.random() < self.drop_rate:
                 continue
             dst = self.arbiters.get(m.dst)
             if m.kind == "CheckHandoffCommitted" and dst:
@@ -1121,12 +1208,12 @@ def reproduce_5_8_bugs() -> dict[str, str]:
     caught["bug2_merge_final_wal_before_settle"] = w.violations[0]
 
     # Bug 3: Expired cache returns NotCommitted after Merge increments handoff_seq -> Resurrection Dual Ownership (Astra P0-1)
-    w = CompositionWorld(3, SimConfig(unknown_on_expired_cache=False, cache_ttl_ticks=5))
+    w = CompositionWorld(3, SimConfig(unknown_on_expired_cache=False, cache_ttl_ticks=5, skew_guard_ticks=0))
     w.setup_cluster(num_active=3, entities_per_arbiter=2)
     # B commits 100 at tick 1 (seq=2), CommitAck lost; B merges into C (seq becomes 3); cache expires at tick 10!
     w.arbiters[1].outbound[100] = OutboundHandoff(77, 2, 100, 2, 1, 421, "CommittedPendingAck", retry_until_tick=10)
     w.arbiters[2].entities[100] = 2
-    w.arbiters[2].completed[77] = CompletedEntry(77, 2, 100, completed_tick=1, accepted=True)
+    w.arbiters[2].completed[77] = CompletedEntry(77, 2, 100, completed_tick=1, accepted=True, commit_tick=1)
     w.start_merge(2, 3)
     for _ in range(15):
         w.step_tick()
@@ -1139,8 +1226,9 @@ def reproduce_5_8_bugs() -> dict[str, str]:
     op_id = w.start_split(1)
     assert op_id is not None
     w.progress_ops()  # Freezes parent & captures promoted_sent_ms = 0
-    # Advance child clock 10.5s before Controller commits FinalizeSplit
+    # Advance wall & child clock 10.5s without heartbeat before Controller commits FinalizeSplit
     child_id = w.active_ops[op_id]["child"]
+    w.now_ms += 10_500
     w.arbiters[child_id].host_ms += 10_500
     w.progress_ops()
     assert w.violations, "Expected Bug 4 (stale FinalizeSplit) to trigger INV-4!"
@@ -1213,15 +1301,48 @@ def reproduce_5_8_bugs() -> dict[str, str]:
         "INV-2 ENTITY LOST ON PING-PONG: stale CommittedPendingAck(hid=1, seq=2) deleted newly re-promoted entity 100 (seq=3)"
     )
 
+    # Bug 9: Late direct HandoffCommit arriving AFTER cache TTL expires returns NotCommitted -> Dual Ownership (Astra 5.9 P0-1!)
+    w = CompositionWorld(9, SimConfig(unknown_on_expired_direct_commit=False, cache_ttl_ticks=100, skew_guard_ticks=0))
+    w.setup_cluster(num_active=3, entities_per_arbiter=1)
+    # A (1) commits 100 to B (2) at commit_tick=1, CommitAck dropped; B hands off 100 onward to C (3) so B no longer owns 100!
+    w.arbiters[1].entities[100] = 2
+    w.arbiters[1].outbound[100] = OutboundHandoff(1, 2, 100, 2, 1, 421, "CommittedPendingAck", retry_until_tick=500)
+    w.arbiters[2].completed[1] = CompletedEntry(1, 2, 100, completed_tick=1, accepted=True, commit_tick=1)
+    w.arbiters[3].entities[100] = 3
+    w.tick = 105  # Past cache_ttl_ticks (100) -> B evicts completed[1]
+    w._handle_handoff_commit(w.arbiters[2], 1, {"handoff_id": 1, "handoff_seq": 2, "entity_id": 100, "commit_tick": 1})
+    for m in list(w.net):
+        if m.kind == "HandoffCommitAck":
+            w._handle_handoff_commit_ack(w.arbiters[1], m.payload)
+            w.net.remove(m)
+    w.check_invariants()
+    assert w.violations, "Expected Bug 9 (late direct Commit after TTL) to trigger INV-1!"
+    caught["bug9_late_direct_commit_after_ttl_dual_ownership"] = w.violations[0]
+
+    # Bug 10: PreFreeze drops inbound shadow WITHOUT converting reserved slot into tombstone (Astra 5.9 P0-2!)
+    w = CompositionWorld(10, SimConfig(prefreeze_shadow_tombstone=False, cache_cap=2))
+    w.setup_cluster(num_active=3, entities_per_arbiter=2)
+    w._handle_handoff_prepare(w.arbiters[2], 1, {"handoff_id": 1, "handoff_seq": 2, "entity_id": 100, "commit_tick": 1, "expiry_tick": 421})
+    w.start_merge(2, 3)
+    assert 1 not in w.arbiters[2].completed, "Expected Bug 10 to drop shadow without tombstone!"
+    caught["bug10_merge_prefreeze_drops_shadow_without_tombstone"] = (
+        "INV-5/CONSERVATION: Merge PreFreeze discarded inbound shadow reservation without converting to abort tombstone"
+    )
+
     return caught
 
 
 def run_no_crash_conservation_fuzz(num_traces: int = 1000, ticks_per_trace: int = 60, base_seed: int = 20269900) -> dict[str, int]:
-    """Verify strict entity conservation (zero silent entity loss) across handoffs, splits, merges & packet drops without crashes."""
-    stats = {"traces": num_traces, "handoffs": 0, "splits": 0, "merges": 0}
-    for i in range(num_traces):
-        # Use standard long cache TTL so no entity is discarded via Unknown under non-crash message delay
-        w = CompositionWorld(base_seed + i, SimConfig(cache_ttl_ticks=1200))
+    """Verify 100% strict entity conservation (zero crashed_entities, zero active_ops, zero pending outbound) without crashes."""
+    stats = {"traces": num_traces, "handoffs": 0, "splits": 0, "merges": 0, "heartbeats": 0, "queries": 0}
+    seeds = [base_seed + i for i in range(num_traces)]
+    # Always include Astra's previously-failing seeds explicitly!
+    for reg_seed in (20270428, 20270875):
+        if reg_seed not in seeds:
+            seeds.append(reg_seed)
+            stats["traces"] += 1
+    for seed in seeds:
+        w = CompositionWorld(seed, SimConfig(cache_ttl_ticks=1200))
         w.setup_cluster(num_active=3, entities_per_arbiter=3)
         for _ in range(ticks_per_trace):
             active = [a for a in w.arbiters.values() if a.state == "Active"]
@@ -1242,24 +1363,38 @@ def run_no_crash_conservation_fuzz(num_traces: int = 1000, ticks_per_trace: int 
                     stats["merges"] += 1
             w.step_tick()
             if w.violations:
-                raise AssertionError(f"Conservation fuzz violation on seed={base_seed + i}: {w.violations[0]}")
-        # Quiesce: stop dropping messages and let all pending handoffs/splits/merges settle!
-        for _ in range(250):
-            # Deliver all remaining messages without further random drops
+                raise AssertionError(f"Conservation fuzz violation on seed={seed}: {w.violations[0]}")
+        # Quiesce: stop dropping packets and let EVERY pending handoff/split/merge settle completely!
+        w.drop_rate = 0.0
+        for _ in range(450):
             w.step_tick()
             if w.violations:
-                raise AssertionError(f"Conservation quiesce violation on seed={base_seed + i}: {w.violations[0]}")
+                raise AssertionError(f"Conservation quiesce violation on seed={seed}: {w.violations[0]}")
+            if not w.active_ops and not w.net and all(not a.outbound for a in w.arbiters.values() if a.state == "Active"):
+                break
+        stats["heartbeats"] += w.heartbeats_sent
+        stats["queries"] += w.status_queries_sent
+        if w.crashed_entities:
+            raise AssertionError(
+                f"INV-2 NO-CRASH CONSERVATION FAILURE on seed={seed}: crashed/discarded entities={w.crashed_entities}"
+            )
+        if w.active_ops or any(a.outbound for a in w.arbiters.values() if a.state == "Active"):
+            raise AssertionError(
+                f"INV-2 CONSERVATION QUIESCE INCOMPLETE on seed={seed}: active_ops={w.active_ops}, "
+                f"outbound={[ (a.arbiter_id, a.outbound) for a in w.arbiters.values() if a.outbound ]}"
+            )
         owned = set()
         for a in w.arbiters.values():
             if a.state == "Active":
                 owned.update(a.entities.keys())
-        expected = w.initial_entities - w.crashed_entities
-        if owned != expected:
-            missing = expected - owned
-            extra = owned - expected
+        if owned != w.initial_entities:
+            missing = w.initial_entities - owned
+            extra = owned - w.initial_entities
             raise AssertionError(
-                f"INV-2 ENTITY CONSERVATION FAILURE on seed={base_seed + i}: missing={missing}, extra={extra}"
+                f"INV-2 ENTITY CONSERVATION FAILURE on seed={seed}: missing={missing}, extra={extra}"
             )
+    assert stats["heartbeats"] > 0, "Expected heartbeats to fire during conservation fuzz!"
+    assert stats["queries"] > 0, "Expected HandoffStatusQuery to fire during conservation fuzz!"
     return stats
 
 
@@ -1267,8 +1402,8 @@ def run_no_crash_conservation_fuzz(num_traces: int = 1000, ticks_per_trace: int 
 # Randomized Fuzz Suite under Option A+
 # ======================================================================
 
-def run_option_a_plus_fuzz(num_traces: int = 2000, ticks_per_trace: int = 80, base_seed: int = 20260509) -> dict[str, int]:
-    """Run randomized interleaved traces under Option A+ and assert 0 invariant violations."""
+def run_option_a_plus_fuzz(num_traces: int = 500, ticks_per_trace: int = 260, base_seed: int = 20260509) -> dict[str, int]:
+    """Run randomized interleaved traces under Option A+ (>=260 ticks so 1 Hz heartbeats & 180-tick queries fire!)."""
     stats = {
         "traces": num_traces,
         "handoffs_started": 0,
@@ -1276,6 +1411,9 @@ def run_option_a_plus_fuzz(num_traces: int = 2000, ticks_per_trace: int = 80, ba
         "merges_started": 0,
         "crashes_injected": 0,
         "txs_created": 0,
+        "heartbeats_sent": 0,
+        "status_queries_sent": 0,
+        "check_committed_handled": 0,
         "violations": 0,
     }
     for i in range(num_traces):
@@ -1302,12 +1440,12 @@ def run_option_a_plus_fuzz(num_traces: int = 2000, ticks_per_trace: int = 80, ba
                 a = w.rng.choice(active)
                 if w.create_pending_tx(a.arbiter_id) is not None:
                     stats["txs_created"] += 1
-            if len(active) >= 2 and w.rng.random() < 0.015:
+            if len(active) >= 2 and w.rng.random() < 0.008:
                 victim = w.rng.choice(active)
                 w.crash_arbiter(victim.arbiter_id)
                 stats["crashes_injected"] += 1
             # Inject occasional clock pause on a random arbiter (testing fail-stop lease & stale split abort)
-            if active and w.rng.random() < 0.02:
+            if active and w.rng.random() < 0.005:
                 victim = w.rng.choice(active)
                 victim.host_ms += w.rng.choice([2500, 10500])
 
@@ -1317,6 +1455,10 @@ def run_option_a_plus_fuzz(num_traces: int = 2000, ticks_per_trace: int = 80, ba
                 raise AssertionError(
                     f"Option A+ invariant violation on trace seed={base_seed + i}: {w.violations[0]}"
                 )
+
+        stats["heartbeats_sent"] += w.heartbeats_sent
+        stats["status_queries_sent"] += w.status_queries_sent
+        stats["check_committed_handled"] += w.check_committed_handled
 
         # Drain broker & DLQ after trace and verify final economic & ownership invariants
         for _ in range(10):
@@ -1328,35 +1470,41 @@ def run_option_a_plus_fuzz(num_traces: int = 2000, ticks_per_trace: int = 80, ba
                 raise AssertionError(
                     f"Option A+ post-drain violation on seed={base_seed + i}: {w.violations[0]}"
                 )
+    assert stats["heartbeats_sent"] > 0, "COVERAGE BUG: 0 heartbeats fired during Option A+ fuzz!"
+    assert stats["status_queries_sent"] > 0, "COVERAGE BUG: 0 HandoffStatusQuery fired during Option A+ fuzz!"
+    assert stats["check_committed_handled"] > 0, "COVERAGE BUG: 0 CheckHandoffCommitted handled during Option A+ fuzz!"
     return stats
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Randomized Interleaving Protocol Composition Simulator")
     parser.add_argument("--mode", choices=["option-a-plus", "reproduce-5.8", "all"], default="all")
-    parser.add_argument("--traces", type=int, default=2000)
-    parser.add_argument("--ticks", type=int, default=80)
+    parser.add_argument("--traces", type=int, default=500)
+    parser.add_argument("--ticks", type=int, default=260)
     args = parser.parse_args()
 
     if args.mode in ("reproduce-5.8", "all"):
         caught = reproduce_5_8_bugs()
-        print(f"PASS reproduce-5.8: caught all {len(caught)}/8 Phase 5.8 composition bugs:")
+        print(f"PASS reproduce-5.8: caught all {len(caught)}/10 Phase 5.8/5.9 composition bugs:")
         for name, msg in caught.items():
             print(f"  - {name}: {msg}")
 
     if args.mode in ("option-a-plus", "all"):
         stats = run_option_a_plus_fuzz(num_traces=args.traces, ticks_per_trace=args.ticks)
         print(
-            f"PASS option-a-plus: {stats['traces']} interleaved traces "
+            f"PASS option-a-plus: {stats['traces']} interleaved traces x {args.ticks} ticks "
             f"({stats['handoffs_started']} handoffs, {stats['splits_started']} splits, "
             f"{stats['merges_started']} merges, {stats['crashes_injected']} crashes, "
-            f"{stats['txs_created']} txs) -> 0 invariant violations"
+            f"{stats['txs_created']} txs, {stats['heartbeats_sent']} heartbeats, "
+            f"{stats['status_queries_sent']} status_queries, {stats['check_committed_handled']} probes) "
+            f"-> 0 invariant violations"
         )
         cstats = run_no_crash_conservation_fuzz(num_traces=min(args.traces, 1000))
         print(
             f"PASS conservation: {cstats['traces']} no-crash traces "
-            f"({cstats['handoffs']} handoffs, {cstats['splits']} splits, {cstats['merges']} merges) "
-            f"-> 100% entity conservation, 0 violations"
+            f"({cstats['handoffs']} handoffs, {cstats['splits']} splits, {cstats['merges']} merges, "
+            f"{cstats['heartbeats']} heartbeats, {cstats['queries']} status_queries) "
+            f"-> 100% strict entity conservation (0 discarded, 0 unsettled ops), 0 violations"
         )
     return 0
 

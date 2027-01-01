@@ -55,9 +55,11 @@ CONTROLLER_REASSIGN_LEASE_MS = 12000
 CONTROLLER_GRANT_FRESHNESS_MS = 2000
 CONTROLLER_NEW_LEADER_GRACE_MS = 12000
 COMPLETED_HANDOFF_CACHE_TTL_TICKS = 1200
+COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS = 30
 COMPLETED_HANDOFF_CACHE_MAX_ENTRIES = 4096
 COMMIT_ACK_RETRY_TICKS = 180
 PREPARE_SHADOW_TTL_TICKS = 420
+PRE_FREEZE_SETTLE_BUDGET_TICKS = 240
 RUDP_RETRANSMIT_TIMEOUT_TICKS = 180
 RUDP_RELIABLE_WINDOW = 32
 RUDP_SENDER_QUEUE_MAX = 1024
@@ -319,12 +321,21 @@ class IdempotencyLedger:
         self.horizon = horizon
         self.bucket_capacity = bucket_capacity
         self.buckets = [LedgerBucket(bucket_capacity) for _ in range(horizon)]
+        # Horizon-wide O(1) secondary index: (event_id, target_id) -> (bucket_tick, outcome_code),
+        # bounded by horizon * bucket_capacity and pruned atomically on bucket rotation / clock jump.
+        self.active_key_index: dict[tuple[str, int], tuple[int, int]] = {}
         # Bounded per-tick future staging buckets (at most MAX_FUTURE_SKEW_TICKS=15 slots, MEM-01)
         self.deferred_buckets: dict[int, LedgerBucket] = {}
         # Per-entity fail-closed saturation latches (entity_id -> expires_at_tick)
         self.entity_saturation_latches: dict[int, int] = {}
         self.overflow_drop_count = 0
         self.merge_overflow_drop_count = 0
+
+    def _prune_bucket_from_index(self, idx: int) -> None:
+        for key in self.buckets[idx].entries:
+            indexed = self.active_key_index.get(key)
+            if indexed is not None and (indexed[0] % self.horizon) == idx:
+                del self.active_key_index[key]
 
     def on_clock_jump(self, prev_tick: int, resume_tick: int) -> int:
         """Clear skipped ring buckets on non-running resume_tick jump so fresh impacts never return spurious Overflow."""
@@ -334,13 +345,18 @@ class IdempotencyLedger:
         if span >= self.horizon:
             for b in self.buckets:
                 b.clear()
+            self.active_key_index.clear()
             return self.horizon
         for t in range(prev_tick + 1, resume_tick + 1):
-            self.buckets[t % self.horizon].clear()
+            idx = t % self.horizon
+            self._prune_bucket_from_index(idx)
+            self.buckets[idx].clear()
         return span
 
     def on_tick_start(self, current_tick: int) -> None:
-        self.buckets[current_tick % self.horizon].clear()
+        idx = current_tick % self.horizon
+        self._prune_bucket_from_index(idx)
+        self.buckets[idx].clear()
         # Prune expired per-entity handoff saturation latches (idempotency-ledger.md §3.2)
         expired_entities = [eid for eid, exp in self.entity_saturation_latches.items() if exp <= current_tick]
         for eid in expired_entities:
@@ -356,10 +372,35 @@ class IdempotencyLedger:
                 source_saturated=staged.saturated_fail_closed,
             )
 
+    def insert_with_outcome(
+        self, current_tick: int, impact_id: str, target_id: int, outcome_code: int = 0
+    ) -> str:
+        """Record an ActionProposal outcome into executing_arbiter.current_tick % horizon."""
+        return self.try_record(current_tick, current_tick, impact_id, target_id, outcome_code=outcome_code)
+
+    def lookup_outcome(self, current_tick: int, impact_id: str, target_id: int) -> int | None:
+        """Horizon-wide O(1) lookup across all 60 active ring buckets (for cross-tick ActionProposal retries)."""
+        indexed = self.active_key_index.get((impact_id, target_id))
+        if indexed is None:
+            return None
+        btick, ocode = indexed
+        if btick > current_tick or (current_tick - btick) >= self.horizon:
+            return None
+        return ocode
+
     def lookup_cached_outcome(
         self, current_tick: int, impact_tick: int, impact_id: str, target_id: int
     ) -> int | None:
-        """Checked BEFORE per-entity token-bucket deduction (ingress-and-buckets.md §2.1 step 5)."""
+        """Checked BEFORE per-entity token-bucket deduction (ingress-and-buckets.md §2.1 step 5).
+
+        Queries the horizon-wide O(1) active_key_index across all 60 active ring buckets so
+        ActionProposal retries arriving at current_tick + 1..current_tick + 59 find the cached outcome.
+        """
+        indexed = self.active_key_index.get((impact_id, target_id))
+        if indexed is not None:
+            btick, ocode = indexed
+            if btick <= current_tick and (current_tick - btick) < self.horizon:
+                return ocode
         if impact_tick > current_tick or (current_tick - impact_tick) >= self.horizon:
             return None
         return self.buckets[impact_tick % self.horizon].lookup_outcome((impact_id, target_id))
@@ -380,7 +421,10 @@ class IdempotencyLedger:
             return "Expired"
         bucket = self.buckets[impact_tick % self.horizon]
         key = (impact_id, target_id)
-        # 1. Duplicate ALWAYS precedes per-entity or bucket saturation rejection
+        # 1. Horizon-wide duplicate ALWAYS precedes per-entity or bucket saturation rejection
+        indexed = self.active_key_index.get(key)
+        if indexed is not None and indexed[0] <= current_tick and (current_tick - indexed[0]) < self.horizon:
+            return "Duplicate"
         if key in bucket.entries:
             return "Duplicate"
         # 2. Per-entity handoff saturation latch (isolated strictly to target_id)
@@ -390,7 +434,11 @@ class IdempotencyLedger:
             return "Overflow"
         # 3. Bucket capacity / global bucket saturation
         res = bucket.try_insert(key, outcome_code=outcome_code)
-        if res == "Overflow":
+        if res == "Inserted":
+            prev = self.active_key_index.get(key)
+            if prev is None or impact_tick >= prev[0]:
+                self.active_key_index[key] = (impact_tick, outcome_code)
+        elif res == "Overflow":
             self.overflow_drop_count += 1
         return res
 
@@ -447,6 +495,9 @@ class IdempotencyLedger:
             res = bucket.try_insert(key, outcome_code=outcome_code, latch_on_overflow=latch_on_overflow)
             if res == "Inserted":
                 imported += 1
+                prev = self.active_key_index.get(key)
+                if prev is None or bucket_tick >= prev[0]:
+                    self.active_key_index[key] = (bucket_tick, outcome_code)
             elif res == "Duplicate":
                 duplicates += 1
             else:
@@ -2032,16 +2083,18 @@ def _run_handoff_step2_vs_step4(
     receiver_cache_cap: int = COMPLETED_HANDOFF_CACHE_MAX_ENTRIES,
     receiver_cache_used_no_shadow: int = 0,
     cache_ttl_ticks: int = COMPLETED_HANDOFF_CACHE_TTL_TICKS,
+    skew_guard_ticks: int = COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS,
     sender_outbound_seq: int | None = None,
 ) -> dict[str, Any]:
     """Unified Option A+ Step-2 (CheckHandoffCommitted) vs Step-4 (Commit) handoff state machine.
 
     Enforces:
-      - Prepare slot reservation / CacheFull rejection
+      - Unified commit_tick origin + COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS = 30
+      - Evict completed_handoffs strictly when receiver_tick > commit_tick + TTL + skew_guard (1230)
       - Completed-cache-first evaluation even while receiver is PreFreeze / CutoverFrozen
-      - Expired cache returns fail-closed Unknown (never NotCommitted)
-      - Full cache with no shadow returns fail-closed Unknown
-      - Atomic shadow purge + abort tombstone on negative Step-2 probe
+      - Unknown returned on BOTH direct Commit AND CheckHandoffCommitted when receiver_tick + skew_guard >= commit_tick + TTL (1170)
+      - Inside retention window (< commit_tick + 1170) with no shadow, full cache safely returns NotCommitted
+      - Atomic shadow purge + abort tombstone on negative Step-2 probe or frozen/expired Step-4 Commit
       - Ping-pong guard: higher incoming handoff_seq clears stale outbound CommittedPendingAck
     """
     prepare_expiry_tick = commit_tick + PREPARE_SHADOW_TTL_TICKS
@@ -2050,6 +2103,7 @@ def _run_handoff_step2_vs_step4(
             "prepare_expiry_tick": prepare_expiry_tick,
             "sender_action": "TimeoutNoAck",
             "peer_status": None,
+            "commit_ack_status": None,
             "commit_ack_accepted": None,
             "final_owner": "Sender",
             "session_reconnect_required": False,
@@ -2068,6 +2122,7 @@ def _run_handoff_step2_vs_step4(
             "prepare_expiry_tick": prepare_expiry_tick,
             "sender_action": "AbortInsufficientLease",
             "peer_status": None,
+            "commit_ack_status": None,
             "commit_ack_accepted": None,
             "final_owner": "Sender",
             "session_reconnect_required": False,
@@ -2085,6 +2140,7 @@ def _run_handoff_step2_vs_step4(
             "prepare_expiry_tick": prepare_expiry_tick,
             "sender_action": "DiscardedOnReceiverCrash",
             "peer_status": "ReceiverDead",
+            "commit_ack_status": None,
             "commit_ack_accepted": None,
             "final_owner": "Discarded",
             "session_reconnect_required": True,
@@ -2106,6 +2162,7 @@ def _run_handoff_step2_vs_step4(
             "handoff_id": handoff_id,
             "handoff_seq": handoff_seq,
             "entity_id": entity_id,
+            "commit_tick": commit_tick,
             "completed_tick": send_tick,
             "accepted": True,
         }
@@ -2121,6 +2178,7 @@ def _run_handoff_step2_vs_step4(
     live_sender_seq = sender_outbound_seq if sender_outbound_seq is not None else handoff_seq
     probe_reply_status: str | None = None
     probe_reply_committed: bool | None = None
+    commit_ack_status: str | None = None
     commit_ack_accepted: bool | None = None
     tombstone_written = False
     sender_action: str | None = None
@@ -2136,14 +2194,19 @@ def _run_handoff_step2_vs_step4(
     end_tick = max(
         t for t in (send_tick, effective_commit_arrival, eff_probe_tick) if t is not None
     )
+    delayed_ack: bool | None = None
     for t in range(send_tick, end_tick + 1):
-        # Expire completed_handoffs strictly by TTL.
+        # Evict completed_handoffs strictly when receiver_tick > commit_tick + TTL + skew_guard (1230).
         expired_ids = [
             hid for hid, e in completed_handoffs.items()
-            if (t - int(e["completed_tick"])) > cache_ttl_ticks
+            if t > int(e["commit_tick"]) + cache_ttl_ticks + skew_guard_ticks
         ]
         for hid in expired_ids:
             del completed_handoffs[hid]
+        # Sweep expired uncommitted shadows (releasing reserved slot).
+        if shadow_active and t > prepare_expiry_tick:
+            shadow_active = False
+            shadow_has_reserved_slot = False
 
         # Step 2: CheckHandoffCommitted
         if eff_probe_tick is not None and t == eff_probe_tick and sender_action is None:
@@ -2154,12 +2217,14 @@ def _run_handoff_step2_vs_step4(
                     probe_reply_committed = True
                     peer_status = "Committed"
                     sender_action = "CommitPromotedViaControllerProbe"
+                    commit_ack_status = "Committed"
                     commit_ack_accepted = True
                 else:
                     probe_reply_status = "NotCommitted"
                     probe_reply_committed = False
                     peer_status = "NotCommitted"
                     sender_action = "RolledBackOnRejectViaControllerProbe"
+                    commit_ack_status = "NotCommitted"
                     commit_ack_accepted = False
                     if live_sender_seq <= handoff_seq:
                         sender_owns = True
@@ -2168,26 +2233,9 @@ def _run_handoff_step2_vs_step4(
                 probe_reply_committed = True
                 peer_status = "Committed"
                 sender_action = "CommitPromotedViaControllerProbe"
+                commit_ack_status = "Committed"
                 commit_ack_accepted = True
-            elif (t - commit_tick) > cache_ttl_ticks:
-                # Expired cache MUST fail closed to Unknown (never NotCommitted!).
-                probe_reply_status = "Unknown"
-                probe_reply_committed = None
-                peer_status = "Unknown"
-                sender_action = "DiscardedOnUnknown"
-                commit_ack_accepted = None
-                sender_owns = False
-            elif (not shadow_has_reserved_slot) and (
-                len(completed_handoffs) + receiver_cache_used_no_shadow >= receiver_cache_cap
-            ):
-                # Full cache with no reserved shadow slot MUST fail closed to Unknown!
-                probe_reply_status = "Unknown"
-                probe_reply_committed = None
-                peer_status = "Unknown"
-                sender_action = "DiscardedOnUnknown"
-                commit_ack_accepted = None
-                sender_owns = False
-            else:
+            elif shadow_active:
                 if atomic_abort_tombstone:
                     shadow_active = False
                     shadow_has_reserved_slot = False
@@ -2195,6 +2243,7 @@ def _run_handoff_step2_vs_step4(
                         "handoff_id": handoff_id,
                         "handoff_seq": handoff_seq,
                         "entity_id": entity_id,
+                        "commit_tick": commit_tick,
                         "completed_tick": t,
                         "accepted": False,
                     }
@@ -2203,65 +2252,127 @@ def _run_handoff_step2_vs_step4(
                 probe_reply_committed = False
                 peer_status = "NotCommitted"
                 sender_action = "RolledBackOnRejectViaControllerProbe"
+                commit_ack_status = "NotCommitted"
+                commit_ack_accepted = False
+                if live_sender_seq <= handoff_seq:
+                    sender_owns = True
+            elif t + skew_guard_ticks >= commit_tick + cache_ttl_ticks:
+                # Ambiguity cutoff (>= commit_tick + 1170): MUST fail closed to Unknown (never NotCommitted!).
+                probe_reply_status = "Unknown"
+                probe_reply_committed = None
+                peer_status = "Unknown"
+                sender_action = "DiscardedOnUnknown"
+                commit_ack_status = "Unknown"
+                commit_ack_accepted = None
+                sender_owns = False
+            else:
+                # Inside retention window (< commit_tick + 1170) with no shadow: NotCommitted is sound
+                # even when cache is full (insert tombstone only if slot available).
+                if atomic_abort_tombstone and (
+                    len(completed_handoffs) + receiver_cache_used_no_shadow < receiver_cache_cap
+                ):
+                    completed_handoffs[handoff_id] = {
+                        "handoff_id": handoff_id,
+                        "handoff_seq": handoff_seq,
+                        "entity_id": entity_id,
+                        "commit_tick": commit_tick,
+                        "completed_tick": t,
+                        "accepted": False,
+                    }
+                    tombstone_written = True
+                probe_reply_status = "NotCommitted"
+                probe_reply_committed = False
+                peer_status = "NotCommitted"
+                sender_action = "RolledBackOnRejectViaControllerProbe"
+                commit_ack_status = "NotCommitted"
                 commit_ack_accepted = False
                 if live_sender_seq <= handoff_seq:
                     sender_owns = True
 
-        # Step 4: Commit (ALWAYS checks completed_handoffs FIRST — even while PreFreeze / CutoverFrozen!)
+        # Step 4: Commit (unified rule with Step 2 — checks completed_handoffs FIRST even while PreFreeze/CutoverFrozen!)
         if effective_commit_arrival is not None and t == effective_commit_arrival:
             existing = completed_handoffs.get(handoff_id)
             if existing is not None:
-                ack = bool(existing["accepted"])
-            elif receiver_frozen:
-                # Reject active shadow on freeze by purging shadow & converting reserved slot to abort tombstone!
-                if shadow_active:
+                c_status = "Committed" if existing["accepted"] else "NotCommitted"
+                ack: bool | None = bool(existing["accepted"])
+            elif receiver_entities.get(entity_id, -1) >= handoff_seq:
+                c_status = "Committed"
+                ack = True
+            elif shadow_active:
+                if receiver_frozen or t > prepare_expiry_tick:
                     shadow_active = False
                     shadow_has_reserved_slot = False
                     completed_handoffs[handoff_id] = {
                         "handoff_id": handoff_id,
                         "handoff_seq": handoff_seq,
                         "entity_id": entity_id,
+                        "commit_tick": commit_tick,
                         "completed_tick": t,
                         "accepted": False,
                     }
                     tombstone_written = True
-                ack = False
-            elif shadow_active and t <= prepare_expiry_tick:
-                shadow_active = False
-                shadow_has_reserved_slot = False
-                receiver_entities[entity_id] = handoff_seq
-                receiver_owns = True
-                completed_handoffs[handoff_id] = {
-                    "handoff_id": handoff_id,
-                    "handoff_seq": handoff_seq,
-                    "entity_id": entity_id,
-                    "completed_tick": t,
-                    "accepted": True,
-                }
-                ack = True
+                    c_status = "NotCommitted"
+                    ack = False
+                else:
+                    shadow_active = False
+                    shadow_has_reserved_slot = False
+                    receiver_entities[entity_id] = handoff_seq
+                    receiver_owns = True
+                    completed_handoffs[handoff_id] = {
+                        "handoff_id": handoff_id,
+                        "handoff_seq": handoff_seq,
+                        "entity_id": entity_id,
+                        "commit_tick": commit_tick,
+                        "completed_tick": t,
+                        "accepted": True,
+                    }
+                    c_status = "Committed"
+                    ack = True
+            elif t + skew_guard_ticks >= commit_tick + cache_ttl_ticks:
+                # Ambiguity cutoff (>= commit_tick + 1170): direct Commit returns fail-closed Unknown!
+                c_status = "Unknown"
+                ack = None
             else:
+                if atomic_abort_tombstone and (
+                    len(completed_handoffs) + receiver_cache_used_no_shadow < receiver_cache_cap
+                ):
+                    completed_handoffs[handoff_id] = {
+                        "handoff_id": handoff_id,
+                        "handoff_seq": handoff_seq,
+                        "entity_id": entity_id,
+                        "commit_tick": commit_tick,
+                        "completed_tick": t,
+                        "accepted": False,
+                    }
+                    tombstone_written = True
+                c_status = "NotCommitted"
                 ack = False
 
-            commit_ack_accepted = ack if commit_ack_accepted is None else commit_ack_accepted
+            if commit_ack_status is None:
+                commit_ack_status = c_status
+                commit_ack_accepted = ack
             delayed_ack = ack
             if sender_action is None:
-                if ack:
+                if c_status == "Committed":
                     sender_action = "CommitPromoted"
                     peer_status = "Committed"
+                elif c_status == "Unknown":
+                    sender_action = "DiscardedOnUnknown"
+                    peer_status = "Unknown"
+                    sender_owns = False
                 else:
                     sender_action = "RolledBackOnReject"
                     peer_status = "NotCommitted"
                     if live_sender_seq <= handoff_seq:
                         sender_owns = True
-            elif not atomic_abort_tombstone and ack:
+            elif not atomic_abort_tombstone and c_status == "Committed":
                 # When tombstone is disabled (mutant), delayed Commit illegally promotes!
                 receiver_owns = True
-        else:
-            delayed_ack = None if t == send_tick else locals().get("delayed_ack")
 
     if sender_action is None:
         sender_action = "RolledBackOnReject"
         peer_status = "NotCommitted"
+        commit_ack_status = "NotCommitted"
         commit_ack_accepted = False
         if live_sender_seq <= handoff_seq:
             sender_owns = True
@@ -2286,6 +2397,7 @@ def _run_handoff_step2_vs_step4(
         "prepare_expiry_tick": prepare_expiry_tick,
         "sender_action": sender_action,
         "peer_status": peer_status,
+        "commit_ack_status": commit_ack_status,
         "commit_ack_accepted": commit_ack_accepted,
         "final_owner": final_owner,
         "session_reconnect_required": reconnect_req,
@@ -2313,6 +2425,7 @@ def simulate_handoff_lease(
     peer_committed: bool | None = None,
     controller_probe_tick: int | None = None,
     cache_ttl_ticks: int = COMPLETED_HANDOFF_CACHE_TTL_TICKS,
+    skew_guard_ticks: int = COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS,
     receiver_cache_cap: int = COMPLETED_HANDOFF_CACHE_MAX_ENTRIES,
     receiver_cache_used_no_shadow: int = 0,
 ) -> dict[str, Any]:
@@ -2333,11 +2446,13 @@ def simulate_handoff_lease(
         receiver_cache_cap=receiver_cache_cap,
         receiver_cache_used_no_shadow=receiver_cache_used_no_shadow,
         cache_ttl_ticks=cache_ttl_ticks,
+        skew_guard_ticks=skew_guard_ticks,
     )
     out = {
         "prepare_expiry_tick": res["prepare_expiry_tick"],
         "sender_action": res["sender_action"],
         "peer_status": res["peer_status"],
+        "commit_ack_status": res["commit_ack_status"],
         "commit_ack_accepted": res["commit_ack_accepted"],
         "final_owner": res["final_owner"],
         "session_reconnect_required": res["session_reconnect_required"],
@@ -2398,6 +2513,7 @@ def simulate_handoff_merge_successor_query(
     target_live_ownership: dict[int, dict[int, int]],  # arbiter_id -> {entity_id: handoff_seq}
     target_completed_handoffs: dict[int, dict[str, dict[str, Any]]],  # arbiter_id -> {handoff_id: entry}
     cache_ttl_ticks: int = COMPLETED_HANDOFF_CACHE_TTL_TICKS,
+    skew_guard_ticks: int = COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS,
     commit_tick: int | None = None,
     held_aside_outbound: dict[int, dict[int, int]] | None = None,
 ) -> dict[str, Any]:
@@ -2411,7 +2527,7 @@ def simulate_handoff_merge_successor_query(
     hop_chain: list[int] = [cur]
     while cur in succ_map and cur not in visited:
         nxt, merged_at = succ_map[cur]
-        if (query_tick - merged_at) > cache_ttl_ticks:
+        if query_tick > merged_at + cache_ttl_ticks + skew_guard_ticks:
             break
         visited.add(cur)
         cur = nxt
@@ -2428,9 +2544,13 @@ def simulate_handoff_merge_successor_query(
             "dual_ownership": False,
         }
 
-    # Check order: (1) completed_handoffs, (2) actively simulated live ownership excluding held-aside CommittedPendingAck copies, (3) expired-cache Unknown, (4) NotCommitted.
+    # Check order: (1) completed_handoffs, (2) actively simulated live ownership excluding held-aside CommittedPendingAck copies, (3) ambiguity-cutoff Unknown, (4) NotCommitted.
     cached = target_completed_handoffs.get(cur, {}).get(handoff_id)
-    cached_fresh = (cached is not None) and (query_tick - int(cached["completed_tick"]) <= cache_ttl_ticks)
+    if cached is not None:
+        cached_origin = int(cached.get("commit_tick", cached["completed_tick"]))
+        cached_fresh = query_tick <= cached_origin + cache_ttl_ticks + skew_guard_ticks
+    else:
+        cached_fresh = False
     if cached_fresh and bool(cached.get("accepted")):
         return {
             "resolved_peer_arbiter_id": cur,
@@ -2465,7 +2585,7 @@ def simulate_handoff_merge_successor_query(
             "confirmed_via": "live_ownership",
             "dual_ownership": False,
         }
-    if commit_tick is not None and (query_tick - commit_tick) > cache_ttl_ticks:
+    if commit_tick is not None and (query_tick + skew_guard_ticks >= commit_tick + cache_ttl_ticks):
         return {
             "resolved_peer_arbiter_id": cur,
             "hop_chain": hop_chain,
@@ -2556,9 +2676,10 @@ def simulate_completed_handoffs_cache_full(
     ttl_ticks: int,
     existing_completed_ticks: list[int],
     prepare_tick: int,
+    skew_guard_ticks: int = COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS,
 ) -> dict[str, Any]:
-    """Strict TTL eviction: unexpired full cache rejects new Prepare with CacheFull (never evicting unexpired entries)."""
-    unexpired = [t for t in existing_completed_ticks if (prepare_tick - t) <= ttl_ticks]
+    """Strict commit_tick + TTL + skew_guard eviction: unexpired full cache rejects new Prepare with CacheFull."""
+    unexpired = [t for t in existing_completed_ticks if prepare_tick <= t + ttl_ticks + skew_guard_ticks]
     evicted = len(existing_completed_ticks) - len(unexpired)
     if len(unexpired) >= max_entries:
         return {
@@ -3405,7 +3526,7 @@ class SplitMergeSimulator:
         child_host_ms_on_receive: int | None = None,
         lease_duration_ms: int = ARBITER_LEASE_DURATION_MS,
     ) -> dict[str, Any]:
-        """Option A+ Controller pre-commit FinalizeSplit freshness check (CONTROLLER_GRANT_FRESHNESS_MS = 2000 ms)."""
+        """Option A+ Controller pre-commit FinalizeSplit freshness check & committed-but-unactivated child recovery."""
         hb_age_ms = now_ms - child_last_hb_arrival_ms
         if hb_age_ms > freshness_ms:
             return {
@@ -3414,6 +3535,9 @@ class SplitMergeSimulator:
                 "abort_reason": "StaleChildHeartbeat",
                 "deadline_reset": False,
                 "child_accepted_finalize": None,
+                "child_fail_stop_fenced": False,
+                "recovery_via_crash_reassignment": False,
+                "permanently_stranded": False,
                 "stranded_split": False,
             }
         recv_ms = child_host_ms_on_receive if child_host_ms_on_receive is not None else child_last_hb_sent_ms + 100
@@ -3424,7 +3548,10 @@ class SplitMergeSimulator:
             "abort_reason": None,
             "deadline_reset": True,
             "child_accepted_finalize": child_ok,
-            "stranded_split": not child_ok,
+            "child_fail_stop_fenced": not child_ok,
+            "recovery_via_crash_reassignment": not child_ok,
+            "permanently_stranded": False,
+            "stranded_split": False,
         }
 
 
@@ -4369,7 +4496,11 @@ def simulate_immediate_claim_arbitration(
     strictly BEFORE Step 5 local Interact proposals execute in ascending (entity_id, client_seq) order.
     """
     ordered_remote = sorted(
-        (c for c in remote_claims if c["target_entity_id"] == target_entity_id and c["claim_tick"] == current_tick),
+        (
+            c for c in remote_claims
+            if c["target_entity_id"] == target_entity_id
+            and abs(current_tick - c["claim_tick"]) <= MAX_EVENT_AGE_TICKS
+        ),
         key=lambda c: (c["source_arbiter_id"], c["event_id"]),
     )
     ordered_local = sorted(
@@ -4808,6 +4939,21 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     oc_lookup_game = oc_ledger.lookup_cached_outcome(200, 198, "12345678-0000-4000-8000-000000000003", 88)
     assert (oc_lookup_acc, oc_lookup_eng, oc_lookup_game) == (0, 4, 259)
 
+    # Phase 5.10: cross-tick ActionProposal dedupe (recorded at tick 100 -> looked up & retried at tick 101!)
+    xt_ledger = IdempotencyLedger(horizon=60, bucket_capacity=4)
+    xt_event_id = "12345678-0000-4000-8000-0000000000aa"
+    xt_insert_100 = xt_ledger.insert_with_outcome(100, xt_event_id, 55, outcome_code=259)
+    xt_lookup_101 = xt_ledger.lookup_cached_outcome(101, 101, xt_event_id, 55)
+    xt_lookup_101_direct = xt_ledger.lookup_outcome(101, xt_event_id, 55)
+    xt_retry_101 = xt_ledger.try_record(101, 101, xt_event_id, 55, outcome_code=259)
+    xt_lookup_159 = xt_ledger.lookup_outcome(159, xt_event_id, 55)
+    xt_ledger.on_tick_start(160)
+    xt_lookup_160 = xt_ledger.lookup_outcome(160, xt_event_id, 55)
+    assert xt_insert_100 == "Inserted"
+    assert xt_lookup_101 == 259 and xt_lookup_101_direct == 259
+    assert xt_retry_101 == "Duplicate"
+    assert xt_lookup_159 == 259 and xt_lookup_160 is None
+
     # >15-tick future-skew handoff admission guard (rejects with ClockSkewExceeded, zero mutation!)
     skew_ledger = IdempotencyLedger(horizon=60, bucket_capacity=4)
     skew_rep = skew_ledger.import_entity_snapshot_keys(
@@ -5055,6 +5201,18 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
                 "lookup_accepted": oc_lookup_acc,
                 "lookup_engine_reject": oc_lookup_eng,
                 "lookup_game_reject": oc_lookup_game,
+            },
+            "cross_tick_action_proposal_dedupe": {
+                "event_id": xt_event_id,
+                "entity_id": 55,
+                "recorded_tick": 100,
+                "retry_tick": 101,
+                "recorded_outcome_code": 259,
+                "insert_result": xt_insert_100,
+                "lookup_at_101": xt_lookup_101,
+                "retry_try_record_at_101": xt_retry_101,
+                "lookup_at_159": xt_lookup_159,
+                "lookup_at_160_after_rotation": xt_lookup_160,
             },
             "handoff_future_skew_rejection": {
                 "current_tick": 100,
@@ -5893,6 +6051,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     sample_completed_handoff_entry = {
         "handoff_id": "55555555-6666-4777-8888-999999999999",
         "handoff_seq": 2,
+        "commit_tick": 607,
         "completed_tick": 607,
         "accepted": True,
     }
@@ -6297,17 +6456,19 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         {"variant": "Ack", "handoff_id": "44444444-5555-4666-8777-888888888888", "handoff_seq": 1, "commit_tick": 607, "accepted": True, "reject_reason": "None"},
         {"variant": "Commit", "handoff_id": "44444444-5555-4666-8777-888888888888", "handoff_seq": 1, "commit_tick": 607, "final_snapshot": sample_proj_snap_commit},
         {"variant": "Abort", "handoff_id": "44444444-5555-4666-8777-888888888888", "handoff_seq": 1, "reason": "ClockSkewExceeded"},
-        {"variant": "CommitAck", "handoff_id": "44444444-5555-4666-8777-888888888888", "handoff_seq": 1, "accepted": True},
+        {"variant": "CommitAck", "handoff_id": "44444444-5555-4666-8777-888888888888", "handoff_seq": 1, "status": "Committed"},
     ]
-    proj_commit_ack_rejected = {"variant": "CommitAck", "handoff_id": "44444444-5555-4666-8777-888888888888", "handoff_seq": 1, "accepted": False}
+    proj_commit_ack_rejected = {"variant": "CommitAck", "handoff_id": "44444444-5555-4666-8777-888888888888", "handoff_seq": 1, "status": "NotCommitted"}
+    proj_commit_ack_unknown = {"variant": "CommitAck", "handoff_id": "44444444-5555-4666-8777-888888888888", "handoff_seq": 1, "status": "Unknown"}
     all_ent_handoff_msgs = [
         {"variant": "Prepare", "handoff_id": "55555555-6666-4777-8888-999999999999", "handoff_seq": 2, "topology_epoch": 4, "source_tick": 605, "commit_tick": 607, "prepare_expiry_tick": 1027, "snapshot": sample_entity_snap_prepare},
         {"variant": "Ack", "handoff_id": "55555555-6666-4777-8888-999999999999", "handoff_seq": 2, "commit_tick": 607, "accepted": True, "reject_reason": "None"},
         {"variant": "Commit", "handoff_id": "55555555-6666-4777-8888-999999999999", "handoff_seq": 2, "commit_tick": 607, "final_snapshot": sample_entity_snap_commit},
         {"variant": "Abort", "handoff_id": "55555555-6666-4777-8888-999999999999", "handoff_seq": 2, "reason": "AbortedByProbe"},
-        {"variant": "CommitAck", "handoff_id": "55555555-6666-4777-8888-999999999999", "handoff_seq": 2, "accepted": True},
+        {"variant": "CommitAck", "handoff_id": "55555555-6666-4777-8888-999999999999", "handoff_seq": 2, "status": "Committed"},
     ]
-    ent_commit_ack_rejected = {"variant": "CommitAck", "handoff_id": "55555555-6666-4777-8888-999999999999", "handoff_seq": 2, "accepted": False}
+    ent_commit_ack_rejected = {"variant": "CommitAck", "handoff_id": "55555555-6666-4777-8888-999999999999", "handoff_seq": 2, "status": "NotCommitted"}
+    ent_commit_ack_unknown = {"variant": "CommitAck", "handoff_id": "55555555-6666-4777-8888-999999999999", "handoff_seq": 2, "status": "Unknown"}
     split_chunk_val = {
         "variant": "SnapshotChunk",
         "chunk": {
@@ -6445,8 +6606,10 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         encode_roundtrip("LedgerBucketSnapshot", ledger_bucket_val),
         *[encode_roundtrip("ProjectileHandoffMessage", pm) for pm in all_proj_handoff_msgs],
         encode_roundtrip("ProjectileHandoffMessage", proj_commit_ack_rejected),
+        encode_roundtrip("ProjectileHandoffMessage", proj_commit_ack_unknown),
         *[encode_roundtrip("EntityHandoffMessage", em) for em in all_ent_handoff_msgs],
         encode_roundtrip("EntityHandoffMessage", ent_commit_ack_rejected),
+        encode_roundtrip("EntityHandoffMessage", ent_commit_ack_unknown),
         *[encode_roundtrip("SplitHandoffMessage", shm) for shm in all_split_handoff_msgs],
         *[encode_roundtrip("MergeHandoffMessage", mhm) for mhm in all_merge_handoff_msgs],
         *[encode_roundtrip("MeshInternalEvent", mie) for mie in all_mesh_internal_events],
@@ -7283,14 +7446,32 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             hc["peer_committed"],
             hc["controller_probe_tick"],
         )
-    # Prove cache-full-no-shadow probe returns fail-closed Unknown (Discarded).
+    # Phase 5.10: inside the 1170-tick safe window with no shadow, full cache safely returns NotCommitted!
     probe_full_no_shadow = simulate_handoff_lease(
         605, 607, 606, None,
         receiver_knows_handoff=False, receiver_alive=True,
         controller_probe_tick=788,
         receiver_cache_cap=4, receiver_cache_used_no_shadow=4,
     )
-    assert probe_full_no_shadow["peer_status"] == "Unknown" and probe_full_no_shadow["final_owner"] == "Discarded"
+    assert probe_full_no_shadow["peer_status"] == "NotCommitted" and probe_full_no_shadow["final_owner"] == "Sender"
+
+    # Phase 5.10: late direct Commit at tick 1301 (commit_tick=100) returns fail-closed Unknown with dual_ownership=False!
+    late_direct_commit_in = {
+        "handoff_id": "55555555-6666-4777-8888-999999999930",
+        "handoff_seq": 3,
+        "entity_id": 10,
+        "commit_tick": 100,
+        "ack_arrival_tick": 100,
+        "commit_arrival_tick": 1301,
+        "receiver_knows_handoff": True,
+        "receiver_alive": True,
+    }
+    late_direct_commit_out = _run_handoff_step2_vs_step4(**late_direct_commit_in)
+    assert late_direct_commit_out["commit_ack_status"] == "Unknown"
+    assert late_direct_commit_out["peer_status"] == "Unknown"
+    assert late_direct_commit_out["final_owner"] == "Discarded"
+    assert late_direct_commit_out["sender_owns"] is False
+    assert late_direct_commit_out["dual_ownership"] is False
     probe_commit_race_cases = [
         {
             "name": "probe_before_same_tick_delayed_commit_fences_shadow",
@@ -7334,7 +7515,7 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
         "query_tick": 900,
         "target_live_ownership": {},
         "target_completed_handoffs": {
-            3: {"55555555-6666-4777-8888-999999999910": {"handoff_seq": 7, "completed_tick": 650, "accepted": True}}
+            3: {"55555555-6666-4777-8888-999999999910": {"handoff_seq": 7, "commit_tick": 650, "completed_tick": 650, "accepted": True}}
         },
     }
     merge_succ_cached_out = simulate_handoff_merge_successor_query(**merge_succ_cached_in)
@@ -7397,8 +7578,9 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     cache_full_unexpired_in = {
         "max_entries": 4,
         "ttl_ticks": COMPLETED_HANDOFF_CACHE_TTL_TICKS,
+        "skew_guard_ticks": COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS,
         "existing_completed_ticks": [100, 200, 300, 400],
-        "prepare_tick": 1300,
+        "prepare_tick": 1330,
     }
     cache_full_unexpired_out = simulate_completed_handoffs_cache_full(**cache_full_unexpired_in)
     assert cache_full_unexpired_out["prepare_accepted"] is False and cache_full_unexpired_out["reject_reason"] == "CacheFull"
@@ -7406,8 +7588,9 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     cache_ttl_freed_in = {
         "max_entries": 4,
         "ttl_ticks": COMPLETED_HANDOFF_CACHE_TTL_TICKS,
+        "skew_guard_ticks": COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS,
         "existing_completed_ticks": [100, 200, 300, 400],
-        "prepare_tick": 1301,
+        "prepare_tick": 1331,
     }
     cache_ttl_freed_out = simulate_completed_handoffs_cache_full(**cache_ttl_freed_in)
     assert cache_ttl_freed_out["prepare_accepted"] is True and cache_ttl_freed_out["evicted_expired_count"] == 1
@@ -7421,7 +7604,10 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "prepare_shadow_ttl_ticks": PREPARE_SHADOW_TTL_TICKS,
             "commit_ack_retry_ticks": COMMIT_ACK_RETRY_TICKS,
             "rudp_retransmit_timeout_ticks": RUDP_RETRANSMIT_TIMEOUT_TICKS,
+            "completed_handoff_cache_ttl_ticks": COMPLETED_HANDOFF_CACHE_TTL_TICKS,
+            "completed_handoff_cache_skew_guard_ticks": COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS,
             "cases": handoff_cases,
+            "late_direct_commit_unknown_case": {"input": late_direct_commit_in, "expected": late_direct_commit_out},
             "probe_commit_race_cases": probe_commit_race_cases,
             "handoff_merge_successor_cases": [
                 {"name": "a_commits_to_b_merges_into_c_recycled_confirmed_via_cache", "input": merge_succ_cached_in, "expected": merge_succ_cached_out},
@@ -7866,7 +8052,22 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
     assert split_fresh_ok_out["raft_outcome"] == "Committed"
     assert split_fresh_ok_out["deadline_reset"] is True
     assert split_fresh_ok_out["child_accepted_finalize"] is True
+    assert split_fresh_ok_out["permanently_stranded"] is False
     assert split_fresh_ok_out["stranded_split"] is False
+
+    split_fresh_pause_in = {
+        "now_ms": 5000,
+        "child_last_hb_arrival_ms": 3000,
+        "child_last_hb_sent_ms": 2950,
+        "freshness_ms": CONTROLLER_GRANT_FRESHNESS_MS,
+        "child_host_ms_on_receive": 13000,
+    }
+    split_fresh_pause_out = SplitMergeSimulator.simulate_finalize_split_freshness_gate(**split_fresh_pause_in)
+    assert split_fresh_pause_out["raft_outcome"] == "Committed"
+    assert split_fresh_pause_out["child_accepted_finalize"] is False
+    assert split_fresh_pause_out["child_fail_stop_fenced"] is True
+    assert split_fresh_pause_out["recovery_via_crash_reassignment"] is True
+    assert split_fresh_pause_out["permanently_stranded"] is False
 
     lease_exact_10000_ack_in = {
         "controller_clock_ms": 0,
@@ -7986,6 +8187,10 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "finalize_split_fresh_heartbeat_commits": {
                 "input": split_fresh_ok_in,
                 "expected": split_fresh_ok_out,
+            },
+            "finalize_split_post_commit_pause_triggers_crash_recovery": {
+                "input": split_fresh_pause_in,
+                "expected": split_fresh_pause_out,
             },
             "arbiter_exact_10000ms_ack_fences_first": {
                 "input": lease_exact_10000_ack_in,
@@ -8557,6 +8762,16 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             eligible_entity_ids=[2],
         ),
     }
+    imm_cross_tick_remote = [
+        {"event_id": "44444444-0000-4000-8000-000000000041", "source_arbiter_id": 2, "target_entity_id": 800, "claimant_entity_id": 20, "claim_tick": 100},
+    ]
+    claim_cross_tick_remote_wins_case = {
+        "name": "immediate_remote_claim_issued_tick_100_processed_tick_101_wins",
+        "input": {"current_tick": 101, "target_entity_id": 800, "local_claims": [], "remote_claims": imm_cross_tick_remote},
+        "expected": simulate_immediate_claim_arbitration(current_tick=101, target_entity_id=800, local_claims=[], remote_claims=imm_cross_tick_remote),
+    }
+    assert claim_cross_tick_remote_wins_case["expected"]["winner"]["source"] == "remote"
+    assert claim_cross_tick_remote_wins_case["expected"]["winner"]["claimant_entity_id"] == 20
 
     inbox_entries = [
         {
@@ -8655,7 +8870,13 @@ def build_all_vectors() -> dict[pathlib.Path, str]:
             "remote_relay_behavioral_case": remote_relay_behavioral_case,
             "chunked_global_event_cases": chunked_ge_cases,
             "wide_zone_split_replication_case": wide_zone_split_case,
-            "claim_arbitration_cases": [claim_step4_beats_step5_case, claim_local_seq_case, claim_later_tick_conflict_case, claim_ineligible_skipped_case],
+            "claim_arbitration_cases": [
+                claim_step4_beats_step5_case,
+                claim_local_seq_case,
+                claim_later_tick_conflict_case,
+                claim_ineligible_skipped_case,
+                claim_cross_tick_remote_wins_case,
+            ],
             "recovery_inbox_pagination_case": inbox_pagination_case,
             "arpg_entity_ext_byte_size_proof": ext_byte_proofs["ArpgEntityExt"],
             "entity_ext_byte_size_proofs": ext_byte_proofs,

@@ -157,7 +157,8 @@ CREATE TABLE loot.drops (
     quantity                   BIGINT NOT NULL DEFAULT 1 CHECK (quantity >= 0 AND quantity <= 4294967295),
     location_x                 BIGINT NOT NULL,    -- Vec2F.x as Q32.32 raw i64 bits
     location_y                 BIGINT NOT NULL,    -- Vec2F.y as Q32.32 raw i64 bits
-    cell_id                    BIGINT NOT NULL CHECK (cell_id >= 0 AND cell_id <= 4294967295), -- Initial spawning cell_id; crash deferral matches static (location_x, location_y) against ArbiterCrashedEvent.lost_bounds (no TopologyCommittedEvent required).
+    stack_id                   BIGINT NOT NULL CHECK (stack_id >= 0 AND stack_id <= 4294967295), -- Isolates Blue/Green stacks during spatial crash deferral.
+    cell_id                    BIGINT NOT NULL CHECK (cell_id >= 0 AND cell_id <= 4294967295), -- Initial spawning cell_id; crash deferral matches static (location_x, location_y) scoped by stack_id against ArbiterCrashedEvent.lost_bounds (no TopologyCommittedEvent required).
     arbiter_id                 INTEGER NOT NULL,
     status                     TEXT NOT NULL DEFAULT 'ROLLED',
     -- ROLLED -> SPAWNED -> CLAIMED (normal)
@@ -195,7 +196,7 @@ CREATE TABLE loot.boss_lockouts (
 CREATE INDEX idx_drops_status ON loot.drops (status) WHERE status IN ('SPAWNED', 'DEFERRED');
 CREATE INDEX idx_drops_arbiter ON loot.drops (arbiter_id, status);
 CREATE INDEX idx_drops_cell ON loot.drops (cell_id, status);
-CREATE INDEX idx_drops_location ON loot.drops (location_x, location_y) WHERE status = 'SPAWNED';
+CREATE INDEX idx_drops_location ON loot.drops (stack_id, location_x, location_y) WHERE status = 'SPAWNED';
 CREATE INDEX idx_drops_eligible ON loot.drops USING gin (eligible_entities);
 CREATE INDEX idx_pity_character ON loot.pity_counters (character_id);
 CREATE INDEX idx_lockouts_character ON loot.boss_lockouts (character_id);
@@ -571,23 +572,30 @@ CREATE TABLE meta.ownership_epoch_fences (
     cell_id        BIGINT NOT NULL CHECK (cell_id >= 0 AND cell_id <= 4294967295),
     fenced_epoch   BIGINT NOT NULL CHECK (fenced_epoch >= 0),
     new_epoch      BIGINT NOT NULL CHECK (new_epoch >= 0),
-    new_arbiter_id BIGINT NOT NULL CHECK (new_arbiter_id >= 0 AND new_arbiter_id <= 4294967295),
+    new_arbiter_id BIGINT NOT NULL CHECK (new_arbiter_id >= 0 AND new_arbiter_id <= 4294967295), -- 0 = Unassigned sentinel when warm pool is empty; valid leased arbiter_id >= 1
     max_valid_tick BIGINT NOT NULL CHECK (max_valid_tick >= 0),
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (stack_id, cell_id, fenced_epoch)
 );
 
 -- ============================================================================
--- META ID LEASES & CRASH DRAIN BARRIERS (Pass 5.9b Option A+)
+-- META ID LEASES, CRASH DRAIN BARRIERS & DLQ PENDING (Phase 5.10 Option A+)
 -- ============================================================================
 
 -- Globally unique monotonic never-reused u32 ID block leases across Blue/Green stacks
 -- (1 <= id < 2^31; operational exhaustion alert at 2^30; next_id = 2^31 marks exhaustion).
 CREATE TABLE meta.id_leases (
-    namespace   TEXT PRIMARY KEY CHECK (namespace IN ('arbiter_id', 'cell_id', 'edge_node_id')),
+    namespace   TEXT PRIMARY KEY CHECK (namespace IN ('arbiter_id', 'cell_id', 'edge_node_id', 'ai_node_id')),
     next_id     BIGINT NOT NULL DEFAULT 1 CHECK (next_id >= 1 AND next_id <= 2147483648),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+INSERT INTO meta.id_leases (namespace, next_id) VALUES
+    ('arbiter_id', 1),
+    ('cell_id', 1),
+    ('edge_node_id', 1),
+    ('ai_node_id', 1)
+ON CONFLICT (namespace) DO NOTHING;
 
 -- Durable broker end-offset crash drain tracking per (stack_id, crashed_arbiter_id, partition_id).
 CREATE TABLE meta.crash_drain_barriers (
@@ -599,3 +607,17 @@ CREATE TABLE meta.crash_drain_barriers (
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (stack_id, crashed_arbiter_id, partition_id)
 );
+
+-- Unresolved DLQ triage barrier keyed on HardEventRecord fields (stack_id, cell_id, ownership_epoch, event_id).
+CREATE TABLE meta.dlq_pending (
+    stack_id        BIGINT NOT NULL CHECK (stack_id >= 0 AND stack_id <= 4294967295),
+    cell_id         BIGINT NOT NULL CHECK (cell_id >= 0 AND cell_id <= 4294967295),
+    ownership_epoch BIGINT NOT NULL CHECK (ownership_epoch >= 0),
+    event_id        UUID NOT NULL,
+    consumer_group  TEXT NOT NULL,
+    resolved        BOOLEAN NOT NULL DEFAULT false,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    resolved_at     TIMESTAMPTZ,
+    PRIMARY KEY (stack_id, cell_id, ownership_epoch, event_id, consumer_group)
+);
+CREATE INDEX idx_dlq_pending_unresolved ON meta.dlq_pending (stack_id, cell_id, ownership_epoch) WHERE resolved = false;

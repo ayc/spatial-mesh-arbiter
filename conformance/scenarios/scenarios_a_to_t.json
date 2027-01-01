@@ -62,7 +62,7 @@
       "name": "Stale Topology Buffer Timeout & Saturation",
       "profile": "mesh",
       "requires_game": "boids-benchmark",
-      "setup": "Hold a target entity in a pre-promotion split/merge/handoff shadow while flooding future-epoch proposals (proposal.topology_epoch > current_topology_epoch) matching ingress-and-buckets.md.",
+      "setup": "Submit future-epoch proposals (proposal.topology_epoch > current_topology_epoch) for an unowned entity with NO active pre-promotion shadow, matching stale_proposals_buffer, stale_proposals_capacity, and the 60-tick timeout in ingress-and-buckets.md.",
       "timeout_ms": 5000,
       "assertions": [
         "buffered proposals exceeding MAX_EVENT_AGE_TICKS (60) emit explicit ActionFailed (zero silent drops)",

@@ -24,7 +24,7 @@ types:
       - { name: GHOST_UPDATE, value: 10, doc: "GhostUpdate (Arbiter -> Arbiter RUDP: Unreliable for routine deltas; ReliableUnordered for requested keyframe repair responses)" }
       - { name: PLUGIN_META_REQUEST, value: 15, doc: "PluginMetaRequest (Arbiter -> Meta TCP / Event Bus)" }
       - { name: SPAWN_ENTITY_RESULT, value: 16, doc: "SpawnEntityResult (Arbiter -> Meta TCP / Event Bus deterministic spawn confirmation/failure)" }
-      - { name: MESH_INTERNAL_EVENT, value: 20, doc: "MeshInternalEvent (Arbiter <-> Arbiter RUDP)" }
+      - { name: MESH_INTERNAL_EVENT, value: 20, doc: "MeshInternalEvent (Arbiter <-> Arbiter RUDP; SpawnEntity / GameMetaCommand via authenticated Meta-to-Arbiter TCP)" }
       - { name: HARD_EVENT_RECORD, value: 30, doc: "HardEventRecord (Arbiter -> Event Bus)" }
       - { name: ARBITER_CRASHED_EVENT, value: 31, doc: "ArbiterCrashedEvent (Controller -> Event Bus)" }
       - { name: DEAD_LETTER_RECORD, value: 32, doc: "DeadLetterRecord (Consumer -> Event Bus DLQ)" }
@@ -90,15 +90,6 @@ types:
       - { id: 1, name: Committed }
       - { id: 2, name: NotCommitted }
       - { id: 3, name: Unknown, doc: "Fail-closed status when cache TTL expired or cache is full with no shadow; sender MUST discard local entity without rollback." }
-
-  HandoffCommittedStatus:
-    kind: enum
-    tag_type: u8
-    doc: "Receiver adjudication result returned by ArbiterControlMessage::HandoffCommittedReply."
-    variants:
-      - { id: 0, name: Committed }
-      - { id: 1, name: NotCommitted }
-      - { id: 2, name: Unknown, doc: "Fail-closed status when current_tick - commit_tick > COMPLETED_HANDOFF_CACHE_TTL_TICKS or cache is full with no shadow." }
 
   ArbiterControlMessage:
     kind: enum
@@ -195,7 +186,7 @@ types:
           - { name: final_wal_seq, type: u32 }
       - id: 14
         name: HandoffCommittedReply
-        doc: "Receiver reply to CheckHandoffCommitted: checks completed_handoffs first, then actively simulated live ownership (excluding held-aside CommittedPendingAck copies) with live_seq >= handoff_seq, then expired-cache Unknown check, else atomic shadow purge + abort tombstone -> NotCommitted (or Unknown if cache full with no shadow)."
+        doc: "Receiver reply to CheckHandoffCommitted: checks completed_handoffs first (even while PreFreeze/CutoverFrozen), then actively simulated live authoritative ownership (excluding held-aside CommittedPendingAck copies) with live_seq >= handoff_seq -> Committed, then active ShadowPendingCommit (atomic purge + abort tombstone -> NotCommitted), then if receiver_tick + COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS >= commit_tick + COMPLETED_HANDOFF_CACHE_TTL_TICKS (1170) -> Unknown, else NotCommitted (insert tombstone if slot available)."
         fields:
           - { name: handoff_id, type: uuid }
           - { name: status, type: HandoffCommittedStatus }
@@ -400,7 +391,7 @@ types:
           - { name: controller_tick, type: u64 }
       - id: 22
         name: CheckHandoffCommitted
-        doc: "Controller TCP probe processed in Step 2 (before Step 4 mesh messages). Check order: (1) completed_handoffs, (2) actively simulated live authoritative ownership (excluding held-aside CommittedPendingAck copies) with live_seq >= handoff_seq -> Committed, (3) current_tick - commit_tick > COMPLETED_HANDOFF_CACHE_TTL_TICKS -> Unknown, (4) atomic purge shadow + abort tombstone -> NotCommitted (or Unknown if cache full with no shadow)."
+        doc: "Controller TCP probe processed in Step 2 (before Step 4 mesh messages). Check order: (1) completed_handoffs (even while PreFreeze/CutoverFrozen), (2) actively simulated live authoritative ownership (excluding held-aside CommittedPendingAck copies) with live_seq >= handoff_seq -> Committed, (3) active ShadowPendingCommit -> atomic purge + abort tombstone -> NotCommitted, (4) if receiver_tick + COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS >= commit_tick + COMPLETED_HANDOFF_CACHE_TTL_TICKS (1170) -> Unknown, else NotCommitted (insert tombstone if slot available)."
         fields:
           - { name: handoff_id, type: uuid }
           - { name: handoff_seq, type: u64 }
@@ -630,7 +621,7 @@ types:
       - { name: cell_id, type: u32 }
       - { name: fenced_epoch, type: u32 }
       - { name: new_epoch, type: u32 }
-      - { name: new_arbiter_id, type: u32, doc: "New owning Arbiter ID for downstream consumer remapping." }
+      - { name: new_arbiter_id, type: u32, doc: "New owning Arbiter ID for downstream consumer remapping; 0 is the canonical Unassigned sentinel when the warm pool is empty (valid leased arbiter_ids from meta.id_leases are strictly 1 <= id < 2^31)." }
       - { name: max_valid_tick, type: u64 }
 
   PartitionEndOffset:
@@ -653,7 +644,7 @@ types:
       - { name: last_known_tick, type: u64 }
       - { name: detected_unix_us, type: u64 }
       - { name: affected_entities, type: "vec<EntityId>", max_len: 4096 }
-      - { name: partition_end_offsets, type: "vec<PartitionEndOffset>", max_len: 64, doc: "Committed broker end offset of EVERY partition in sma.stack.{stack_id}.hard_state (including empty partitions = 0) captured AFTER revoking the crashed Arbiter's producer." }
+      - { name: partition_end_offsets, type: "vec<PartitionEndOffset>", max_len: 64, doc: "Committed broker end offset of EVERY partition in sma.stack.{stack_id}.hard_state (normative <= 64 partition ceiling; including empty partitions = 0) captured AFTER revoking the crashed Arbiter's producer." }
 
   DeadLetterRecord:
     kind: record

@@ -471,6 +471,18 @@
     "lookup_engine_reject": 4,
     "lookup_game_reject": 259
   },
+  "cross_tick_action_proposal_dedupe": {
+    "event_id": "12345678-0000-4000-8000-0000000000aa",
+    "entity_id": 55,
+    "recorded_tick": 100,
+    "retry_tick": 101,
+    "recorded_outcome_code": 259,
+    "insert_result": "Inserted",
+    "lookup_at_101": 259,
+    "retry_try_record_at_101": "Duplicate",
+    "lookup_at_159": 259,
+    "lookup_at_160_after_rotation": null
+  },
   "handoff_future_skew_rejection": {
     "current_tick": 100,
     "max_future_skew_ticks": 15,

@@ -5,6 +5,8 @@
   "prepare_shadow_ttl_ticks": 420,
   "commit_ack_retry_ticks": 180,
   "rudp_retransmit_timeout_ticks": 180,
+  "completed_handoff_cache_ttl_ticks": 1200,
+  "completed_handoff_cache_skew_guard_ticks": 30,
   "cases": [
     {
       "name": "timely_ack_commit_promoted",
@@ -21,6 +23,7 @@
         "prepare_expiry_tick": 1027,
         "sender_action": "CommitPromoted",
         "peer_status": "Committed",
+        "commit_ack_status": "Committed",
         "commit_ack_accepted": true,
         "final_owner": "Receiver",
         "session_reconnect_required": false,
@@ -42,6 +45,7 @@
         "prepare_expiry_tick": 1027,
         "sender_action": "CommitPromoted",
         "peer_status": "Committed",
+        "commit_ack_status": "Committed",
         "commit_ack_accepted": true,
         "final_owner": "Receiver",
         "session_reconnect_required": false,
@@ -63,6 +67,7 @@
         "prepare_expiry_tick": 1027,
         "sender_action": "AbortInsufficientLease",
         "peer_status": null,
+        "commit_ack_status": null,
         "commit_ack_accepted": null,
         "final_owner": "Sender",
         "session_reconnect_required": false
@@ -83,6 +88,7 @@
         "prepare_expiry_tick": 1027,
         "sender_action": "RolledBackOnReject",
         "peer_status": "NotCommitted",
+        "commit_ack_status": "NotCommitted",
         "commit_ack_accepted": false,
         "final_owner": "Sender",
         "session_reconnect_required": false
@@ -103,6 +109,7 @@
         "prepare_expiry_tick": 1027,
         "sender_action": "RolledBackOnReject",
         "peer_status": "NotCommitted",
+        "commit_ack_status": "NotCommitted",
         "commit_ack_accepted": false,
         "final_owner": "Sender",
         "session_reconnect_required": false
@@ -123,6 +130,7 @@
         "prepare_expiry_tick": 1027,
         "sender_action": "TimeoutNoAck",
         "peer_status": null,
+        "commit_ack_status": null,
         "commit_ack_accepted": null,
         "final_owner": "Sender",
         "session_reconnect_required": false
@@ -143,6 +151,7 @@
         "prepare_expiry_tick": 1027,
         "sender_action": "DiscardedOnReceiverCrash",
         "peer_status": "ReceiverDead",
+        "commit_ack_status": null,
         "commit_ack_accepted": null,
         "final_owner": "Discarded",
         "session_reconnect_required": true
@@ -163,6 +172,7 @@
         "prepare_expiry_tick": 1027,
         "sender_action": "CommitPromoted",
         "peer_status": "Committed",
+        "commit_ack_status": "Committed",
         "commit_ack_accepted": true,
         "final_owner": "Receiver",
         "session_reconnect_required": false,
@@ -184,6 +194,7 @@
         "prepare_expiry_tick": 1027,
         "sender_action": "RolledBackOnRejectViaControllerProbe",
         "peer_status": "NotCommitted",
+        "commit_ack_status": "NotCommitted",
         "commit_ack_accepted": false,
         "final_owner": "Sender",
         "session_reconnect_required": false
@@ -204,6 +215,7 @@
         "prepare_expiry_tick": 1027,
         "sender_action": "RolledBackOnReject",
         "peer_status": "NotCommitted",
+        "commit_ack_status": "NotCommitted",
         "commit_ack_accepted": false,
         "final_owner": "Sender",
         "session_reconnect_required": false
@@ -224,6 +236,7 @@
         "prepare_expiry_tick": 1027,
         "sender_action": "CommitPromotedViaControllerProbe",
         "peer_status": "Committed",
+        "commit_ack_status": "Committed",
         "commit_ack_accepted": true,
         "final_owner": "Receiver",
         "session_reconnect_required": false,
@@ -245,6 +258,7 @@
         "prepare_expiry_tick": 1027,
         "sender_action": "RolledBackOnRejectViaControllerProbe",
         "peer_status": "NotCommitted",
+        "commit_ack_status": "NotCommitted",
         "commit_ack_accepted": false,
         "final_owner": "Sender",
         "session_reconnect_required": false
@@ -265,12 +279,41 @@
         "prepare_expiry_tick": 1027,
         "sender_action": "DiscardedOnUnknown",
         "peer_status": "Unknown",
+        "commit_ack_status": "Unknown",
         "commit_ack_accepted": null,
         "final_owner": "Discarded",
         "session_reconnect_required": true
       }
     }
   ],
+  "late_direct_commit_unknown_case": {
+    "input": {
+      "handoff_id": "55555555-6666-4777-8888-999999999930",
+      "handoff_seq": 3,
+      "entity_id": 10,
+      "commit_tick": 100,
+      "ack_arrival_tick": 100,
+      "commit_arrival_tick": 1301,
+      "receiver_knows_handoff": true,
+      "receiver_alive": true
+    },
+    "expected": {
+      "prepare_expiry_tick": 520,
+      "sender_action": "DiscardedOnUnknown",
+      "peer_status": "Unknown",
+      "commit_ack_status": "Unknown",
+      "commit_ack_accepted": null,
+      "final_owner": "Discarded",
+      "session_reconnect_required": true,
+      "probe_reply_status": null,
+      "probe_reply_committed": null,
+      "tombstone_written": false,
+      "delayed_commit_ack_accepted": null,
+      "sender_owns": false,
+      "receiver_owns": false,
+      "dual_ownership": false
+    }
+  },
   "probe_commit_race_cases": [
     {
       "name": "probe_before_same_tick_delayed_commit_fences_shadow",
@@ -343,6 +386,7 @@
           "3": {
             "55555555-6666-4777-8888-999999999910": {
               "handoff_seq": 7,
+              "commit_tick": 650,
               "completed_tick": 650,
               "accepted": true
             }
@@ -471,13 +515,14 @@
       "input": {
         "max_entries": 4,
         "ttl_ticks": 1200,
+        "skew_guard_ticks": 30,
         "existing_completed_ticks": [
           100,
           200,
           300,
           400
         ],
-        "prepare_tick": 1300
+        "prepare_tick": 1330
       },
       "expected": {
         "evicted_expired_count": 0,
@@ -491,13 +536,14 @@
       "input": {
         "max_entries": 4,
         "ttl_ticks": 1200,
+        "skew_guard_ticks": 30,
         "existing_completed_ticks": [
           100,
           200,
           300,
           400
         ],
-        "prepare_tick": 1301
+        "prepare_tick": 1331
       },
       "expected": {
         "evicted_expired_count": 1,

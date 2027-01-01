@@ -73,15 +73,15 @@ Live balance, `LiveConfig`, and static obstacle updates roll out with zero downt
 
 - **Shared (long-lived across deploys):**
   - **Postgres:** Durable Meta DB (backward-compatible schema migrations run prior to booting green), including:
-    - **`meta.ownership_epoch_fences`** keyed by `(stack_id, cell_id, fenced_epoch)` so every Meta Event Bus consumer worker performs fence-first lookup with identical durable cutoffs across all partitions.
-    - **`meta.id_leases`** leasing strictly monotonic, never-reused ID blocks (`1 <= id < 2^31`) for `arbiter_id`, `cell_id`, and `edge_node_id` globally across Blue/Green stacks. **Exhaustion alert:** page operators when any leased ID reaches **`2^30` (`1_073_741_824`)** to schedule maintenance before reaching `2^31`.
+    - **`meta.ownership_epoch_fences`** keyed by `(stack_id, cell_id, fenced_epoch)` so every Meta Event Bus consumer worker performs fence-first lookup with identical durable cutoffs across all partitions (`new_arbiter_id = 0` is the canonical `Unassigned` sentinel when the warm pool is empty).
+    - **`meta.id_leases`** leasing strictly monotonic, never-reused ID blocks (`1 <= id < 2^31`) for `'arbiter_id'`, `'cell_id'`, `'edge_node_id'`, and `'ai_node_id'` globally across Blue/Green stacks (newly elected Raft leaders discard unused block remainders and lease a fresh block). **Exhaustion alert:** page operators when any leased ID reaches **`2^30` (`1_073_741_824`)** to schedule maintenance before reaching `2^31`.
+    - **`meta.dlq_pending`** tracking unresolved quarantined records keyed by `(stack_id, cell_id, ownership_epoch, event_id, consumer_group)` so crash-refund barriers query `WHERE resolved = false`.
   - **Redis:** Ephemeral session registry (6s heartbeat TTL; drained sessions expire naturally). Monotonic `edge_node_id` eliminates `SessionMapping` and `edge:{id}:heartbeat` cross-stack collisions; **`account:{account_id}:session` remains global across stacks**.
 - **Per-version (ephemeral per stack):** Each deployed stack receives a strictly monotonically incremented `stack_id: u32` (stamped onto every `HardEventRecord`, `OwnershipEpochFence`, and `ArbiterCrashedEvent`), isolating its Mesh Controller, Arbiter Warm Pool, Edge Nodes, AI Nodes, Meta Platform worker deployments, and **fixed provisioned partitioned Redpanda topics**:
-  - `sma.stack.{stack_id}.hard_state` (partitioned by `partition_key`)
-  - `sma.stack.{stack_id}.commands`
+  - `sma.stack.{stack_id}.hard_state` (partitioned by `partition_key`; **normative `<= 64` partition ceiling**)
   - `sma.stack.{stack_id}.controller.events`
   - `sma.stack.{stack_id}.deadletter.{service}`
-  - Auto-topic-creation remains disabled; Blue/Green operators provision `sma.stack.{new_stack_id}.*` before booting green, drain old stack committed end offsets across every partition (including empty = `0`) before retiring old consumers, and retain DLQ archives per compliance policy before deleting old topics.
+  - Auto-topic-creation remains disabled; Meta delivers `SpawnEntity` and `GameMetaCommand` exclusively over directly addressed authenticated Meta-to-Arbiter TCP (`WireMessageType::MESH_INTERNAL_EVENT = 20`, no shared `commands` topic). Blue/Green operators provision `sma.stack.{new_stack_id}.*` before booting green, drain old stack committed end offsets across every partition (including empty = `0`) before retiring old consumers, and retain DLQ archives per compliance policy before deleting old topics.
 
 ### 5.2 Rollout Sequence
 

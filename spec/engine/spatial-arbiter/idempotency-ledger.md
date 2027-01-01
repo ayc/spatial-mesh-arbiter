@@ -22,6 +22,7 @@ Because the engine is game-blind (`BOUND-01`), the ledger stores only deduplicat
 | `MAX_EVENT_AGE_TICKS` | `LedgerLimits` in [`primitives.yaml`](../../schemas/engine/primitives.yaml) | `60` | Fixed ring horizon (1 second at 60Hz). |
 | `idempotency_bucket_capacity` | `BootConfig` in [`config.yaml`](../../schemas/engine/config.yaml) | `8192` | Maximum distinct keys stored in any single tick bucket. |
 | `buckets[0..60]` | Runtime ring | Empty | Fixed array of `MAX_EVENT_AGE_TICKS` buckets; each holds `entries` (ordered unique set of `(impact_id, target_id)`) and `saturated_fail_closed: bool`. |
+| `active_key_index` | Bounded O(1) index (`<= 60 * 8192`) | Empty | Horizon-wide secondary index mapping `(event_id, entity_id) -> (bucket_tick, outcome_code)` across all `60` active ring buckets; pruned atomically whenever a bucket clears on rotation or clock jump. |
 | `deferred_buckets` | Bounded map (`<= 15` future ticks) | Empty | Future-tick import staging map `tick -> BoundedBucket` (each capped at `idempotency_bucket_capacity` entries + `saturated_fail_closed: bool`, `MEM-01`). |
 | `entity_saturation_latches` | Ordered map (`EntityId -> u64`) | Empty | Per-entity fail-closed expiry tick (`expires_at_tick`) installed on saturated single-entity handoff without latching global Arbiter buckets. |
 | `overflow_drop_count` | Telemetry counter (`u64`) | `0` | Incremented on each live `try_record` returning `Overflow`. |
@@ -70,6 +71,8 @@ At the very beginning of every 60Hz tick (Step 0, prior to draining `internal_in
 ```text
 function on_tick_start(ledger, current_tick: u64):
     idx = current_tick % MAX_EVENT_AGE_TICKS
+    for key in ledger.buckets[idx].entries:
+        remove key from ledger.active_key_index if ledger.active_key_index[key].bucket_tick % MAX_EVENT_AGE_TICKS == idx
     ledger.buckets[idx].entries.clear()
     ledger.buckets[idx].saturated_fail_closed = false
     // Prune expired per-entity handoff saturation latches
@@ -119,7 +122,11 @@ function try_record(ledger, current_tick: u64, impact_tick: u64, key: (uuid, Ent
     bucket = ledger.buckets[idx]
     (_, target_id) = key
 
-    // 1. Duplicate always beats Overflow (even under global or per-entity saturation)
+    // 1. Horizon-wide duplicate ALWAYS beats Overflow (even across ticks or under global/per-entity saturation)
+    if key in ledger.active_key_index:
+        (btick, _) = ledger.active_key_index[key]
+        if btick <= current_tick and current_tick - btick < MAX_EVENT_AGE_TICKS:
+            return Duplicate
     if key in bucket.entries:
         return Duplicate
 
@@ -198,7 +205,7 @@ function merge_bucket_snapshot(
   if max_overflow_impact_tick != None:
       latch_expiry = max(latch_expiry or 0, max_overflow_impact_tick + MAX_EVENT_AGE_TICKS)
   ```
-- **Cached outcome lookup (`lookup_cached_outcome`):** Checked BEFORE per-entity token-bucket deduction (`ingress-and-buckets.md` §2.1 step 5). Returns `Some(outcome_code: u16)` if `(event_id, target_id)` exists in bucket `impact_tick % MAX_EVENT_AGE_TICKS` within horizon (`0 = Accepted`, `1..=255 = RejectReason + 1`, `0x0100..=0xFFFF = Game-plugin ActionRejection.reason_code`).
+- **Cached outcome lookup (`lookup_cached_outcome`):** Checked BEFORE per-entity token-bucket deduction (`ingress-and-buckets.md` §2.1 step 5). **Insertion** for `ActionProposal` selects bucket `executing_arbiter.current_tick % 60`. **Lookup** queries the horizon-wide O(1) secondary index `active_key_index: HashMap<(uuid, EntityId), (bucket_tick, outcome_code)>` (bounded by `60 * 8192` and pruned atomically on bucket rotation / clock jump) across **all `60` active ring buckets**, so retries arriving at `current_tick + 1..current_tick + 59` ALWAYS find the cached `outcome_code: u16` (`0 = Accepted`, `1..=255 = RejectReason + 1`, `0x0100..=0xFFFF = Game-plugin ActionRejection.reason_code`).
 
 ### 4.1 Merge Overflow Latch & 4.2 Transferable `EventDedupeRing`
 

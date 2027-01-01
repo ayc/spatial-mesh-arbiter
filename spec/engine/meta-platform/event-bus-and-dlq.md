@@ -13,10 +13,11 @@ The durable asynchronous Event Bus uses a **Kafka-compatible streaming API (Redp
 
 | Topic Pattern | Partition Key | Producer | Purpose |
 | :--- | :--- | :--- | :--- |
-| `sma.stack.{stack_id}.hard_state` | `HardEventRecord.partition_key` (e.g. `entity_id` / `transaction_id`) | Arbiter off-tick publisher | Fixed provisioned partitioned durable `HardEventRecord` stream per stack. |
-| `sma.stack.{stack_id}.commands` | `entity_id` / `event_id` | Meta Platform | Asynchronous inbound control/spawn commands targeted at Arbiters in `stack_id`. |
+| `sma.stack.{stack_id}.hard_state` | `HardEventRecord.partition_key` (e.g. `entity_id` / `transaction_id`) | Arbiter off-tick publisher | Fixed provisioned partitioned durable `HardEventRecord` stream per stack (**normative `<= 64` partition ceiling** matching `ArbiterCrashedEvent.partition_end_offsets`). |
 | `sma.stack.{stack_id}.controller.events` | `cell_id` / `crashed_arbiter_id` | Mesh Controller | Control-plane lifecycle events (`ArbiterCrashedEvent`, `OwnershipEpochFence`). |
 | `sma.stack.{stack_id}.deadletter.{service}` | `DeadLetterRecord.event_id` | Meta / mesh consumers | Quarantined poison/exhausted records for `consumer_service`. |
+
+Meta delivers `MeshInternalEvent::SpawnEntity` and `MeshInternalEvent::GameMetaCommand` exclusively over **directly addressed authenticated Meta-to-Arbiter TCP** (`target_arbiter.tcp_endpoint`, 4-byte `u32` LE length prefix + `WireMessageType::MESH_INTERNAL_EVENT = 20`, with Meta durable outbox retry and Arbiter `EventDedupeRing` deduplication on `event_id`). No shared `commands` topic is used.
 
 All Event Bus payloads MUST be encoded using canonical binary framing (`ADR-0004`) and carry a unique `event_id: uuid`. Ordering is guaranteed **per topic partition only**.
 
@@ -55,5 +56,5 @@ Silent dropping of unprocessable Event Bus records is forbidden (`MEM-02`, `ADR-
 ### 4.1 Bounded Retry Schedule & Non-Blocking DLQ Policy (`T2-05` Resolution)
 
 1. **Retry Budget & Backoff:** Failing transient persistence errors execute **`1` initial attempt + `4` retries** (`5` total attempts, `attempt_count = 1..=5`) separated by **`4` exponential backoff intervals**: **`100 ms`, `500 ms`, `2 s`, `5 s`**. Non-retryable poison/schema-decode errors route to DLQ immediately (`attempt_count = 1`).
-2. **Non-Blocking Quarantine Advance:** After exhausting retries (or decoding failure), the consumer MUST publish `DeadLetterRecord` to the DLQ topic, flush/ack broker delivery, **commit and advance** the source partition offset (preventing one malformed/poison record from stalling unrelated accounts on that partition), and increment `dlq_quarantined_total`.
+2. **Non-Blocking Quarantine Advance:** After exhausting retries (or decoding failure), the consumer MUST publish `DeadLetterRecord` to the DLQ topic, insert a durable row into **`meta.dlq_pending`** keyed on `(stack_id, cell_id, ownership_epoch, event_id, consumer_group)` (with `resolved = false`, matching `HardEventRecord` coordinates so crash-refund barriers can query unresolved DLQ rows directly!), flush/ack broker delivery, **commit and advance** the source partition offset (preventing one malformed/poison record from stalling unrelated accounts on that partition), and increment `dlq_quarantined_total`.
 3. **Consecutive-DLQ Alerting:** Emitting `>= 10` consecutive `DeadLetterRecord` entries on a single partition fires a high-severity operational alert (`consumer_dlq_burst`) for operator inspection without halting partition consumption unless explicitly tripped by operator intervention.

@@ -149,15 +149,25 @@ types:
       - { name: MAX_FUTURE_SKEW_TICKS, value: 15, doc: "Maximum tolerated forward tick skew before deferring/rejecting ledger imports." }
       - { name: MAX_CLIENT_WS_FRAME_BYTES, value: 65536 }
 
+  HandoffCommittedStatus:
+    kind: enum
+    tag_type: u8
+    doc: "Authoritative handoff commit adjudication result returned by EntityHandoffMessage::CommitAck, ProjectileHandoffMessage::CommitAck, and ArbiterControlMessage::HandoffCommittedReply."
+    variants:
+      - { id: 0, name: Committed }
+      - { id: 1, name: NotCommitted }
+      - { id: 2, name: Unknown, doc: "Fail-closed status when receiver_tick + COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS >= commit_tick + COMPLETED_HANDOFF_CACHE_TTL_TICKS (1170) or cache is full with no shadow; sender MUST discard, never roll back." }
+
   LeaseAndCutoverLimits:
     kind: const_group
     type: u64
-    doc: "Canonical host-monotonic lease, handoff shadow, cutover timeout, and EventDedupeRing TTL constants (Option A+)."
+    doc: "Canonical host-monotonic lease, handoff shadow, cutover timeout, PreFreeze settle budget, and EventDedupeRing TTL constants (Option A+)."
     values:
       - { name: ARBITER_LEASE_DURATION_MS, value: 10000, doc: "10s host-monotonic fail-stop Arbiter lease duration (strictly > max 5s Raft election + 1s heartbeat cadence, strictly < CONTROLLER_REASSIGN_LEASE_MS)." }
       - { name: CONTROLLER_REASSIGN_LEASE_MS, value: 12000, doc: "12s Controller dead-Arbiter reassignment lease (2000 ms safety margin over ARBITER_LEASE_DURATION_MS)." }
       - { name: CONTROLLER_GRANT_FRESHNESS_MS, value: 2000, doc: "2s maximum heartbeat arrival age checked by Controller before Raft-committing AssignJurisdiction or FinalizeSplit." }
       - { name: PREPARE_SHADOW_TTL_TICKS, value: 420, doc: "7s handoff receiver shadow TTL (240-tick slack past COMMIT_ACK_RETRY_TICKS)." }
+      - { name: PRE_FREEZE_SETTLE_BUDGET_TICKS, value: 240, doc: "4s minimum PreFreeze lead time before cutover_tick (>= COMMIT_ACK_RETRY_TICKS + TCP adjudication round-trip)." }
       - { name: SPLIT_CUTOVER_TIMEOUT_TICKS, value: 600, doc: "10s single-decider Controller wait window for Split/Merge promotion (exceeds 2-5s Raft election)." }
       - { name: EVENT_DEDUPE_TTL_TICKS, value: 3600, doc: "60s retention horizon in EventDedupeRing independent of arrival tick." }
 
@@ -171,9 +181,10 @@ types:
   HandoffCacheLimits:
     kind: const_group
     type: u64
-    doc: "Canonical receiver completed-handoff cache retention and capacity bounds (Option A+)."
+    doc: "Canonical receiver completed-handoff cache retention, skew guard band, and capacity bounds (Option A+)."
     values:
       - { name: COMPLETED_HANDOFF_CACHE_TTL_TICKS, value: 1200, doc: "20s receiver retention window for CompletedHandoffEntry idempotent CommitAck replies (600-tick fail-stop lease + 180-tick retry = 780 < 1200)." }
+      - { name: COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS, value: 30, doc: "30-tick (500ms) clock-skew guard band separating ambiguity cutoff (TTL - 30 = 1170) from cache eviction (TTL + 30 = 1230)." }
       - { name: COMPLETED_HANDOFF_CACHE_MAX_ENTRIES, value: 4096, doc: "Hard entry cap on receiver completed-handoff cache (slots reserved at Prepare)." }
 
   RudpLimits:

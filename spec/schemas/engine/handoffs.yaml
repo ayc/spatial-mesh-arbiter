@@ -24,10 +24,11 @@ types:
 
   CompletedHandoffEntry:
     kind: record
-    doc: "Completed handoff cache entry retained for COMPLETED_HANDOFF_CACHE_TTL_TICKS (1200) so duplicate Commit frames receive idempotent CommitAck replies."
+    doc: "Completed handoff cache entry (41 B) retained strictly while receiver_tick <= commit_tick + COMPLETED_HANDOFF_CACHE_TTL_TICKS + COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS (1230), evicted strictly when receiver_tick > commit_tick + COMPLETED_HANDOFF_CACHE_TTL_TICKS + COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS."
     fields:
       - { name: handoff_id, type: uuid }
       - { name: handoff_seq, type: u64 }
+      - { name: commit_tick, type: u64 }
       - { name: completed_tick, type: u64 }
       - { name: accepted, type: bool }
 
@@ -100,11 +101,11 @@ types:
           - { name: reason, type: HandoffRejectReason }
       - id: 4
         name: CommitAck
-        doc: "Receiver confirmation after evaluating Commit; accepted=false signals expired shadow, abort tombstone, or unknown handoff, prompting clean sender rollback without crash declaration."
+        doc: "Receiver confirmation after evaluating Commit; Committed = 0, NotCommitted = 1 (safe sender rollback), Unknown = 2 (fail-closed sender discard, never rollback)."
         fields:
           - { name: handoff_id, type: uuid }
           - { name: handoff_seq, type: u64 }
-          - { name: accepted, type: bool }
+          - { name: status, type: HandoffCommittedStatus }
 
   EntitySaturationLatch:
     kind: record
@@ -175,11 +176,11 @@ types:
           - { name: reason, type: HandoffRejectReason }
       - id: 4
         name: CommitAck
-        doc: "Receiver confirmation after evaluating Commit; accepted=false signals expired shadow, abort tombstone, or unknown handoff, prompting clean sender rollback without crash declaration."
+        doc: "Receiver confirmation after evaluating Commit; Committed = 0, NotCommitted = 1 (safe sender rollback), Unknown = 2 (fail-closed sender discard, never rollback)."
         fields:
           - { name: handoff_id, type: uuid }
           - { name: handoff_seq, type: u64 }
-          - { name: accepted, type: bool }
+          - { name: status, type: HandoffCommittedStatus }
 
   SnapshotChunk:
     kind: record

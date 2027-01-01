@@ -25,14 +25,15 @@ Per [`ADR-0007`](0007-v1-composition-simplifications.md) §2.2, per-Arbiter topi
 
 | Topic Pattern | Producer | Purpose |
 | :--- | :--- | :--- |
-| `sma.stack.{stack_id}.hard_state` | Spatial Arbiter (off-loop publisher) | Partitioned by `partition_key` (e.g., `entity_id` / `transaction_id`); durable Hard-State events. |
-| `sma.stack.{stack_id}.commands` | Meta / Session services | Asynchronous inbound commands targeted at Arbiters. |
+| `sma.stack.{stack_id}.hard_state` | Spatial Arbiter (off-loop publisher) | Partitioned by `partition_key` (e.g., `entity_id` / `transaction_id`; **normative `<= 64` partition ceiling** matching `ArbiterCrashedEvent.partition_end_offsets`); durable Hard-State events. |
 | `sma.stack.{stack_id}.controller.events` | Mesh Controller | Control-plane lifecycle events (`ArbiterCrashedEvent`, `OwnershipEpochFence`). |
 | `sma.stack.{stack_id}.deadletter.{service}` | Meta / mesh consumers | Exhausted/poison records for a specific consumer service. |
 
-Broker auto-topic-creation MUST be disabled in conformance and production environments. Topics, ACLs, partition counts, and retention windows MUST be provisioned explicitly before a stack boots.
+Meta delivers `MeshInternalEvent::SpawnEntity` and `MeshInternalEvent::GameMetaCommand` exclusively over **directly addressed authenticated Meta-to-Arbiter TCP** (`target_arbiter.tcp_endpoint`, 4-byte `u32` LE length prefix + `WireMessageType::MESH_INTERNAL_EVENT = 20`, with Meta durable outbox retry and Arbiter `EventDedupeRing` deduplication on `event_id`); no shared `commands` topic exists.
 
-On retiring cells and crashes, `OwnershipEpochFence` (`new_epoch = fenced_epoch + 1`) is persisted synchronously in `meta.ownership_epoch_fences` before completing cutover so all partition consumers perform fence-first lookup keyed by `(stack_id, cell_id, fenced_epoch)`. Crash refund waits for the broker end-offset barrier across **every** partition of `sma.stack.{stack_id}.hard_state` (including empty partitions = `0`) plus zero un-triaged DLQ `PendingTransactionResult` records.
+Broker auto-topic-creation MUST be disabled in conformance and production environments. Topics, ACLs, partition counts (`<= 64` on `sma.stack.{stack_id}.hard_state`), and retention windows MUST be provisioned explicitly before a stack boots.
+
+On retiring cells and crashes, `OwnershipEpochFence` (`new_epoch = fenced_epoch + 1`; `new_arbiter_id = 0` `Unassigned` sentinel when warm pool is empty) is persisted synchronously in `meta.ownership_epoch_fences` before completing cutover so all partition consumers perform fence-first lookup keyed by `(stack_id, cell_id, fenced_epoch)`. Crash refund waits for the broker end-offset barrier across **every** partition of `sma.stack.{stack_id}.hard_state` (`<= 64`, including empty partitions = `0`) plus zero unresolved rows in `meta.dlq_pending` for `(stack_id, cell_id, fenced_epoch)` (`WHERE resolved = false`).
 
 > **Note on Arbiter-side idempotency & `EventDedupeRing`:** `EventDedupeEntry` carries `outcome_code: u16` (`42` bytes on the wire), `export_for_entity` projects active global `ring_latch` onto transferring entities (`entity_latch = max(entity_latch, ring_latch)`), and `SpawnRejectReason::Expired` (`6`) fails closed without automatic instance-transfer rollback ([`ADR-0007`](0007-v1-composition-simplifications.md) §2.6, [`idempotency-ledger.md`](../engine/spatial-arbiter/idempotency-ledger.md) §4.2, [`spawn-handshake.md`](../engine/meta-platform/spawn-handshake.md) §4).
 

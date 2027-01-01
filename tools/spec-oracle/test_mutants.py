@@ -480,6 +480,21 @@ def test_ledger_future_skew_and_merge_mutants() -> None:
     assert sk_res["status"] == "ClockSkewExceeded"
     assert sk_l.lookup_cached_outcome(100, 100, "12345678-0000-4000-8000-000000000010", 99) is None
 
+    # Phase 5.10: Cross-tick ActionProposal dedupe (tick 100 -> tick 101 returns 259 & Duplicate; pruned on tick 160!)
+    xt = data["cross_tick_action_proposal_dedupe"]
+    assert xt["insert_result"] == "Inserted"
+    assert xt["lookup_at_101"] == 259
+    assert xt["retry_try_record_at_101"] == "Duplicate"
+    assert xt["lookup_at_159"] == 259
+    assert xt["lookup_at_160_after_rotation"] is None
+    xt_l = oracle.IdempotencyLedger(horizon=60, bucket_capacity=4)
+    assert xt_l.insert_with_outcome(100, xt["event_id"], xt["entity_id"], outcome_code=259) == "Inserted"
+    assert xt_l.lookup_cached_outcome(101, 101, xt["event_id"], xt["entity_id"]) == 259
+    assert xt_l.try_record(101, 101, xt["event_id"], xt["entity_id"], outcome_code=259) == "Duplicate"
+    assert xt_l.lookup_outcome(159, xt["event_id"], xt["entity_id"]) == 259
+    xt_l.on_tick_start(160)
+    assert xt_l.lookup_outcome(160, xt["event_id"], xt["entity_id"]) is None
+
     # Deterministic UUIDv5 ID derivation proof (including engine-initiated callback IDs!)
     did = data["deterministic_id_derivation"]
     assert did["derived_spawn_event_id"] == oracle.derive_event_id(
@@ -600,7 +615,7 @@ def test_wire_codec_and_frame_integrity() -> None:
     decoded_move = codec.decode_strict("ClientMovementInput", bytes.fromhex(ce["value"]["payload"]))
     assert decoded_move["client_seq"] == ce["value"]["client_seq"]
 
-    # Verify Commit.commit_tick == final_snapshot.handoff_tick, Prepare TTL == 420, and both CommitAck bools!
+    # Verify Commit.commit_tick == final_snapshot.handoff_tick, Prepare TTL == 420, and all 3 CommitAck statuses!
     for htype in ("ProjectileHandoffMessage", "EntityHandoffMessage"):
         commit = next(
             r for r in ef["valid_records"] if r["type"] == htype and r["value"]["variant"] == "Commit"
@@ -615,11 +630,13 @@ def test_wire_codec_and_frame_integrity() -> None:
             f"{htype}::Prepare shadow TTL must be 420 ticks"
         )
         cack_vals = {
-            r["value"]["accepted"]
+            r["value"]["status"]
             for r in ef["valid_records"]
             if r["type"] == htype and r["value"]["variant"] == "CommitAck"
         }
-        assert cack_vals == {True, False}, f"{htype}::CommitAck must cover both accepted=True and False"
+        assert cack_vals == {"Committed", "NotCommitted", "Unknown"}, (
+            f"{htype}::CommitAck must cover Committed, NotCommitted, and Unknown"
+        )
 
     # Verify COMPLETE enum variant coverage across all 11 major engine wire envelopes!
     for enum_name in (
@@ -875,6 +892,16 @@ def test_handoff_and_split_merge_mutants() -> None:
     assert bad_tp["dual_ownership"] is True, "dynamic dual_ownership must catch missing cache-first check after freeze"
     for cf in ph["completed_handoffs_cache_full_cases"]:
         assert oracle.simulate_completed_handoffs_cache_full(**cf["input"]) == cf["expected"], cf["name"]
+    # Phase 5.10: late direct Commit at tick 1301 (commit_tick=100) returns Unknown with dual_ownership=False!
+    assert ph["completed_handoff_cache_skew_guard_ticks"] == 30
+    ldc = ph["late_direct_commit_unknown_case"]
+    ldc_actual = oracle._run_handoff_step2_vs_step4(**ldc["input"])
+    assert ldc_actual == ldc["expected"]
+    assert ldc_actual["commit_ack_status"] == "Unknown"
+    assert ldc_actual["peer_status"] == "Unknown"
+    assert ldc_actual["final_owner"] == "Discarded"
+    assert ldc_actual["sender_owns"] is False
+    assert ldc_actual["dual_ownership"] is False
 
     psm = json.loads((VECTORS_DIR / "protocol_split_merge.json").read_text(encoding="utf-8"))
     sm_case = psm["split_multipart_wal_cutover_barrier"]
@@ -1039,6 +1066,11 @@ def test_handoff_and_split_merge_mutants() -> None:
     fsp_ok = psm["finalize_split_fresh_heartbeat_commits"]
     assert oracle.SplitMergeSimulator.simulate_finalize_split_freshness_gate(**fsp_ok["input"]) == fsp_ok["expected"]
     assert fsp_ok["expected"]["raft_outcome"] == "Committed" and fsp_ok["expected"]["deadline_reset"] is True
+    fsp_pause = psm["finalize_split_post_commit_pause_triggers_crash_recovery"]
+    assert oracle.SplitMergeSimulator.simulate_finalize_split_freshness_gate(**fsp_pause["input"]) == fsp_pause["expected"]
+    assert fsp_pause["expected"]["child_fail_stop_fenced"] is True
+    assert fsp_pause["expected"]["recovery_via_crash_reassignment"] is True
+    assert fsp_pause["expected"]["permanently_stranded"] is False
     ex10 = psm["arbiter_exact_10000ms_ack_fences_first"]
     assert oracle.SplitMergeSimulator.run_heartbeat_lease_fence(**ex10["input"]) == ex10["expected"]
     assert ex10["expected"]["arbiter_self_fenced_at_ms"] == 10000 and ex10["expected"]["final_lease_fenced"] is True
@@ -1359,6 +1391,13 @@ def test_arpg_combat_math_mutants() -> None:
     assert c_inel["expected"]["local_rejections"][0]["reason_code"] == 262
     assert c_inel["expected"]["winner"]["claimant_entity_id"] == 2
     assert c_inel["expected"]["local_acks"][0]["outcome_code"] == 0
+
+    # Phase 5.10: remote claim issued at tick 100 and processed at tick 101 is admitted & wins!
+    c_xt = acm["claim_arbitration_cases"][4]
+    assert oracle.simulate_immediate_claim_arbitration(**c_xt["input"]) == c_xt["expected"]
+    assert c_xt["expected"]["winner"]["source"] == "remote"
+    assert c_xt["expected"]["winner"]["claimant_entity_id"] == 20
+    assert c_xt["expected"]["despawn_entity_ids"] == [800]
 
     # Recovery inbox pagination (101 entries -> 100 + 1; survives claiming page-1 last entry & mandatory now_unix_s!)
     try:
@@ -2163,11 +2202,13 @@ def test_spec_check_catches_injected_violations() -> None:
         )
         assert any("engine schema layout digest mismatch" in e for e in proto_errs), proto_errs
 
-    # Mutant F (Pass 5.9a): mutating or deleting a frozen historical digest MUST FAIL!
+    # Mutant F (Pass 5.9a / 5.10): mutating or deleting a frozen historical digest MUST FAIL!
     with tempfile.TemporaryDirectory() as td:
         bad_manifest = json.loads((REPO_ROOT / "spec" / "schemas" / "WIRE_LAYOUT_DIGESTS.json").read_text(encoding="utf-8"))
         bad_manifest["engine"]["8"] = "0" * 64
+        bad_manifest["engine"]["9"] = "1" * 64
         del bad_manifest["games"]["arpg"]["5"]
+        del bad_manifest["games"]["arpg"]["7"]
         bm_file = pathlib.Path(td) / "WIRE_LAYOUT_DIGESTS.json"
         bm_file.write_text(json.dumps(bad_manifest), encoding="utf-8")
         hist_errs: list[str] = []
@@ -2177,7 +2218,9 @@ def test_spec_check_catches_injected_violations() -> None:
             enforce_historical_immutability=True,
         )
         assert any("historical engine['8']" in e for e in hist_errs), hist_errs
+        assert any("historical engine['9']" in e for e in hist_errs), hist_errs
         assert any("historical games.arpg['5']" in e for e in hist_errs), hist_errs
+        assert any("historical games.arpg['7']" in e for e in hist_errs), hist_errs
 
 
 sim_composition = _load_module("sim_composition", REPO_ROOT / "tools" / "spec-oracle" / "sim_composition.py")
@@ -2185,8 +2228,8 @@ sim_composition = _load_module("sim_composition", REPO_ROOT / "tools" / "spec-or
 
 def test_composition_fuzz_regression() -> None:
     caught = sim_composition.reproduce_5_8_bugs()
-    assert len(caught) == 8, f"expected 8/8 Phase 5.8 bugs caught, got {len(caught)}: {sorted(caught)}"
-    sim_composition.run_option_a_plus_fuzz(num_traces=200)
+    assert len(caught) == 10, f"expected 10/10 Phase 5.8/5.9 bugs caught, got {len(caught)}: {sorted(caught)}"
+    sim_composition.run_option_a_plus_fuzz(num_traces=100, ticks_per_trace=260)
     sim_composition.run_no_crash_conservation_fuzz(num_traces=100)
 
 

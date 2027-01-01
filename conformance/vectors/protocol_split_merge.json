@@ -1223,6 +1223,9 @@
       "abort_reason": "StaleChildHeartbeat",
       "deadline_reset": false,
       "child_accepted_finalize": null,
+      "child_fail_stop_fenced": false,
+      "recovery_via_crash_reassignment": false,
+      "permanently_stranded": false,
       "stranded_split": false
     }
   },
@@ -1240,6 +1243,29 @@
       "abort_reason": null,
       "deadline_reset": true,
       "child_accepted_finalize": true,
+      "child_fail_stop_fenced": false,
+      "recovery_via_crash_reassignment": false,
+      "permanently_stranded": false,
+      "stranded_split": false
+    }
+  },
+  "finalize_split_post_commit_pause_triggers_crash_recovery": {
+    "input": {
+      "now_ms": 5000,
+      "child_last_hb_arrival_ms": 3000,
+      "child_last_hb_sent_ms": 2950,
+      "freshness_ms": 2000,
+      "child_host_ms_on_receive": 13000
+    },
+    "expected": {
+      "hb_age_ms": 2000,
+      "raft_outcome": "Committed",
+      "abort_reason": null,
+      "deadline_reset": true,
+      "child_accepted_finalize": false,
+      "child_fail_stop_fenced": true,
+      "recovery_via_crash_reassignment": true,
+      "permanently_stranded": false,
       "stranded_split": false
     }
   },

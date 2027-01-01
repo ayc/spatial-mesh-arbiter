@@ -853,6 +853,7 @@ def validate_critical_constants_cross_check(
             "CONTROLLER_REASSIGN_LEASE_MS": 12000,
             "CONTROLLER_GRANT_FRESHNESS_MS": 2000,
             "PREPARE_SHADOW_TTL_TICKS": 420,
+            "PRE_FREEZE_SETTLE_BUDGET_TICKS": 240,
             "SPLIT_CUTOVER_TIMEOUT_TICKS": 600,
             "EVENT_DEDUPE_TTL_TICKS": 3600,
         },
@@ -861,6 +862,7 @@ def validate_critical_constants_cross_check(
         },
         "HandoffCacheLimits": {
             "COMPLETED_HANDOFF_CACHE_TTL_TICKS": 1200,
+            "COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS": 30,
             "COMPLETED_HANDOFF_CACHE_MAX_ENTRIES": 4096,
         },
         "RudpLimits": {
@@ -926,11 +928,13 @@ def validate_critical_constants_cross_check(
         otext = oracle_py.read_text(encoding="utf-8")
         for cname in (
             "SPLIT_CUTOVER_TIMEOUT_TICKS",
+            "PRE_FREEZE_SETTLE_BUDGET_TICKS",
             "PRE_PROMOTION_BUFFER_CAP",
             "ARBITER_LEASE_DURATION_MS",
             "CONTROLLER_REASSIGN_LEASE_MS",
             "CONTROLLER_NEW_LEADER_GRACE_MS",
             "COMPLETED_HANDOFF_CACHE_TTL_TICKS",
+            "COMPLETED_HANDOFF_CACHE_SKEW_GUARD_TICKS",
             "COMPLETED_HANDOFF_CACHE_MAX_ENTRIES",
             "COMMIT_ACK_RETRY_TICKS",
             "PREPARE_SHADOW_TTL_TICKS",
@@ -2469,11 +2473,13 @@ CANONICAL_PLUGIN_CALLBACKS = (
 FROZEN_HISTORICAL_WIRE_DIGESTS: dict[str, Any] = {
     "engine": {
         "8": "49e7d67c390921dfeda9f3c5dc98b52fcbfeab9d3743b76eba0db6adf45d3960",
+        "9": "75477929ee4e07061c4a909ec17d4351d151157b1e7b0097b33e8b6d9ef6500b",
     },
     "games": {
         "arpg": {
             "5": "9f37350d28933f9ef13e2ac6abf9e8ea051344e1e01b32814bc5e6d9bc188dd2",
             "6": "58086bf7bb4868c05eb587854940faea2b1bdb7ebea1618272b0bd10c0c046e0",
+            "7": "4425511363f9956eebf97fbf31464475d5b9186da8dd96f78679501004003d17",
         },
     },
 }
