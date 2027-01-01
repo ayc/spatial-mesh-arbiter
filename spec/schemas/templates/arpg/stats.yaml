@@ -6,7 +6,7 @@ imports:
 types:
   PrimaryAttributes:
     kind: record
-    doc: "Character's 12 Minor Attributes grouped across Body, Mind, Soul, and Fate (signed i32 for buff/debuff math; base allocations in 01-rpg-mechanics.md are non-negative u16)."
+    doc: "Character's 12 Minor Attributes grouped across Body, Mind, Soul, and Fate (signed i32 for buff/debuff math; base allocations in attributes-and-stats.md are non-negative u16)."
     fields:
       - { name: vigor, type: i32 }
       - { name: agility, type: i32 }
@@ -145,7 +145,7 @@ types:
 
   StatModifier:
     kind: record
-    doc: "Non-mutating buff/debuff modifier layered over base stats at evaluation time (01-rpg-mechanics.md §2.3)."
+    doc: "Non-mutating buff/debuff modifier layered over base stats at evaluation time (attributes-and-stats.md)."
     fields:
       - { name: op, type: StatModifierOp }
       - { name: target, type: StatModifierTarget }

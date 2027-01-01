@@ -186,6 +186,7 @@ types:
       - { name: velocity, type: NetVec2 }
       - { name: facing_quantized, type: i32 }
       - { name: is_active, type: bool }
+      - { name: instance_id, type: u32, default: 0, doc: "Spatial isolation instance ID (0 = main world) mirrored from EntityCore.instance_id (ADR-0008)." }
       - { name: game_ext_delta, type: bytes, max_len: 4096 }
 
   P2pVisualHint:

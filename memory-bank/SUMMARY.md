@@ -1,44 +1,31 @@
 # Project Status Summary
 
-> Last Updated: 2026-04-05
+> Last Updated: 2027-01-01 (Branch: `spec-v2-salvage`)
 
 ---
 
-## Workstream 1: ARPG Spec Completion
+## Unified Architecture (`spec-v2-salvage`)
 
-17 of 30 tracked gaps are resolved. 12 are in REVIEW status awaiting promotion into canonical `docs/` sections. 1 deferred to phase 2 (T2-06: Surrogate Recovery). No gaps are OPEN or DRAFTING — all design work is done, the remaining effort is editorial promotion.
+The repository now consolidates `spec-v2` (from `origin/engine_docs`) with the preserved `docs-game-compiler/` corpus (`P-01`–`P-66`, 125 closed ability sketches) and `adr/compiler/ADR-0001`–`0007`.
 
-**Tracker:** [`docs/6-spec-drafts/GAPS_CHECKLIST.md`](../docs/6-spec-drafts/GAPS_CHECKLIST.md)
-
----
-
-## Workstream 2: Layer Extraction
-
-The section-by-section mapping of `docs/1-architecture/` into `docs-core/` dispositions (`retain-core`, `split`, `move-template`) is complete. No extraction moves have been executed yet. The recommended order is: (1) move `04-meta-services.md` game domains out, (2) split `01-core-concepts-and-mesh.md`, (3) normalize protocol docs, (4) keep `03-mesh-controller.md` and `07-framework-boundary.md` as core baselines.
-
-**Tracker:** [`docs-core/06-architecture-section-mapping.md`](../docs-core/06-architecture-section-mapping.md)
+**Locked seam:** [`spec/decisions/0008-compiler-seam-and-primitive-contract.md`](../spec/decisions/0008-compiler-seam-and-primitive-contract.md) (`ADR-0008`) locks `spec-v2`'s `GamePlugin` (with Option A2 hooks `resolve_tick_actions` + `resolve_post_hit_reactions`), `ActionOutcome`, `q32_32`, `u64` `EntityId`, `data_epoch` live rollout, and Blue/Green deploys (`wire_protocol_version: 12`, `game_schema_versions.arpg: 7`).
 
 ---
 
-## Workstream 3: Engine Implementation
+## Completed Milestones
 
-Early Phase 1. `crates/shared-types` exists with stage ID enums, deferred event types, and `EntityId` — all `#![no_std]`, 8 passing tests as of 2026-04-04. No other crates exist. SimFixed wrappers, baseline profile constants, and CollisionGeometry math are the remaining Phase 1 items. The full 6-phase build sequence is defined in the engine roadmap.
-
-**Tracker:** [`memory-bank/ENGINE_ROADMAP.md`](ENGINE_ROADMAP.md)
-
----
-
-## Workstream 4: Compiler Compatibility Audit
-
-The full 125-sketch compatibility audit is now recorded under `docs-game-compiler/ability-sketches/`. Current snapshot: all 125 sketches are `Complete`; there are no remaining `Supported`, `Partial`, or `Blocked` entries. `CG-03` (advanced CC lifecycle and target-control policy), `CG-07` (reactivation / temporal-state / charge-state authoring), `CG-16` (special non-HP resolution rules), `CG-11` (control topology / identity swap / multi-owner loadout authoring), `CG-02` (channel / maintained-cast / concentration lifecycle), `CG-01` (cross-boundary snap / target-side authority matrix), `CG-04` (persistent linkage / redirection / event cloning authoring), `CG-05` (zone actor lifecycle variants), `CG-06` (dynamic geometry / sweep-volume authoring), `CG-08` (recursive / bounded reactive propagation), `CG-09` (spawned actor lifecycle and split-form control projection), `CG-10` (visibility / targetability / suspension authoring), `CG-12` (containment / instance topology), `CG-13` (post-terminal respawn-route override), `CG-14` (advanced projectile lifecycle mutation), `CG-15` (group aggregator / cooperative-input authoring), `CG-17` (controller-escalated global-event execution), `CG-18` (combo-field replacement context), `CG-19` (controlled-shell teardown callbacks), `CG-20` (late-bound spawned-actor directed transit), `CG-21` (projectile-side multi-target carry), and `CG-22` (shield absorb callbacks plus live resource-backed offense scaling) all remain resolved canonically. The compiler-gap register is fully closed, and the sketch-closure tracker is now fully exhausted; remaining docs work has shifted back to spec promotion, extraction, and compiler-doc polish outside the sketch corpus.
-
-**Tracker:** [`docs-game-compiler/ability-sketches/COMPILER_COMPATIBILITY_CHECKLIST.md`](../docs-game-compiler/ability-sketches/COMPILER_COMPATIBILITY_CHECKLIST.md), [`docs-game-compiler/ability-sketches/COMPILER_GAP_REGISTER.md`](../docs-game-compiler/ability-sketches/COMPILER_GAP_REGISTER.md)
+- **Spec migration (`spec/`):** 100% migration from legacy `docs/` (`spec/MIGRATION_LEDGER.md`); `spec/gaps/` empty.
+- **Step 2 Spec Salvage (`wire_protocol_version: 12`):**
+  - `P-32`: extended `SpawnEntityDirective` (`entity_id == 0` bit-63 transient ID) + `ActionOutcome.despawn_projectiles`.
+  - `P-52`: `filter_ext_for_observer -> option<bytes>` true stealth suppression.
+  - `P-56`: stateless `instance_id: u32` across engine state, wire types, queries, sweeps, and interest management.
+  - `P-08`: bounded `DynamicObstacle` (`MAX_DYNAMIC_OBSTACLES_PER_ARBITER = 64`), `SpawnObstacleDirective`, split/merge snapshots/WAL, and `MeshInternalEvent::DynamicObstacleDelta`.
+  - Option A2 hooks: `resolve_tick_actions` (Step 5) and `resolve_post_hit_reactions` (Step 8b).
+  - `ADR-0008` written and March–April deltas folded (`T2-08` `fenced_arbiter_ids` + WAL note, `T3-08` `DILATION_FLOOR_SUSTAINED` in `spec/ops/slo-and-observability.md`, `T2-07` `EventTransport` mock seam).
+- **Compiler compatibility audit:** Closed (`125 Complete / 0 Supported / 0 Partial / 0 Blocked`).
 
 ---
 
-## Key Blockers
+## Next Steps
 
-- **12 REVIEW items need promotion** — These are complete drafts sitting in `docs/6-spec-drafts/` that need to be folded into their canonical target docs. Not blocking implementation directly, but blocks closing out the spec workstream.
-- **Layer extraction not started** — Not blocking engine implementation yet (`docs-core/` contracts are self-standing), but will matter when Phase 5 (game adapter interface) needs a clean engine/game boundary.
-- **No open compiler-gap families remain** — The sketch/compiler compatibility backlog is fully
-  canonicalized. Remaining docs work is closure/editorial, not missing compiler-contract discovery.
+- **Step 3:** Update `tools/spec-oracle/`, regenerate `conformance/vectors/`, and align `reference/rust/` and `reference/blood/` with `wire_protocol_version: 12`.

@@ -29,6 +29,7 @@ types:
       - { name: handoff_seq, type: u64, doc: "Engine-owned monotonic per-entity boundary handoff fencing counter preserved across transfers." }
       - { name: logout_fuse_ticks, type: "option<u32>", doc: "Engine-owned wilderness/Edge-crash logout countdown in fixed 60Hz ticks (None when not armed)." }
       - { name: pinned_data_epoch, type: u32, doc: "Immutable data_epoch pinned to this entity and carried automatically across handoffs, WAL, and snapshots." }
+      - { name: instance_id, type: u32, default: 0, doc: "Spatial isolation instance ID (0 = main world); filters spatial queries, separation, homing, sweeps, global events, and interest management (ADR-0008)." }
 
   EntityRecord:
     kind: record
@@ -75,6 +76,7 @@ types:
       - { name: handoff_seq, type: u64, default: 0, doc: "Monotonic per-projectile handoff fencing counter preserved across handoffs, split, and merge." }
       - { name: impact_sequence, type: u32, doc: "Monotonic per-projectile hit counter preserved across handoffs for deterministic impact IDs." }
       - { name: data_epoch, type: u32 }
+      - { name: instance_id, type: u32, default: 0, doc: "Spatial isolation instance ID (0 = main world; ADR-0008)." }
       - { name: game_payload, type: bytes, max_len: 2048 }
 
   ZoneActor:
@@ -96,6 +98,7 @@ types:
       - { name: local_clipped_only, type: bool, default: false, doc: "When true, evaluates ONLY locally owned active entities (skipping Ghosts) and replicates to intersecting child cells on split." }
       - { name: logical_event_id, type: "option<uuid>", doc: "Default None; set to Some(GlobalEventEnvelope.event_id) for replicated wide local_clipped_only zones so Merge deduplicates distinct per-Arbiter zone_ids and derives identical impact IDs." }
       - { name: logical_zone_ordinal, type: u16, default: 0, doc: "0-based ordinal distinguishing multiple replicated wide zones spawned from the same logical_event_id." }
+      - { name: instance_id, type: u32, default: 0, doc: "Spatial isolation instance ID (0 = main world; ADR-0008)." }
       - { name: game_payload, type: bytes, max_len: 2048 }
 
   OpaqueRelay:
@@ -133,6 +136,7 @@ types:
       - { name: collision, type: CollisionGeometry }
       - { name: lead_time_ticks, type: u32 }
       - { name: data_epoch, type: u32 }
+      - { name: instance_id, type: u32, default: 0, doc: "Spatial isolation instance ID (0 = main world) filtering target selection in Step 9 (ADR-0008)." }
       - { name: payload, type: bytes, max_len: 4096 }
 
   GlobalEventEnvelope:
@@ -145,6 +149,7 @@ types:
       - { name: center, type: Vec2F }
       - { name: collision, type: CollisionGeometry }
       - { name: data_epoch, type: u32 }
+      - { name: instance_id, type: u32, default: 0, doc: "Spatial isolation instance ID (0 = main world) filtering target selection in Step 9 (ADR-0008)." }
       - { name: payload, type: bytes, max_len: 4096 }
 
   NotificationFrame:
@@ -163,14 +168,38 @@ types:
 
   SpawnEntityDirective:
     kind: record
-    doc: "Game-blind directive returned by a plugin callback to spawn a new entity atomically in ascending entity_id order."
+    doc: "Game-blind directive returned by a plugin callback to spawn a new entity atomically in ascending entity_id order. When entity_id == 0, the Arbiter auto-allocates a local transient bit-63 ID ((1 << 63) | (arbiter_id << 32) | local_seq) with zero Meta I/O (NO-IO-01, ADR-0008)."
     fields:
       - { name: entity_id, type: EntityId }
       - { name: archetype_id, type: u32 }
       - { name: pos, type: Vec2F }
       - { name: vel, type: Vec2F }
       - { name: radius, type: q32_32 }
+      - { name: npc_tier, type: "option<NpcTier>", doc: "None for player-controlled entities; Some(tier) for scheduled NPC/summon actors." }
+      - { name: move_speed, type: q32_32, doc: "Maximum legal movement speed in meters/second." }
+      - { name: weight, type: q32_32, doc: "Positive mass factor for soft-separation weighting." }
+      - { name: group_tag, type: u32, default: 0, doc: "Game-blind grouping tag mirrored to Ghosts (0 if unused)." }
+      - { name: instance_id, type: u32, default: 0, doc: "Spatial isolation instance ID (0 = main world; ADR-0008)." }
       - { name: ext_payload, type: bytes, max_len: 4096 }
+
+  DynamicObstacle:
+    kind: record
+    doc: "Bounded runtime axis-aligned obstacle unioned into static_grid queries per matching instance_id (MEM-01, ADR-0005 total-loss on crash, ADR-0008)."
+    fields:
+      - { name: obstacle_id, type: EntityId }
+      - { name: bounds, type: Rect }
+      - { name: instance_id, type: u32, default: 0, doc: "Spatial isolation instance ID (0 = main world)." }
+      - { name: ttl_ticks, type: u32, doc: "Fixed 60Hz remaining lifetime in ticks (0 = persistent until removed)." }
+      - { name: data_epoch, type: u32 }
+
+  SpawnObstacleDirective:
+    kind: record
+    doc: "Game-blind directive to insert a DynamicObstacle. When obstacle_id == 0, the Arbiter auto-allocates a local transient bit-63 ID ((1 << 63) | (arbiter_id << 32) | local_seq) with zero Meta I/O (NO-IO-01, ADR-0008)."
+    fields:
+      - { name: obstacle_id, type: EntityId }
+      - { name: bounds, type: Rect }
+      - { name: instance_id, type: u32, default: 0, doc: "Spatial isolation instance ID (0 = main world)." }
+      - { name: ttl_ticks, type: u32, doc: "Fixed 60Hz remaining lifetime in ticks." }
 
   PluginMetaRequest:
     kind: record
@@ -195,6 +224,9 @@ types:
       - { name: spawn_entities, type: "vec<SpawnEntityDirective>", max_len: 16 }
       - { name: despawn_entities, type: "vec<EntityId>", max_len: 64, doc: "Game-blind entity despawn directives applied in strictly ascending EntityId order." }
       - { name: meta_requests, type: "vec<PluginMetaRequest>", max_len: 8 }
+      - { name: despawn_projectiles, type: "vec<EntityId>", max_len: 16, doc: "Game-blind owner-triggered projectile detonation/despawn directives applied in strictly ascending EntityId order (DET-02, adr/compiler/ADR-0001)." }
+      - { name: spawn_obstacles, type: "vec<SpawnObstacleDirective>", max_len: 16, doc: "Game-blind dynamic obstacle spawn directives applied in strictly ascending order; rejected fail-closed when MAX_DYNAMIC_OBSTACLES_PER_ARBITER (64) would be exceeded (MEM-01, ADR-0008)." }
+      - { name: remove_obstacles, type: "vec<EntityId>", max_len: 16, doc: "Game-blind dynamic obstacle removal directives applied in strictly ascending EntityId order (DET-02, ADR-0008)." }
 
   NpcTier:
     kind: enum

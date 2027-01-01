@@ -8,7 +8,7 @@ Designed for massive-scale (4,000+ player) real-time environments, Spatial Mesh 
 
 ## Current Versions
 
-- **Wire Protocol Version:** `11` ([`spec/VERSION`](spec/VERSION))
+- **Wire Protocol Version:** `12` ([`spec/VERSION`](spec/VERSION))
 - **ARPG Template Schema Version:** `7` ([`spec/VERSION`](spec/VERSION))
 - **Frozen Wire Layout Digests:** [`spec/schemas/WIRE_LAYOUT_DIGESTS.json`](spec/schemas/WIRE_LAYOUT_DIGESTS.json)
 
@@ -20,7 +20,7 @@ When two sources disagree, the higher-ranked source wins (see [`AGENTS.md`](AGEN
 
 1. **`spec/schemas/**/*.yaml`** (+ `ai_node.proto`, `sql/*.sql`) — Canonical binary data contracts (machine-validated by `tools/spec-check`).
 2. **`conformance/vectors/**`** — Canonical byte-exact golden outputs (generated and verified by `tools/spec-oracle`).
-3. **`spec/decisions/NNNN-*.md`** — Locked Architectural Decision Records (`ADR-0001`–`ADR-0007`).
+3. **`spec/decisions/NNNN-*.md`** — Locked Architectural Decision Records (`ADR-0001`–`ADR-0008`).
 4. **`spec/engine/**`, `spec/protocols/**`, `spec/templates/**`, `spec/ops/**`** — Normative engine behavior, cross-process protocols, game templates, and operations.
 5. **`spec/gaps/**`** — Open unresolved questions (currently empty; legacy `docs/` reached 100% migration coverage in [`spec/MIGRATION_LEDGER.md`](spec/MIGRATION_LEDGER.md) and is preserved on the `docs` and `engine_docs` branches).
 
@@ -32,7 +32,7 @@ When two sources disagree, the higher-ranked source wins (see [`AGENTS.md`](AGEN
 - **Pure 60Hz Tick (`NO-IO-01`):** The Spatial Arbiter `tick()` loop never blocks on I/O, acquires shared locks, reads wall clocks directly, or draws unrecorded entropy.
 - **Ordered Authority (`DET-02`):** Authoritative entity, projectile, zone, and mutation iteration strictly uses ascending key order.
 - **Bounded Memory & Fail-Closed (`MEM-01`):** Every ingress queue, replay cache, idempotency ring ledger, and off-loop Event Bus publisher channel enforces explicit hard capacity caps and fail-closed / explicit-reject semantics (zero silent drops).
-- **Game-Blind Engine (`BOUND-01`):** `spec/engine/**` and `spec/schemas/engine/**` never reference game-specific concepts. Games plug in strictly through the locked 14-callback `GamePlugin` seam ([`spec/engine/game-plugin/interface.md`](spec/engine/game-plugin/interface.md), [`ADR-0003`](spec/decisions/0003-engine-game-boundary.md)).
+- **Game-Blind Engine (`BOUND-01`):** `spec/engine/**` and `spec/schemas/engine/**` never reference game-specific concepts. Games (including compiled Lua-IR Game Image VMs per [`ADR-0008`](spec/decisions/0008-compiler-seam-and-primitive-contract.md)) plug in strictly through the `GamePlugin` seam ([`spec/engine/game-plugin/interface.md`](spec/engine/game-plugin/interface.md), [`ADR-0003`](spec/decisions/0003-engine-game-boundary.md), Option A2 hooks).
 
 ---
 
@@ -43,9 +43,11 @@ When two sources disagree, the higher-ranked source wins (see [`AGENTS.md`](AGEN
 | [`spec/schemas/`](spec/schemas/) | Machine-checked YAML wire/data contracts (`META.md` defines grammar & binary layout), `ai_node.proto`, and PostgreSQL DDL |
 | [`spec/engine/`](spec/engine/) | Game-agnostic engine specs (`spatial-arbiter`, `mesh-controller`, `edge-node`, `ai-node`, `meta-platform`, `game-plugin`) |
 | [`spec/protocols/`](spec/protocols/) | Cross-process state machines (`entity-handoff`, `split`, `merge`, `arbiter-crash`, `edge-crash`, `spawn-and-logout`, `data-epoch-rollout`) |
-| [`spec/decisions/`](spec/decisions/) | Locked Architectural Decision Records (`ADR-0001`–`ADR-0007`) |
+| [`spec/decisions/`](spec/decisions/) | Locked Architectural Decision Records (`ADR-0001`–`ADR-0008`) |
 | [`spec/templates/`](spec/templates/) | Reference game templates built on `GamePlugin` (`boids-benchmark`, `arpg`) |
-| [`spec/ops/`](spec/ops/) | Deployment, Blue/Green stack orchestration, and observability specs |
+| [`spec/ops/`](spec/ops/) | Deployment, Blue/Green stack orchestration, and observability specs (`slo-and-observability.md`) |
+| [`docs-game-compiler/`](docs-game-compiler/) | Game compiler specs, Lua-IR design, primitives `P-01`–`P-66`, and 125 ability sketches |
+| [`adr/compiler/`](adr/compiler/) | Accepted compiler ADRs (`ADR-0001`–`ADR-0007`), mapped to engine seam in `spec/decisions/0008-*` |
 | [`conformance/`](conformance/) | Language-agnostic byte-exact golden vectors (`vectors/`) and integration scenarios A–T (`scenarios/`) |
 | [`tools/`](tools/) | Spec linter (`spec-check/check.py`), reference math/wire oracle (`spec-oracle/oracle.py`), protocol composition simulator (`sim_composition.py`), and mutation proof suite (`test_mutants.py`) |
 | [`reference/`](reference/) | Reference implementation workspaces (`rust/`, `blood/`), each with a language `PROFILE.md` and task cards |

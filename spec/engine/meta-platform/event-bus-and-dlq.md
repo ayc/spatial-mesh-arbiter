@@ -21,6 +21,8 @@ Meta delivers `MeshInternalEvent::SpawnEntity` and `MeshInternalEvent::GameMetaC
 
 All Event Bus payloads MUST be encoded using canonical binary framing (`ADR-0004`) and carry a unique `event_id: uuid`. Ordering is guaranteed **per topic partition only**.
 
+**Testable Transport Seam (`T2-07`):** Implementations MUST abstract broker publish/consume operations behind a pluggable `EventTransport` interface supporting both the production Redpanda client and a deterministic in-memory mock transport for unit, conformance, and replay testing (zero external broker dependency during pure `tick()` or local integration tests, `NO-IO-01`).
+
 ---
 
 ## 2. Non-Blocking Arbiter Publisher (`NO-IO-01`, `MEM-01`)

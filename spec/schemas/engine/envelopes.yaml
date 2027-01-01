@@ -481,6 +481,14 @@ types:
           - { name: data_epoch, type: u32 }
           - { name: command_type, type: u16 }
           - { name: payload, type: bytes, max_len: 4096 }
+      - id: 9
+        name: DynamicObstacleDelta
+        doc: "Border-overlapping dynamic obstacle upsert/removal sync exchanged between neighboring Arbiters over RUDP (MEM-01, ADR-0008)."
+        fields:
+          - { name: source_arbiter_id, type: u32 }
+          - { name: source_tick, type: u64 }
+          - { name: upserts, type: "vec<DynamicObstacle>", max_len: 64 }
+          - { name: removals, type: "vec<EntityId>", max_len: 64 }
 
   P2pPeerTarget:
     kind: record

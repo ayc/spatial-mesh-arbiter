@@ -128,6 +128,7 @@ types:
       - { name: is_active, type: bool, doc: "Whether the source entity is currently active in-world." }
       - { name: movement_class, type: GhostMovementClass }
       - { name: group_tag, type: u32, doc: "Game-blind entity group tag mirrored from EntityCore.group_tag (e.g., Boids flock_id)." }
+      - { name: instance_id, type: u32, default: 0, doc: "Spatial isolation instance ID (0 = main world) mirrored from EntityCore.instance_id (ADR-0008)." }
       - { name: is_keyframe, type: bool }
       - { name: game_ext_summary, type: bytes, max_len: 128, doc: "Bounded opaque game-template summary (e.g., compact faction/status header) for cross-seam Ghost target filtering (BOUND-01)." }
 
@@ -210,6 +211,7 @@ types:
     values:
       - { name: MAX_RETAINED_DATA_EPOCHS, value: 4, doc: "Maximum retained ref-counted Data Epoch slots per Arbiter." }
       - { name: MAX_ATTACHED_ZONES_PER_HOST, value: 8, doc: "Maximum attached ZoneActor instances per host entity (matches EntitySnapshot.attached_zones)." }
+      - { name: MAX_DYNAMIC_OBSTACLES_PER_ARBITER, value: 64, doc: "Hard per-Arbiter cap on active DynamicObstacle entries (MEM-01, explicit reject/fail-closed when full; ADR-0008)." }
       - { name: METRONOME_GAIN_US_PER_TICK, value: 200, doc: "Proportional metronome negative-feedback gain in us/tick." }
       - { name: PRE_PROMOTION_BUFFER_CAP, value: 1024, doc: "Bounded pre-promotion proposal buffer per pending split, merge, or handoff shadow." }
       - { name: EVENT_DEDUPE_CAPACITY, value: 8192, doc: "Hard entry cap on EventDedupeRing for SpawnEntity, GameMetaCommand, and EdgeNodeDead." }

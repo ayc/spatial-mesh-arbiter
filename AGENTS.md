@@ -31,8 +31,10 @@ If two canonical sources disagree, **STOP** and file/report a gap—never invent
 | `spec/engine/` | Game-agnostic networking & spatial engine specs (`spatial-arbiter`, `mesh-controller`, `edge-node`, `ai-node`, `meta-platform`, `game-plugin`) |
 | `spec/protocols/` | Cross-process state machines (split, merge, handoffs, crash, data-epoch) |
 | `spec/templates/` | Reference games built on the engine (`boids-benchmark`, `arpg`) |
-| `spec/decisions/` | Architectural Decision Records (ADRs 0001–0006+) |
+| `spec/decisions/` | Architectural Decision Records (`ADR-0001`–`ADR-0008`; `ADR-0008` locks compiler seam & `P-01`–`P-66`) |
 | `spec/gaps/` | Open spec questions (file exists = open; deleted when resolved) |
+| `docs-game-compiler/` | Game compiler specs, Lua-IR design, primitives `P-01`–`P-66`, and 125 ability sketches |
+| `adr/compiler/` | Accepted compiler ADRs (`ADR-0001`–`ADR-0007`), mapped in `ADR-0008` |
 | `conformance/` | Language-agnostic golden vectors (`vectors/`) & integration scenarios (`scenarios/`) |
 | `tools/` | `spec-check/` (linter/validator) and `spec-oracle/` (reference math & wire codec) |
 | `reference/` | Reference implementations (`rust/`, `blood/`), each with `PROFILE.md` and `tasks/` |

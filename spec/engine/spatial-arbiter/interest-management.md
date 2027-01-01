@@ -27,27 +27,28 @@ Ring radii are hot-reloadable `q32_32` parameters in [`spec/schemas/engine/confi
 
 Distance uses `fx_hypot_floor(subject.position.x - observer.position.x, subject.position.y - observer.position.y)` (`ADR-0001`).
 
-### 2.1 Deduplication & Ownership Precedence
+### 2.1 Deduplication, `instance_id` Isolation & Ownership Precedence
 
-1. For each observer session (sorted in ascending `EntityId` order, `DET-02`), collect matching owned entities first and track their `EntityId` in a per-observer `seen` set.
-2. Then query border Ghosts from `ghost_grid`. If a Ghost's `EntityId` is already present in `seen`, **skip the Ghost** so authoritative local state always wins over a stale projection during boundary handoffs.
+1. For each observer session (sorted in ascending `EntityId` order, `DET-02`), filter candidates strictly to subjects with matching **`subject.instance_id == observer.core.instance_id`** (`ADR-0008` `P-56`; entities in another pocket arena never enter interest sets or `P2pPeerList`). Collect matching owned entities first and track their `EntityId` in a per-observer `seen` set.
+2. Then query border Ghosts from `ghost_grid` with matching `ghost.instance_id == observer.core.instance_id`. If a Ghost's `EntityId` is already present in `seen`, **skip the Ghost** so authoritative local state always wins over a stale projection during boundary handoffs.
 3. Emit matched subjects in ascending `EntityId` order for reproducible snapshot frames.
 
 ---
 
 ## 3. Observer Filtering (`filter_ext_for_observer`)
 
-Because the engine is game-blind (`BOUND-01`), it cannot decide which fields inside opaque `game_ext: bytes` are public versus private to the owning player. Before serializing a subject's delta for a given observer, the Arbiter calls the pure callback defined in [`../game-plugin/interface.md`](../game-plugin/interface.md):
+Because the engine is game-blind (`BOUND-01`), it cannot decide which fields inside opaque `game_ext: bytes` are public versus private to the owning player, or which subjects are hidden (stealth/concealment, `ADR-0008` `P-52`). Before serializing a subject's delta for a given observer, the Arbiter calls the pure callback defined in [`../game-plugin/interface.md`](../game-plugin/interface.md):
 
 ```text
-filtered_bytes = filter_ext_for_observer(subject_id, observer_id, subject.core.archetype_id, subject.game_ext)
+filtered_opt = filter_ext_for_observer(subject_id, observer_id, subject.core.archetype_id, subject.game_ext)
 ```
 
 Normative constraints:
 
 - **Purity (`NO-IO-01`, `DET-03`):** MUST depend solely on `(subject_id, observer_id, archetype_id, subject_ext)`.
-- **Self-visibility:** When `subject_id == observer_id`, game templates typically return full `subject_ext` so the client can reconcile private state (for example, local resource bars or cooldown timers).
-- **Third-party redaction:** For `subject_id != observer_id`, templates MAY omit or truncate private bytes; the engine never inspects the returned byte sequence beyond enforcing schema `max_len` (`4096` bytes for both `DownstreamPayload::EntityDelta.game_ext_delta` and client-bound `EntityDeltaSnapshot.game_ext_delta`, so full self-views fit without truncation).
+- **Stealth / hiding (`None`, `ADR-0008` `P-52`):** When `filter_ext_for_observer` returns `None`, the Arbiter MUST suppress `DownstreamPayload::EntityDelta`, emit `DownstreamPayload::EntityDespawn` if `subject_id` was previously visible to `observer_id`, and omit `subject_id` from `DownstreamPayload::P2pPeerList`.
+- **Self-visibility:** When `subject_id == observer_id`, game templates typically return `Some(full subject_ext)` so the client can reconcile private state (for example, local resource bars or cooldown timers).
+- **Third-party redaction:** For `subject_id != observer_id`, templates MAY return `Some(redacted)` (omitting or truncating private bytes); the engine never inspects the returned byte sequence beyond enforcing schema `max_len` (`4096` bytes for both `DownstreamPayload::EntityDelta.game_ext_delta` and client-bound `EntityDeltaSnapshot.game_ext_delta`, so full self-views fit without truncation).
 - **Ghost subjects:** Border Ghosts carry opaque `game_ext_summary` (`max_len: 128`) built by `summarize_ext_for_ghost(entity_id, archetype_id, ext)`; `game_ext_delta` is empty (`len == 0`) for Ghost-only delta updates.
 
 ---

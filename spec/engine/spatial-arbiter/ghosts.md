@@ -9,7 +9,7 @@
 
 ## 1. Purpose
 
-Ghost entities are lightweight, read-only kinematic projections of authoritative entities near a neighboring Arbiter boundary, carrying `position`, `velocity`, `facing`, `radius`, `is_active`, `movement_class`, `group_tag`, and opaque `game_ext_summary: bytes` (`max_len: 128`). They enable cross-boundary collision checks, projectile targeting, and smooth client rendering across cell seams without distributed locks or cross-server state mutation.
+Ghost entities are lightweight, read-only kinematic projections of authoritative entities near a neighboring Arbiter boundary, carrying `position`, `velocity`, `facing`, `radius`, `is_active`, `movement_class`, `group_tag`, `instance_id` (`ADR-0008` `P-56`), and opaque `game_ext_summary: bytes` (`max_len: 128`). They enable cross-boundary collision checks, projectile targeting, and smooth client rendering across cell seams without distributed locks or cross-server state mutation.
 
 - Ghosts MUST NEVER mutate authoritative state, run gameplay callbacks, or emit `HardEventRecord` events.
 - When a local projectile hits a Ghost, the simulating Arbiter emits a directed `OpaqueRelay` to the Ghost's `source_arbiter_id`, where the authoritative owner applies deduplication ([`idempotency-ledger.md`](idempotency-ledger.md)) and invokes game logic.
@@ -46,7 +46,7 @@ To minimize intra-mesh bandwidth, Arbiters do NOT send a `GhostUpdate` every tic
 
 ## 3. Receiver-Side Validation & Drift Guard (Resolves `T3-02`)
 
-Upon receiving a `GhostUpdate`, the receiving Arbiter discards stale out-of-order packets (`update.source_tick < ghost.last_update_tick`) **and** packets older than the horizon (`u64_sub_sat(current_tick, update.source_tick) >= MAX_EVENT_AGE_TICKS`) **before** evaluating `is_keyframe` so delayed UDP packets can never overwrite a fresher position. For new entities, it inserts a `Healthy` Ghost initialized with `position`, `velocity`, `facing`, `radius`, `is_active`, `movement_class`, `group_tag`, `game_ext_summary`, and `last_valid_position = update.position`.
+Upon receiving a `GhostUpdate`, the receiving Arbiter discards stale out-of-order packets (`update.source_tick < ghost.last_update_tick`) **and** packets older than the horizon (`u64_sub_sat(current_tick, update.source_tick) >= MAX_EVENT_AGE_TICKS`) **before** evaluating `is_keyframe` so delayed UDP packets can never overwrite a fresher position. For new entities, it inserts a `Healthy` Ghost initialized with `position`, `velocity`, `facing`, `radius`, `is_active`, `movement_class`, `group_tag`, `instance_id`, `game_ext_summary`, and `last_valid_position = update.position`.
 
 For existing Ghosts, the receiver validates displacement before accepting the new pose:
 
@@ -124,7 +124,7 @@ function validate_ghost_update(ghost, update, live_config, static_grid, current_
 
 - **Gap clamping:** `dt_ticks = min(source_tick - last_tick, 15)` prevents long UDP packet loss gaps from inflating `expected_max` so far that genuine teleports slip through unflagged, while allowing normal jitter bursts up to 250ms to reconcile cleanly.
 - **`HighSpeed` margin:** Allows `2 * live_config.ghost_anomaly_margin` (default `"1.5"` meters) and still triggers the broadphase `query_segment_aabb` anti-tunneling sweep.
-- **`Teleport` & `is_keyframe` snap:** Both `GhostMovementClass::Teleport` and monotonic-fresh authoritative keyframes (`update.is_keyframe == true`, emitted periodically every `keyframe_interval_ticks` or immediately upon `MeshInternalEvent::RequestGhostKeyframe`, provided `update.source_tick >= ghost.last_update_tick`) bypass drift rejection, mirror `(position, velocity, facing, radius, is_active, group_tag, game_ext_summary)`, snap directly to `update.position`/`velocity`, and restore `GhostQuality::Healthy`.
+- **`Teleport` & `is_keyframe` snap:** Both `GhostMovementClass::Teleport` and monotonic-fresh authoritative keyframes (`update.is_keyframe == true`, emitted periodically every `keyframe_interval_ticks` or immediately upon `MeshInternalEvent::RequestGhostKeyframe`, provided `update.source_tick >= ghost.last_update_tick`) bypass drift rejection, mirror `(position, velocity, facing, radius, is_active, group_tag, instance_id, game_ext_summary)`, snap directly to `update.position`/`velocity`, and restore `GhostQuality::Healthy`.
 - **Degraded repair:** Any rejected non-keyframe tunnel or anomaly marks the Ghost `GhostQuality::Degraded` for `live_config.ghost_degraded_ttl_ticks` (default `30` ticks = 500ms) and sends `MeshInternalEvent::RequestGhostKeyframe` over `RudpChannel::ReliableUnordered` to `source_arbiter_id`; the authoritative sender immediately replies with `GhostUpdate { is_keyframe: true, ... }` over `RudpChannel::ReliableUnordered` (routine deltas and periodic keyframes stay on `RudpChannel::Unreliable`, matching `ADR-0006` §2.2).
 
 ---

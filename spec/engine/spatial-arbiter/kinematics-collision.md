@@ -95,13 +95,15 @@ if entity.core.knockback_vel != Vec2F(0, 0):
 
 ## 3. Static Geometry Grid (`static_grid`) & Line-of-Sight
 
-`static_grid` is a uniform 2D grid (default cell size `"2.0"` meters) storing axis-aligned bounding boxes (`Rect` obstacles, min-inclusive, max-exclusive) loaded from the active `data_epoch` map asset outside `tick()` (`NO-IO-01`).
+`static_grid` is a uniform 2D grid (default cell size `"2.0"` meters) storing static axis-aligned bounding boxes (`Rect` obstacles, min-inclusive, max-exclusive) loaded from the active `data_epoch` map asset outside `tick()` (`NO-IO-01`), **unioned at query time with active `dynamic_obstacles` (`DynamicObstacle`, `max_len: 64` per Arbiter, `MEM-01`) whose `instance_id` matches the querying entity/actor (`ADR-0008` `P-08`/`P-56`)**. Zero secondary R-Tree is allocated.
 
 | Query | Signature | Normative Semantics |
 | :--- | :--- | :--- |
-| Point check | `is_colliding(pos: Vec2F) -> bool` | Returns `true` if `pos` lies inside any obstacle `Rect` mapped to `pos`'s grid cell. |
-| Swept segment | `query_segment_aabb(a: Vec2F, b: Vec2F) -> vec<Rect>` | Traverses all grid cells intersected by segment `[a, b]` using fixed-point slab/DDA traversal and returns unique intersecting obstacle `Rect` entries in deterministic order. |
-| Line-of-sight | `has_line_of_sight(a: Vec2F, b: Vec2F) -> bool` | Returns `true` iff `query_segment_aabb(a, b)` contains no blocking `Rect` whose segment slab parameter `t` lies in `[0, 1.0]`. |
+| Point check | `is_colliding(pos: Vec2F, instance_id: u32) -> bool` | Returns `true` if `pos` lies inside any static obstacle `Rect` or active `DynamicObstacle` with matching `instance_id`. |
+| Swept segment | `query_segment_aabb(a: Vec2F, b: Vec2F, instance_id: u32) -> vec<Rect>` | Traverses all grid cells intersected by segment `[a, b]` using fixed-point slab/DDA traversal unioned with matching-`instance_id` `dynamic_obstacles`, returning unique intersecting obstacle `Rect` entries in deterministic order. |
+| Line-of-sight | `has_line_of_sight(a: Vec2F, b: Vec2F, instance_id: u32) -> bool` | Returns `true` iff `query_segment_aabb(a, b, instance_id)` contains no blocking `Rect` whose segment slab parameter `t` lies in `[0, 1.0]`. |
+
+Active `dynamic_obstacles` are bounded by `MAX_DYNAMIC_OBSTACLES_PER_ARBITER = 64` (`MEM-01`, explicit reject/fail-closed when full), decrement `ttl_ticks` at fixed 60Hz in strictly ascending `obstacle_id` order (`DET-02`/`DET-04`), sync border-overlapping entries to neighbors via `MeshInternalEvent::DynamicObstacleDelta`, migrate across Split/Merge snapshots, and follow total-loss semantics on Arbiter crash ([`ADR-0005`](../../decisions/0005-v1-arbiter-crash-model.md)).
 
 ### 3.1 Deterministic Segment–AABB Slab Test (Exact Integer Rational)
 
@@ -146,7 +148,7 @@ function apply_soft_separation(entities_asc, static_grid, live_config, dilation_
         w_a = max(a.core.weight, 4294967)   // Clamp minimum weight > 0
 
         for (id_b, b) in entities_asc:
-            if id_a == id_b or not b.core.is_active: continue
+            if id_a == id_b or not b.core.is_active or a.core.instance_id != b.core.instance_id: continue
             dx = fx_sub_sat(a.core.position.x, b.core.position.x)
             dy = fx_sub_sat(a.core.position.y, b.core.position.y)
             dist = fx_hypot_floor(dx, dy)

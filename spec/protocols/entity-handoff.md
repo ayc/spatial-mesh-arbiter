@@ -24,7 +24,7 @@ Two normal runtime events trigger `EntityHandoffMessage`:
 
 | Field | Type | Semantics |
 | :--- | :--- | :--- |
-| `record` | `EntityRecord` | Complete `EntityCore` (including engine-owned `group_tag`, `npc_tier`, `edge_node_id`, `edge_udp_endpoint`, `session_id`, `last_acked_client_seq`, `handoff_seq`, `logout_fuse_ticks`, `pinned_data_epoch`) + opaque `game_ext` (`max_len: 4096`, `BOUND-01`). |
+| `record` | `EntityRecord` | Complete `EntityCore` (including engine-owned `group_tag`, `instance_id`, `npc_tier`, `edge_node_id`, `edge_udp_endpoint`, `session_id`, `last_acked_client_seq`, `handoff_seq`, `logout_fuse_ticks`, `pinned_data_epoch`) + opaque `game_ext` (`max_len: 4096`, `BOUND-01`). `instance_id` migrates natively across handoffs with zero pinning (`ADR-0008` `P-56`). |
 | `attached_zones` | `vec<ZoneActor>` (`max_len: 8`) | Entity-attached `ZoneActor` instances (`attached_entity == Some(entity_id)`) transferred atomically alongside their owner (`../engine/spatial-arbiter/projectiles.md`). |
 | `source_arbiter_id` | `u32` | Currently owning Arbiter initiating the handoff. |
 | `target_arbiter_id` | `u32` | Destination Arbiter selected by highest `rtree_depth`, then lowest `arbiter_id`. |

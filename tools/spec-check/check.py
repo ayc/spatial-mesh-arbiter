@@ -876,6 +876,7 @@ def validate_critical_constants_cross_check(
         "ProtocolLimits": {
             "MAX_RETAINED_DATA_EPOCHS": 4,
             "MAX_ATTACHED_ZONES_PER_HOST": 8,
+            "MAX_DYNAMIC_OBSTACLES_PER_ARBITER": 64,
             "METRONOME_GAIN_US_PER_TICK": 200,
             "PRE_PROMOTION_BUFFER_CAP": 1024,
             "EVENT_DEDUPE_CAPACITY": 8192,
@@ -1476,7 +1477,7 @@ def _check_wire_size_budgets(index: SchemaIndex, errors: list[str]) -> None:
         check_udp_mtu(udp_type)
     for ds_var in ("EntityDelta", "EntityDespawn", "ActionAck", "ActionFailed", "GameNotification", "DilationTelemetry", "TopologyUpdate", "P2pPeerList"):
         check_udp_mtu("DownstreamPayload", ds_var)
-    for mie_var in ("GhostUpdate", "ProjectileHandoff", "EntityHandoff", "OpaqueRelay", "SpawnEntity", "RequestGhostKeyframe", "GameMetaCommand"):
+    for mie_var in ("GhostUpdate", "ProjectileHandoff", "EntityHandoff", "OpaqueRelay", "SpawnEntity", "RequestGhostKeyframe", "GameMetaCommand", "DynamicObstacleDelta"):
         check_udp_mtu("MeshInternalEvent", mie_var)
     for chunk_enum in ("SplitHandoffMessage", "MergeHandoffMessage"):
         for chunk_var in ("SnapshotChunk", "WalDeltaChunk"):
@@ -2467,6 +2468,8 @@ CANONICAL_PLUGIN_CALLBACKS = (
     "build_initial_entity",
     "handle_hard_event",
     "apply_meta_command",
+    "resolve_tick_actions",
+    "resolve_post_hit_reactions",
 )
 
 

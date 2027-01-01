@@ -26,7 +26,7 @@ During Step 8 of [`tick-loop.md`](tick-loop.md), the Arbiter iterates owned `Pro
 
 ### 2.1 Motion Integration & Cross-Boundary Dilation Blend
 
-1. **Homing steering (`T3-01` Resolution):** When `homing_target` is `Some(target_id)` and the target exists locally with `core.is_active == true` (or as a `Healthy` Ghost with `is_active == true`), steer `velocity` toward `target.position` while preserving constant speed `speed = fx_hypot_floor(vel.x, vel.y)` and clamping angular turn per tick to `max_angle = projectile.max_turn_rate_rad_per_tick` (on `max_turn_rate_rad_per_tick <= 0`, zero clamping / unlimited turn):
+1. **Homing steering (`T3-01` Resolution):** When `homing_target` is `Some(target_id)` and the target exists locally with `core.is_active == true` and `core.instance_id == projectile.instance_id` (or as a `Healthy` Ghost with `is_active == true` and matching `instance_id`, `ADR-0008` `P-56`), steer `velocity` toward `target.position` while preserving constant speed `speed = fx_hypot_floor(vel.x, vel.y)` and clamping angular turn per tick to `max_angle = projectile.max_turn_rate_rad_per_tick` (on `max_turn_rate_rad_per_tick <= 0`, zero clamping / unlimited turn):
    ```text
    desired = target.position - projectile.position
    if fx_hypot_floor(desired.x, desired.y) > 0 and speed > 0:
@@ -72,7 +72,7 @@ For each armed projectile moving along segment `[prev_pos, projectile.position]`
 - **`CollisionGeometry::Box`:** Exact continuous Q32.32 local-frame closed slab test (zero corner tunneling!): transform `rel0 = target - prev_pos` and `rel1 = target - projectile.position` independently by `-rotation` into local `(lx0, ly0)` and `(lx1, ly1)`, and run the exact integer-rational closed slab test for segment `[(lx0, ly0), (lx1, ly1)]` against `[-half_w, +half_w] x [-half_l, +half_l]` (`half_w = width / 2 + tol`, `half_l = length / 2 + tol`).
 - **`CollisionGeometry::Cone`:** Normative deterministic **fixed-step sub-sampling** (not analytic continuous zero-tunneling): sample translated sub-steps uniformly along `[prev_pos, projectile.position]` with step size `<= min(0.0625 m, radius / 16)` (evaluating `t = i / steps` for `i = 0..=steps`). The discrete fixed-step sample set IS the canonical behavioral contract across all conforming runtimes (`DET-03`).
 
-Combine matching local targets and Ghost targets, filter out `owner_id`, `is_active == false`, and existing `projectile.hit_entities`, sort candidates in **strictly ascending `EntityId` order** (`DET-02`), and process each candidate:
+Combine matching local targets and Ghost targets with **matching `instance_id == projectile.instance_id`** (`ADR-0008` `P-56`), filter out `owner_id`, `is_active == false`, and existing `projectile.hit_entities`, sort candidates in **strictly ascending `EntityId` order** (`DET-02`), and process each candidate:
 
 1. **Authoritative local vs. Ghost victim:**
    - Append `victim_id` into `projectile.hit_entities` while preserving strictly ascending `EntityId` order in `hit_entities` (`max_len: 64`).
@@ -114,10 +114,10 @@ function tick_zone(zone, entities_asc, ghosts_asc, current_tick):
         zone.ticks_until_next_pulse -= 1
         return if zone.remaining_duration_ticks == 0: RemoveZone else: KeepZone
 
-    // Pulse fires on this tick: independent per-pulse geometric overlap over active locals (+ non-duplicate Ghosts iff local_clipped_only == false) in ascending EntityId order.
+    // Pulse fires on this tick: independent per-pulse geometric overlap over active locals (+ non-duplicate Ghosts iff local_clipped_only == false) with matching instance_id in ascending EntityId order (ADR-0008 P-56).
     victims = merge_sorted_unique_asc(
-        [eid for (eid, e) in entities_asc if e.core.is_active and geometry_overlaps(zone.collision, zone.position, e.core.position, e.core.radius)],
-        [] if zone.local_clipped_only else [gid for (gid, g) in ghosts_asc if g.is_active and gid not in entities_asc and geometry_overlaps(zone.collision, zone.position, g.position, g.radius)],
+        [eid for (eid, e) in entities_asc if e.core.is_active and e.core.instance_id == zone.instance_id and geometry_overlaps(zone.collision, zone.position, e.core.position, e.core.radius)],
+        [] if zone.local_clipped_only else [gid for (gid, g) in ghosts_asc if g.is_active and g.instance_id == zone.instance_id and gid not in entities_asc and geometry_overlaps(zone.collision, zone.position, g.position, g.radius)],
     )
 
     for victim_id in victims:   // Already ascending EntityId (DET-02)
