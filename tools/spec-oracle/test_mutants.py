@@ -2441,7 +2441,7 @@ sim_composition = _load_module("sim_composition", REPO_ROOT / "tools" / "spec-or
 
 def test_composition_fuzz_regression() -> None:
     caught = sim_composition.reproduce_5_8_bugs()
-    assert len(caught) == 17, f"expected 17/17 Phase 5.8–5.12 bugs caught, got {len(caught)}: {sorted(caught)}"
+    assert len(caught) == 19, f"expected 19/19 Phase 5.8–5.14 bugs caught, got {len(caught)}: {sorted(caught)}"
     sim_composition.run_spec_timing_window_check()
     sim_composition.run_option_a_plus_fuzz(num_traces=100, ticks_per_trace=260)
     sim_composition.run_no_crash_conservation_fuzz(num_traces=100, ticks_per_trace=260)

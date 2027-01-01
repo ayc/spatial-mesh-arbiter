@@ -946,9 +946,6 @@ class EventDedupeRing:
         return out
 
 
-DLQ_POISON_NS = "d1a00001-5ea1-4000-8000-000000000001"
-
-
 def derive_dlq_poison_event_id(source_topic: str, source_partition: int, source_offset: int) -> str:
     """Canonical UUIDv5 synthetic event_id for undecodable poison DLQ rows (event-bus-and-dlq.md §4.1)."""
     return str(uuid.uuid5(uuid.UUID(DLQ_POISON_NS), f"{source_topic}:{source_partition}:{source_offset}"))
@@ -3805,7 +3802,7 @@ class SplitMergeSimulator:
         # 1. Child fails stop (halts ticks, closes sockets, revokes producer, sends no further heartbeats).
         # 2. Controller advances clock to commit_deadline_ms (= now_ms + 12000) with zero heartbeats from child.
         # 3. Controller revokes (child_cell_id, epoch=1), writes OwnershipEpochFence(fenced_epoch=1 -> new_epoch=2),
-        #    and assigns a valid monotonic replacement Arbiter from warm_pool_ready_ids (1 <= id < 2^31 and > child_arbiter_id),
+        #    and assigns a valid monotonic replacement Arbiter from warm_pool_ready_ids (1 <= id < 2^31 and != child_arbiter_id),
         #    or marks the cell Unassigned (replacement_arbiter_id = 0 sentinel) if the warm pool has no valid Ready node.
         controller_clock_ms = now_ms
         child_active = False

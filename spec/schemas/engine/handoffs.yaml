@@ -136,7 +136,7 @@ types:
       - { name: recent_ledger_keys, type: "vec<EntityLedgerKey>", max_len: 64 }
       - { name: event_dedupe_entries, type: "vec<EventDedupeEntry>", max_len: 64, doc: "Up to 64 newest entity-scoped EventDedupeRing entries surviving handoff." }
       - { name: event_dedupe_latch_expires_at_tick, type: "option<u64>", doc: "Per-entity fail-closed EventDedupeRing latch expiry (stored strictly in entity_event_dedupe_latches[entity_id], never latching the receiver global ring); None otherwise." }
-      - { name: saturation_latch_expires_at_tick, type: "option<u64>", doc: "Exact expiry tick max(existing_latch, max_omitted_impact_tick + MAX_EVENT_AGE_TICKS) if the entity exceeded 64 recent keys or originated from a saturated bucket; None otherwise." }
+      - { name: saturation_latch_expires_at_tick, type: "option<u64>", doc: "Exact expiry tick max(existing_latch, max_omitted_impact_tick + MAX_EVENT_AGE_TICKS, active_merge_overflow_latch_expires_at_tick) if the entity carried an active EntitySaturationLatch, exceeded 64 recent keys, or the sender held an active merge_overflow_latch_expires_at_tick (ordinary live single-bucket saturation does not project); None otherwise." }
 
   EntityHandoffMessage:
     kind: enum
